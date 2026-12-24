@@ -11,8 +11,9 @@ first; after a pick the keyboard goes to the view (focus_view).
 
 The sidebar lists, top to bottom, "spaces" (projects on the home machine), "servers" (every machine
 `hc machine ls` knows, the home machine included, plus "this Mac" while it runs terminals; each drawn as user@host of
-its ssh target), "dev servers" (node programs, or HCGUI_DEV_PROGRAM, of the home core's own account listening on
-the home machine, opened in this Mac's browser; only while there is one), "needs you" (agents blocked or in
+its ssh target), "dev servers" (pages of the home machine, opened in this Mac's browser: node programs, or
+HCGUI_DEV_PROGRAM, of the home core's own account listening for other machines, and what `tailscale serve --tcp`
+passes on to a program there; only while there is one), "needs you" (agents blocked or in
 error, and agents done that were not shown since; only while there is one) and "agents" (by space and server, not those in "needs you": a
 heading over two or more, an agent alone in its group on its own row with the group's name dim after its own; Claude
 Code typed in a shell counts as Claude Code, with_foreground).
@@ -1132,13 +1133,18 @@ def usage_tone(percent: int) -> str:
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Dev servers (pure): node programs (HCGUI_DEV_PROGRAM) listening on the home machine, opened in this Mac's browser
+# Dev servers (pure): pages of the home machine, opened in this Mac's browser
 # ---------------------------------------------------------------------------------------------------------------
-# Only the listeners of one program name are listed (HCGUI_DEV_PROGRAM, default node). lsof once for the listeners
-# (-a: TCP, listening, and named DEV_PROGRAM), then once for their folders (cwd), the two parts apart by a line
-# "--cwd". lsof ends with 1 when it found nothing: the script always ends with 0, so only hc's own failures fail.
-# Without admin rights lsof sees only the programs of the account the core runs as: another account's pages are not
-# listed.
+# Two kinds, one row per port: a port one program (HCGUI_DEV_PROGRAM, default node) listens on for other machines,
+# and a port `tailscale serve --tcp` passes on to a program, any one, that listens on the machine itself
+# (127.0.0.1). A forward with nothing behind it now is no row. DEV_SCRIPT asks once for all of it, each part after a
+# marker line of its own: lsof for the listeners, "--cwd" lsof for their folders, "--page" the folder Python's
+# http.server was told to serve (its --directory; the folder it was started in says nothing), "--serve" Tailscale's
+# forwards. Of the command lines only that folder leaves the machine: a line counts only when it runs Python with
+# -m http.server (LC_ALL=C: bytes that are no text would end sed). A tailscale that does not answer within 3 seconds
+# is ended: only its rows are missing then. lsof ends with 1 when it found nothing: the script always ends with 0,
+# so only hc's own failures fail. Without admin rights lsof sees only the programs of the account the core runs as:
+# another account's pages are not listed.
 DEV_PROGRAM_RE = re.compile(r"[A-Za-z0-9._+-]{1,15}")  # a macOS program name: at most 15 characters (MAXCOMLEN)
 
 
@@ -1148,35 +1154,70 @@ def dev_program(setting: str) -> str:
     return setting if DEV_PROGRAM_RE.fullmatch(setting) and not setting.startswith("-") else "node"
 
 
-def dev_script(program: str) -> str:
-    """The sh script `hc exec` runs on the home machine to list the listeners of `program` and their folders."""
-    return ('l=$(/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -a -c ' + shlex.quote(program) + ' -F pcn 2>/dev/null); '
-            'printf "%s\\n" "$l"; '
-            'echo --cwd; p=$(printf "%s\\n" "$l" | /usr/bin/sed -n "s/^p//p" | /usr/bin/paste -sd, -); '
-            'if [ -n "$p" ]; then /usr/sbin/lsof -a -p "$p" -d cwd -Fpn 2>/dev/null; fi; exit 0')
-
-
+DEV_CWD, DEV_PAGE, DEV_SERVE = "--cwd", "--page", "--serve"  # the marker lines of DEV_SCRIPT's output
+DEV_SCRIPT = (  # the sh script `hc exec` runs on the home machine: read-only
+    'l=$(/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -a -F pcn 2>/dev/null); printf "%s\\n" "$l"; '
+    'p=$(printf "%s\\n" "$l" | /usr/bin/sed -n "s/^p//p" | /usr/bin/paste -sd, -); '
+    f'echo {DEV_CWD}; if [ -n "$p" ]; then /usr/sbin/lsof -a -p "$p" -d cwd -Fpn 2>/dev/null; fi; '
+    f'echo {DEV_PAGE}; if [ -n "$p" ]; then /bin/ps -ww -o pid=,command= -p "$p" 2>/dev/null | '
+    'LC_ALL=C /usr/bin/sed -nE '
+    "'s/^ *([0-9]+) [^ ]*[Pp]ython[0-9.]* (-[A-Za-z]+ )*-m http\\.server( .*)? (-d|--directory)[ =](.*)$/\\1 \\5/p'; "
+    'fi; '
+    f'echo {DEV_SERVE}; PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"; '
+    'if command -v tailscale >/dev/null 2>&1; then tailscale serve status --json 2>/dev/null & t=$!; '
+    '(sleep 3; kill $t) >/dev/null 2>&1 & w=$!; wait $t; kill $w; fi 2>/dev/null; exit 0')
 DEV_PROGRAM = dev_program(os.environ.get("HCGUI_DEV_PROGRAM") or "")
-DEV_SCRIPT = dev_script(DEV_PROGRAM)
 DEV_SECONDS = 60.0
 LOOPBACK_HOSTS = ("127.", "[::1]", "localhost", "[::ffff:127.")
+HTTP_SERVER_OPTIONS = re.compile(r"\s+(?:-[bpd]|--(?:bind|protocol|directory|cgi|tls-[a-z-]+))(?:[ =]|$)")
+TUNNELS = ("ssh", "limactl")  # programs that bring a page of another machine here: their folder says nothing
 HOST_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})|\[[0-9A-Fa-f:.]{2,45}\]")
 
 
 @dataclass(frozen=True)
 class DevServer:
-    """A port a DEV_PROGRAM program (node) listens on, reachable from other machines, and the folder it runs in
-    ("" unknown)."""
+    """A port of the home machine a browser elsewhere reaches, the folder its program runs in ("" unknown), what
+    names it better than that folder ("" nothing does: page_name, TUNNELS), and the port a browser on the home
+    machine itself needs (another one when Tailscale passes `port` on to it; 0: the same)."""
 
     port: int
     folder: str = ""
     pid: int = 0
+    name: str = ""
+    local_port: int = 0
 
     @property
     def label(self) -> str:
-        """":3917 feature": the port, then the last folder of where it runs (its project)."""
-        name = self.folder.rstrip("/").rsplit("/", 1)[-1] if self.folder.strip("/") else ""
+        """":3917 feature": the port, then its name, else the last folder of where it runs (its project)."""
+        name = self.name or last_folder(self.folder)
         return f":{self.port}" + (f" {name}" if name else "")
+
+
+def last_folder(path: str) -> str:
+    return path.rstrip("/").rsplit("/", 1)[-1]
+
+
+def dev_text(dev: DevServer, room: int) -> str:
+    """The label in at most `room` columns. Of "project/folder" the project is cut first, or left out when fewer than
+    4 columns are left for it: the folder tells two pages of one project apart."""
+    project, slash, folder = dev.name.rpartition("/")
+    if not slash or text_width(dev.label) <= room:
+        return clip(dev.label, room)
+    left = room - text_width(f":{dev.port} /{folder}")
+    return clip(f":{dev.port} " + (f"{clip(project, left)}/" if left >= 4 else "") + folder, room)
+
+
+def page_name(served: str, cwd: str, port: int) -> str:
+    """The name of a page served from the folder `served` (the rest of the command line after --directory, so
+    http.server's other options and `port` may follow it): its project (cwd_space) and its last folder,
+    "site/2026-12-08"; the folder alone when that is the project, or outside one. "" for none."""
+    folder = HTTP_SERVER_OPTIONS.split(served.strip(), maxsplit=1)[0].strip()
+    folder = folder.removesuffix(f" {port}").strip()
+    if not folder:
+        return ""
+    folder = os.path.normpath(os.path.join(cwd, folder))
+    last, project = printable(last_folder(folder)), cwd_space(folder)
+    return last if project == last or project.startswith(".") else f"{project}/{last}"
 
 
 def lsof_records(text: str) -> List[Dict[str, str]]:
@@ -1209,20 +1250,76 @@ def listen_port(name: str) -> Optional[int]:
     return number if 1 <= number <= 65535 else None
 
 
+def served_ports(text: str) -> Dict[int, Tuple[str, int]]:
+    """{port the Tailscale network reaches: (host, port) of the machine itself it is passed on to} from `tailscale
+    serve status --json` ({"TCP": {"8192": {"TCPForward": "127.0.0.1:8192"}}}; started without --bg, the same below
+    "Foreground" and a session's id). Only plain forwards to the machine itself (`tailscale serve --tcp`): the https
+    ones answer under another address than http://<host>:<port>/. Junk, or no Tailscale: {}."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return {}
+    data = data if isinstance(data, dict) else {}
+    sessions = data.get("Foreground")
+    ports: Dict[int, Tuple[str, int]] = {}
+    for config in [data, *(sessions.values() if isinstance(sessions, dict) else ())]:
+        forwards = config.get("TCP") if isinstance(config, dict) else None
+        for port, forward in (forwards.items() if isinstance(forwards, dict) else ()):
+            target = forward.get("TCPForward") if isinstance(forward, dict) and not forward.get("TerminateTLS") else ""
+            host, _, number = target.rpartition(":") if isinstance(target, str) else ("", "", "")
+            outer, inner = listen_port(f"*:{port}"), listen_port(f"*:{number}")
+            if outer is not None and inner is not None and host.startswith(LOOPBACK_HOSTS):
+                ports[outer] = (host, inner)
+    return ports
+
+
+def behind(host: str, port: int, listeners: Sequence[Mapping[str, str]]) -> Optional[Mapping[str, str]]:
+    """The listener that answers at `host`:`port` on the machine itself: one at that address, else one at every
+    address. A page at [::1] alone does not answer at 127.0.0.1, nor the other way round; "localhost" tries both."""
+    v4, v6 = ("127.", "[::ffff:127.", "localhost"), ("[::1]", "localhost")
+    near = v4 + v6 if host == "localhost" else v6 if host.startswith("[::1]") else v4
+    at = [(r.get("n", "").rpartition(":")[0], r) for r in listeners if r.get("n", "").endswith(f":{port}")]
+    return next((r for h, r in at if h.startswith(near)), None) or next(
+        (r for h, r in at if h == "*" or h == ("[::]" if near == v6 else "0.0.0.0")), None)
+
+
+def dev_parts(out: str) -> Dict[str, str]:
+    """DEV_SCRIPT's output by the marker line each part comes after ("": the listeners, before the first)."""
+    parts: Dict[str, List[str]] = {"": []}
+    lines = parts[""]
+    for line in out.splitlines():
+        if line in (DEV_CWD, DEV_PAGE, DEV_SERVE):
+            lines = parts[line] = []
+        else:
+            lines.append(line)
+    return {marker: "\n".join(found) for marker, found in parts.items()}
+
+
 def parse_dev_servers(out: str, program: Optional[str] = None) -> List[DevServer]:
-    """The listeners of `program` (DEV_PROGRAM when unset) in DEV_SCRIPT's output, one per port (IPv4 and IPv6 of
-    one program are one row), by port. Another program (lsof -c matches the start of a name) and loopback addresses
-    are left out."""
+    """The pages in DEV_SCRIPT's output, one per port (IPv4 and IPv6 of one program are one row), by port: the
+    listeners of `program` (DEV_PROGRAM when unset) other machines reach, then every port Tailscale passes on to a
+    listener of this machine (served_ports), whatever program that is."""
     program = DEV_PROGRAM if program is None else program
-    listen, _, cwds = out.partition("--cwd")
-    folders = {r.get("p", ""): r.get("n", "") for r in lsof_records(cwds) if r.get("f") == "cwd"}
-    found: Dict[int, DevServer] = {}
-    for r in lsof_records(listen):
-        port = listen_port(r.get("n", ""))
-        if port is None or r.get("c") != program or port in found:
-            continue
+    parts = dev_parts(out)
+    folders = {r.get("p", ""): r.get("n", "") for r in lsof_records(parts.get(DEV_CWD, "")) if r.get("f") == "cwd"}
+    pages = {pid: served for pid, _, served in (line.partition(" ") for line in parts.get(DEV_PAGE, "").splitlines())}
+
+    def server(port: int, r: Mapping[str, str], local_port: int) -> DevServer:
         pid = r.get("p", "")
-        found[port] = DevServer(port, folders.get(pid, ""), int(pid) if pid.isdigit() else 0)
+        folder, command = folders.get(pid, ""), r.get("c", "")
+        name = command if command in TUNNELS else page_name(pages.get(pid, ""), folder, local_port)
+        return DevServer(port, folder, int(pid) if pid.isdigit() else 0, name, local_port)
+
+    listeners = lsof_records(parts[""])
+    found: Dict[int, DevServer] = {}
+    for r in listeners:
+        port = listen_port(r.get("n", ""))
+        if port is not None and r.get("c") == program and port not in found:
+            found[port] = server(port, r, port)
+    for port, (host, inner) in served_ports(parts.get(DEV_SERVE, "")).items():
+        r = behind(host, inner, listeners)
+        if r is not None and port not in found:
+            found[port] = server(port, r, inner)
     return [found[p] for p in sorted(found)]
 
 
@@ -4530,10 +4627,14 @@ class Sidebar(Engine):
         focus_view(self.win)
 
     def browse(self, port: str) -> None:
-        """Enter or a click on a dev server: open it in this Mac's browser, at the home machine's host."""
+        """Enter or a click on a dev server: open it in this Mac's browser, at the home machine's host. When that is
+        this Mac: at the page's own port (Tailscale's does not answer at localhost)."""
         with self.lock:
-            machines = self.machines
-        host = home_host(machines, self.home())
+            machines, devs = self.machines, self.devs
+        home = self.home()
+        host = home_host(machines, home)
+        if home == LOCAL:
+            port = next((str(d.local_port or d.port) for d in devs if str(d.port) == port), port)
         try:
             opened = open_url(host, int(port))
         except ValueError as exc:
@@ -5237,7 +5338,7 @@ class Sidebar(Engine):
             elif row.kind == "dev" and row.dev:
                 attr = curses.A_REVERSE if row.item == cursor else 0
                 s.fill(y, attr)
-                label = clip(row.dev.label, width - 3)  # from column 1, under the dots of the rows above (owner)
+                label = dev_text(row.dev, width - 3)  # from column 1, under the dots of the rows above (owner)
                 port = len(f":{row.dev.port}")
                 s.put(y, 1, label[:port], attr)
                 s.put(y, 1 + port, label[port:], attr | curses.A_DIM)

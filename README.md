@@ -38,7 +38,9 @@ rights asked. Machines and agents in the images are made up.
   [setup below](#5-hour-usage).
 - **Keychain warning.** One red line while the home machine's login keychain is locked: Claude Code there cannot
   read its login and bills the API instead. Read-only: the keychain is never unlocked, no password is asked for.
-- **Dev servers.** Pages served by `node` on the home machine, one row per port. A click opens the page.
+- **Dev servers.** Pages served on the home machine, one row per port: by `node`, and by any program whose port
+  `tailscale serve --tcp` opens to your Tailscale network. Checked every 60 seconds: a page that stops leaves the
+  list. A click opens the page.
 - **Menus.** A right click on a sidebar row opens its menu; a right click on another row opens that row's menu at
   once. A right click on a tab, or in the shown terminal, opens its menu at the pointer: New terminal, Split right,
   Rename, Move to space, Close.
@@ -83,7 +85,7 @@ show a status only when they report one.
 | macOS | Its own AppleScript, `lsof`, `security` and `sips` are used |
 | Ghostty | 1.3.0 or newer |
 | tmux | 3.5 or newer: `brew install tmux`. Tested with 3.8. `~/.tmux.conf` is never read |
-| herdr-core | `hc` at `~/.local/bin/hc`, machines added with `hc machine add`. Tested with 0.1.21 |
+| herdr-core | `hc` at `~/.local/bin/hc`, machines added with `hc machine add`. Tested with 0.1.22 |
 | Python | `python3` 3.9 or newer with `curses`; the Xcode Command Line Tools' one is enough |
 | git | `xcode-select --install` |
 | jq | Only for the 5-hour usage, only on the home machine |
@@ -245,7 +247,7 @@ Environment variables, read at start; an `export` in `~/.zshrc` applies.
 | `HCGUI_WIDTH` / `HCGUI_NARROW` | `30` / `6` | Sidebar width, open / folded, until dragged |
 | `HCGUI_HC` | `~/.local/bin/hc` | The `hc` program |
 | `HCGUI_STATE` | `~/.local/state/hcgui` | The shared state folder |
-| `HCGUI_DEV_PROGRAM` | `node` | The program whose ports are dev servers |
+| `HCGUI_DEV_PROGRAM` | `node` | The program whose ports are dev servers; ports opened with `tailscale serve --tcp` are listed for any program |
 | `HCGUI_AUTOSIZE=0`, `HCGUI_AUTOOPEN=0`, `HCGUI_BROWSER=0` | on | No pane resizing / nothing shown until picked / no browser |
 | `HCGUI_KEYCHAIN=0`, `HCGUI_USAGE=0` | on | No keychain check / no usage lines |
 
@@ -265,10 +267,14 @@ folder's name.
 
 ## Limits
 
-- macOS only. Built against herdr-core 0.1.21's output; other versions untested.
-- herdr-core 0.1.21 cannot rename a terminal: a rename is a display name in hcGUI only.
+- macOS only. Built against herdr-core 0.1.21's output, tested with 0.1.22; other versions untested.
+- herdr-core 0.1.22 cannot rename a terminal: a rename is a display name in hcGUI only.
 - Keychain check and dev servers expect the home machine to be a Mac. Dev servers: only the home account's own,
   only ports reachable from other machines.
+- Dev servers opened by Tailscale: every `tailscale serve --tcp` port with a program behind it is listed, a web page
+  or not; Tailscale's https pages are not. Such a page opens only when the home machine's address in
+  `hc machine ls` is its Tailscale name or address and this Mac is on the same Tailscale network. Needs the
+  `tailscale` command on the home machine.
 - Drops to another machine: only programs that ask for bracketed paste (Claude Code does); others get the path on
   this Mac. At most 8 MB per file. Hidden files and `~/Library` are never sent, except iCloud Drive and the cloud
   storage folders there. A paste made only of file paths on this Mac counts as a drop. A drop not sent within 60

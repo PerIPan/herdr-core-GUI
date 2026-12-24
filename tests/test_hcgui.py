@@ -7722,6 +7722,34 @@ LSOF = "\n".join([
 ]) + "\n"
 
 
+# Pages only the machine itself reaches (127.0.0.1), opened to the Tailscale network with `tailscale serve --tcp`
+SERVED = "\n".join([
+    "p98967", "cnode", "f12", "n*:8191",
+    "p2678", "cPython", "f3", "n127.0.0.1:8192",
+    "p48796", "cPython", "f3", "n127.0.0.1:8194",
+    "p396", "cpostgres", "f8", "n127.0.0.1:5432",  # listens, not forwarded: no page
+    "p700", "cssh", "f5", "n127.0.0.1:3300",  # a page of another machine, brought here by ssh
+    "p800", "cnode", "f6", "n127.0.0.1:5173",  # forwarded under another port
+    "p900", "cPython", "f3", "n192.168.1.20:8500",  # a LAN address alone: 127.0.0.1:8500 does not answer
+    "--cwd",
+    "p98967", "fcwd", "n/Users/x/dev/talk",
+    "p2678", "fcwd", "n/Users/x/dev/other",
+    "p48796", "fcwd", "n/Users/x/dev/api",
+    "p700", "fcwd", "n/Users/x",
+    "p800", "fcwd", "n/Users/x/dev/shop",
+    "--page",
+    "2678 /Users/x/dev/site/docs/reports/2026-12-08",
+    "--serve",
+    json.dumps({"TCP": {
+        "8192": {"TCPForward": "127.0.0.1:8192"}, "8194": {"TCPForward": "localhost:8194"},
+        "3300": {"TCPForward": "127.0.0.1:3300"}, "8080": {"TCPForward": "127.0.0.1:5173"},
+        "8787": {"TCPForward": "127.0.0.1:8787"},  # nothing listens there now
+        "8500": {"TCPForward": "127.0.0.1:8500"},
+        "443": {"HTTPS": True}, "8443": {"TCPForward": "127.0.0.1:5173", "TerminateTLS": "box.example.ts.net"}},
+        "Foreground": {"a1": {"TCP": {"8600": {"TCPForward": "127.0.0.1:8194"}}}, "b2": None, "c3": {"TCP": 4}}}),
+]) + "\n"
+
+
 def tterm(address, cwd, agent, name, status=None, turn=0):
     t = term(address, cwd, agent, name, status)
     t["turn"] = turn
@@ -7974,8 +8002,61 @@ class DevServerTests(unittest.TestCase):
         for name in ("127.0.0.1:3000", "[::1]:3000", "localhost:3000", "[::ffff:127.0.0.1]:3000", "*:", "*:65536"):
             self.assertIsNone(hcgui.listen_port(name), name)
 
-    def test_the_script_is_fixed_and_lists_node_only(self):
-        self.assertIn("-sTCP:LISTEN -a -c node", hcgui.DEV_SCRIPT)
+    def test_pages_opened_through_tailscale(self):
+        # listed for any program while it listens; not: a forward without a page behind it, https ones
+        devs = hcgui.parse_dev_servers(SERVED)
+        self.assertEqual([(d.port, d.label) for d in devs], [
+            (3300, ":3300 ssh"), (8080, ":8080 shop"), (8191, ":8191 talk"), (8192, ":8192 site/2026-12-08"),
+            (8194, ":8194 api"), (8600, ":8600 api")])  # 8600: `tailscale serve` without --bg (Foreground)
+        only = SERVED.partition("--serve\n")[0] + "--serve\n" + json.dumps(
+            {"Foreground": {"a1": {"TCP": {"8600": {"TCPForward": "127.0.0.1:8194"}}}}})
+        self.assertEqual([d.port for d in hcgui.parse_dev_servers(only)], [8191, 8600])
+
+    def test_a_forward_needs_a_listener_at_its_own_address(self):
+        def ports(target, *listeners):
+            out = "".join(f"p{i}\ncnode\nf1\nn{name}\n" for i, name in enumerate(listeners, 1))
+            out += "--cwd\n--page\n--serve\n" + json.dumps({"TCP": {"9000": {"TCPForward": target}}})
+            return [(d.port, d.pid) for d in hcgui.parse_dev_servers(out) if d.port == 9000]
+        self.assertEqual(ports("127.0.0.1:5173", "[::1]:5173"), [])  # nothing answers at 127.0.0.1
+        self.assertEqual(ports("[::1]:5173", "127.0.0.1:5173"), [])
+        self.assertEqual(ports("127.0.0.1:5173", "[::1]:5173", "127.0.0.1:5173"), [(9000, 2)])
+        self.assertEqual(ports("localhost:5173", "[::1]:5173"), [(9000, 1)])
+        self.assertEqual(ports("127.0.0.1:5173", "*:5173"), [(9000, 1)])
+        self.assertEqual(ports("127.0.0.1:5173", "*:5173", "127.0.0.1:5173"), [(9000, 2)])  # the closer one answers
+
+    def test_the_port_on_the_machine_itself(self):
+        by_port = {d.port: d.local_port for d in hcgui.parse_dev_servers(SERVED)}
+        self.assertEqual((by_port[8080], by_port[8191]), (5173, 8191))
+
+    def test_a_long_name_keeps_its_last_folder(self):
+        text = lambda name, room=27: hcgui.dev_text(hcgui.DevServer(8192, "", 1, name), room)
+        self.assertEqual(text("site/2026-12-08"), ":8192 site/2026-12-08")
+        self.assertEqual(text("long-project/2026-12-08"), ":8192 long-proj…/2026-12-08")
+        self.assertEqual(text("long-project/2026-12-24-wording"), ":8192 2026-12-24-wording")
+        self.assertEqual(text("long-project/2026-12-24-a-longer-name"), ":8192 2026-12-24-a-longer-…")
+        self.assertEqual(text("a-project-without-a-second-part"), ":8192 a-project-without-a-…")
+        self.assertEqual(text("site/2026-12-08", 0), "")
+
+    def test_without_tailscale_only_the_open_ports(self):
+        for answer in ("", "null", "[]", "{}", "junk", '{"TCP": null}', '{"TCP": [1]}', '{"TCP": {"8192": 5}}',
+                       '{"TCP": {"x": {"TCPForward": "127.0.0.1:8192"}}}', '{"TCP": {"8192": {"TCPForward": 8192}}}',
+                       '{"TCP": {"70000": {"TCPForward": "127.0.0.1:8192"}}}',
+                       '{"TCP": {"8192": {"TCPForward": "10.0.0.5:8192"}}}'):  # another machine's page
+            out = SERVED.partition("--serve\n")[0] + "--serve\n" + answer + "\n"
+            self.assertEqual([d.port for d in hcgui.parse_dev_servers(out)], [8191], answer)
+
+    def test_the_folder_a_page_is_served_from(self):
+        for value, want in (("/Users/x/dev/site/docs/a", "site/a"), ("/Users/x/dev/site", "site"),
+                            ("/Users/x/dev/site/docs/a --bind 127.0.0.1 8192", "site/a"),
+                            ("/Users/x/dev/site/my docs 8192", "site/my docs"), ("docs/a/", "other/a"),
+                            ("/Users/x/dev/site/Phase 1", "site/Phase 1"), ("/Users/x/dev/site/a - b", "site/a - b"),
+                            ("/Users/x/dev/site/a - b -p HTTP/1.1", "site/a - b"),
+                            ("/srv/pages", "pages"), ("/Users/x/dev/.wt/site/feature", "feature"), ("", "other")):
+            out = SERVED.replace("/Users/x/dev/site/docs/reports/2026-12-08", value)
+            row = next(d for d in hcgui.parse_dev_servers(out) if d.port == 8192)
+            self.assertEqual(row.label, ":8192 " + want, value)
+
+    def test_the_script_is_fixed(self):
         self.assertEqual(hcgui.exec_args("mini", hcgui.DEV_SCRIPT)[-3:], ["/bin/sh", "-c", hcgui.DEV_SCRIPT])
 
     def test_fetch(self):
@@ -7984,6 +8065,44 @@ class DevServerTests(unittest.TestCase):
         self.assertEqual([d.port for d in hcgui.fetch_dev_servers("mini", hc)], [3917, 5173, 8080])
         hc.fail = '{"error":{"kind":"x","message":"down"}}'
         self.assertIsNone(hcgui.fetch_dev_servers("mini", hc))
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.path.exists("/usr/sbin/lsof"), "needs macOS's lsof")
+    def test_the_real_script(self):
+        # a page of this Mac on 127.0.0.1, served from a folder, and a `tailscale` that says it is forwarded; a
+        # listener before it with bytes that are no text; one that only talks about http.server
+        with tempfile.TemporaryDirectory() as tmp:
+            page = Path(tmp).resolve() / "pages"
+            page.mkdir()
+            listen = "import socket,time; s=socket.create_server(('127.0.0.1', 0)); print('port', s.getsockname()[1]); "
+            servers = [subprocess.Popen(args, stdout=subprocess.PIPE, text=True, cwd="/") for args in (
+                [sys.executable, "-u", "-c", listen + "time.sleep(60)", b"\xff\xfe"],
+                [sys.executable, "-u", "-c", listen + "time.sleep(60)", "run -m http.server --directory /x zzqx"],
+                [sys.executable, "-u", "-m", "http.server", "0", "--bind", "127.0.0.1", "--directory", str(page)])]
+            for server in servers:
+                self.addCleanup(server.stdout.close)
+                self.addCleanup(server.wait)
+                self.addCleanup(server.kill)
+            port = [int(re.search(r"port (\d+)", server.stdout.readline())[1]) for server in servers][-1]
+
+            def run(tailscale):
+                fake = Path(tmp) / "tailscale"
+                fake.write_text("#!/bin/sh\n" + tailscale)
+                fake.chmod(0o755)
+                return subprocess.run(["/bin/sh", "-c", hcgui.DEV_SCRIPT], capture_output=True, text=True, timeout=30,
+                                      env={"PATH": f"{tmp}:/usr/bin:/bin", "LANG": "en_US.UTF-8"})
+
+            out = run('[ "$*" = "serve status --json" ] || exit 1\n'
+                      f'echo \'{{"TCP": {{"{port}": {{"TCPForward": "127.0.0.1:{port}"}}}}}}\'\n')
+            began = time.monotonic()
+            hangs = run("exec sleep 25\n")  # a tailscale that never answers costs only its own rows
+            took = time.monotonic() - began
+        self.assertEqual(out.returncode, 0)
+        row = next(d for d in hcgui.parse_dev_servers(out.stdout) if d.port == port)
+        self.assertEqual((row.label, row.pid), (f":{port} pages", servers[-1].pid))
+        self.assertNotIn("zzqx", hcgui.dev_parts(out.stdout)["--page"])
+        self.assertEqual(hangs.returncode, 0)
+        self.assertIn(f"n127.0.0.1:{port}", hangs.stdout)
+        self.assertLess(took, 15)
 
     def test_the_schedule(self):
         self.assertTrue(hcgui.dev_due(None, 5.0))
@@ -8354,6 +8473,12 @@ class ExtrasSidebarTests(unittest.TestCase):
         with mock.patch.object(hcgui, "open_url", return_value=False) as opened:
             self.mouse(5, at + 1)
         opened.assert_called_once_with("mini", 3917)
+        row = hcgui.DevServer(8080, "/Users/x/dev/shop", 1, local_port=5173)  # Tailscale passes 8080 on to 5173
+        for home, want in (("mini", ("mini", 8080)), (hcgui.LOCAL, ("localhost", 5173))):
+            with mock.patch.object(hcgui, "open_url", return_value=True) as opened, \
+                    mock.patch.object(self.side, "home", return_value=home), mock.patch.object(self.side, "devs", [row]):
+                self.side.browse("8080")
+            opened.assert_called_once_with(*want)
         self.assertIn("http://mini:3917/", "".join(self.lines()))  # the notice wraps: the whole address
 
     def test_dev_servers_hidden_and_shown_with_w_and_polled_only_while_shown(self):
@@ -8638,8 +8763,6 @@ class SettingsTests(unittest.TestCase):
         for value, want in (("bun", "bun"), (" deno ", "deno"), ("", "node"), ("-x", "node"), ("a b", "node"),
                             ("a;b", "node"), ("x" * 16, "node"), ("x" * 15, "x" * 15)):
             self.assertEqual(hcgui.dev_program(value), want, value)
-        self.assertEqual(hcgui.DEV_SCRIPT, hcgui.dev_script("node"))
-        self.assertIn("-sTCP:LISTEN -a -c bun -F pcn", hcgui.dev_script("bun"))
         self.assertEqual(hcgui.parse_dev_servers(LSOF, "bun"), [])
         bun = LSOF.replace("cnode\n", "cbun\n")
         self.assertEqual([d.port for d in hcgui.parse_dev_servers(bun, "bun")], [3917, 5173, 8080])
