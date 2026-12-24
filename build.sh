@@ -78,7 +78,7 @@ case "$tv" in
 esac
 python3 -c 'import curses' 2>/dev/null || { echo "hcGUI: this python3 has no curses module" >&2; exit 1; }
 [ -x "$HOME/.local/bin/hc" ] || { echo "hcGUI: $HOME/.local/bin/hc not found" >&2; exit 1; }
-for f in hcgui.py view.sh start.sh hcgui.tmux.conf usage.sh; do
+for f in hcgui.py view.sh start.sh hcgui.tmux.conf usage.sh role.sh; do
   [ -r "$install/$f" ] || { echo "hcGUI: $install/$f missing; install: git clone https://github.com/PerIPan/herdr-core-GUI $install && sh $install/build.sh" >&2; exit 1; }
 done
 [ "$here" = "$install" ] || echo "hcGUI: note: build.sh runs from $here, the app starts the files in $install" >&2
@@ -220,9 +220,16 @@ if [ -z "$home" ]; then
     echo "  usage:  off (optional): a statusLine per Claude config folder, README: 5-hour usage"
   fi
   command -v jq >/dev/null 2>&1 || [ -x /usr/bin/jq ] || [ -x /opt/homebrew/bin/jq ] ||
-    echo "  jq:     not found; the usage lines need it"
+    echo "  jq:     not found; the usage lines and role assignment need it"
 else
   echo "  usage:  optional, set up on $home: README: 5-hour usage"
+fi
+# the roles of this Mac's own agents; each other machine whose agents get roles has its own hooks
+if grep -qs "hcgui/role.sh" "$HOME/.claude/settings.json" "$HOME"/.claude-*/settings.json \
+  "${CLAUDE_CONFIG_DIR:-/nonexistent}/settings.json"; then
+  echo "  roles:  on for this Mac's agents (role.sh is a Claude Code hook)"
+else
+  echo "  roles:  off for this Mac's agents (optional): two Claude Code hooks, README: Role assignment"
 fi
 [ -n "$(setting HCGUI_MARKS)" ] ||
   echo "  marks:  none; only for two or more subscriptions: export HCGUI_MARKS=\"name=¹,other=²\" in ~/.zshrc"

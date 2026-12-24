@@ -138,7 +138,7 @@ import tty
 import unicodedata
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Callable, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 
 def env_int(name: str, default: int, low: int, high: int) -> int:
@@ -156,6 +156,7 @@ FIRST = (os.environ.get("HCGUI_FIRST") or "").strip()  # the home machine; "" = 
 WIDTH = env_int("HCGUI_WIDTH", 30, 10, 200)
 NARROW = env_int("HCGUI_NARROW", 6, 3, 200)  # the folded sidebar
 LOCAL = "this Mac"
+GONE_SECONDS = 20.0  # a server that answers nothing any more: how long its terminals stay listed (Engine.left_out)
 REFRESH_SECONDS = 2.0  # hc ls
 INFO_SECONDS = 30.0  # hc get of every terminal (labels, parents)
 NOTICE_SECONDS = 6.0
@@ -263,6 +264,8 @@ class Info:
     account: str = ""  # its label "account" (which Claude subscription it runs on; account_mark)
     foreground: str = ""  # CLAUDE_AGENT while Claude Code is in front (with_foreground), else ""
     pane: str = ""  # its label "pane": RIGHT_PANE for a shell shown in the pane right of its parent's view
+    created: int = 0  # when it started (hc's created_ms; 0: not known)
+    role: str = ""  # its label "role": "agent:<name>" or the role in words (role.sh hands it to Claude Code)
 
 
 @dataclass
@@ -397,6 +400,8 @@ def parse_info(raw: str, address: str) -> Info:
     space = labels.get("space") if isinstance(labels, dict) else None
     account = labels.get("account") if isinstance(labels, dict) else None
     pane = labels.get("pane") if isinstance(labels, dict) else None
+    role = labels.get("role") if isinstance(labels, dict) else None
+    created = data.get("created_ms")
     parent = data.get("parent")
     parent = parent.strip() if isinstance(parent, str) else ""
     if parent and "/" not in parent and "/" in address:
@@ -404,7 +409,17 @@ def parse_info(raw: str, address: str) -> Info:
     return Info(printable(space.strip()) if isinstance(space, str) else "", parent,
                 data.get("die_with_parent") is not False,
                 printable(account.strip()) if isinstance(account, str) else "", parse_foreground(data.get("foreground")),
-                pane.strip() if isinstance(pane, str) and pane.strip() == RIGHT_PANE else "")
+                pane.strip() if isinstance(pane, str) and pane.strip() == RIGHT_PANE else "",
+                created if isinstance(created, int) and not isinstance(created, bool) and created > 0 else 0,
+                printable(role.strip()) if isinstance(role, str) else "")
+
+
+def parse_folder(raw: str) -> str:
+    """The folder the program in front runs in, from `hc get --json`; "" when hc does not tell."""
+    data = json.loads(raw)
+    front = data.get("foreground") if isinstance(data, dict) else None
+    cwd = front.get("cwd") if isinstance(front, dict) else None
+    return cwd if isinstance(cwd, str) else ""
 
 
 def with_foreground(terms: Sequence[Term], infos: Mapping[str, Info]) -> List[Term]:
@@ -952,6 +967,60 @@ def parse_keychain(raw: str) -> str:
     if code == 0:
         return "unlocked"
     return "failed" if "could not be found" in err else "locked"
+
+
+# The roles a terminal can get by name: the agent files of its project (.claude/agents in its folder, $1, or one above
+# it, below the home folder) and of the account's config folders (~/.claude/agents, ~/.claude-*/agents), as role.sh
+# finds them; "hook" first when Claude Code there runs role.sh and the file is there.
+ROLES_SCRIPT = ('[ -r "$HOME/.local/share/hcgui/role.sh" ] && '
+                'grep -qs hcgui/role.sh "$HOME"/.claude/settings.json "$HOME"/.claude-*/settings.json && echo hook; '
+                'list() { for f in "$1"/agents/*.md; do [ -f "$f" ] && f=${f##*/} && echo "role ${f%.md}"; '
+                'done; }; at=$1; '
+                'while case $at in /?*) [ "$at" != "$HOME" ];; *) false;; esac do list "$at/.claude"; '
+                'at=$(dirname "$at"); done; for c in "$HOME"/.claude "$HOME"/.claude-*; do list "$c"; done; exit 0')
+ROLES_TIMEOUT = 10.0  # seconds the sidebar waits for them
+ROLE_AGENT = "agent:"  # a role that is the name of an agent file
+ROLE_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}")  # what role.sh takes as a name
+ROLE_MAX = 500  # characters of a role in one's own words
+
+
+def parse_roles(raw: str) -> Tuple[List[str], bool]:
+    """(the agent files' names, sorted, each once; does Claude Code there run role.sh?) from ROLES_SCRIPT's answer
+    (`hc exec --json`). Junk, a signal or a timeout raises ValueError."""
+    code, out, _, timed_out = exec_result(raw)
+    if timed_out or code != 0:
+        raise ValueError("no list of agents")
+    lines = out.splitlines()
+    names = {line[5:] for line in lines if line.startswith("role ") and ROLE_NAME.fullmatch(line[5:])}
+    return sorted(names, key=lambda n: (n.lower(), n)), "hook" in lines
+
+
+def role_agent(role: str) -> str:
+    """The agent file a role names ("agent:<name>"), "" for one in words ("agent: fix the login page" is one too)."""
+    name = role[len(ROLE_AGENT):] if role.startswith(ROLE_AGENT) else ""
+    return name if ROLE_NAME.fullmatch(name) else ""
+
+
+def role_name(role: str) -> str:
+    """A role as drawn: the agent's name, or the words."""
+    return role_agent(role) or role
+
+
+def role_entries(roles: Sequence[str], role: str) -> List[Entry]:
+    """The list "Role assignment" opens: one's own words, "No role" while there is one, then the agents by name. The
+    one it has now says so."""
+    own = bool(role) and not role_agent(role)
+    return ([Entry("role write", "Write your own…", "now" if own else "")] +
+            ([Entry("role none", "No role", "")] if role else []) +
+            [Entry("role " + ROLE_AGENT + r, r, "now" if role == ROLE_AGENT + r else "") for r in roles])
+
+
+def menu_page(entries: Sequence[Entry], at: int, room: int) -> List[Entry]:
+    """The part of a long list from entry `at` that fits `room` lines, its last line "More…" when it does not all
+    fit (after the last part: the first one again)."""
+    if len(entries) <= room:
+        return list(entries)
+    return [*entries[at:at + max(1, room - 1)], Entry("role more", "More…", "")]
 
 
 def keychain_due(last: Optional[float], state: str, now: float, fails: int = 1) -> bool:
@@ -1515,6 +1584,7 @@ class Entry:
 OPEN = Entry("open", "Open", "↵")
 NEW_HERE = Entry("new", "New terminal here", "n")
 RENAME = Entry("rename", "Rename", "e")
+ROLE = Entry("role", "Role assignment", "")  # Claude Code only: role.sh is a hook of Claude Code
 
 
 SERVERS_KEY = "v"  # shows or hides the servers section
@@ -1558,14 +1628,15 @@ def usage_switch(shown: bool) -> Entry:
 
 
 def menu_entries(item: Item, group: Optional[Group], first: str = FIRST, servers: bool = False,
-                 agents: bool = True, devs: bool = True, usage: bool = True) -> List[Entry]:
+                 agents: bool = True, devs: bool = True, usage: bool = True, claude: bool = False) -> List[Entry]:
     """The menu of a row: its own entries (menu_actions), then the switch of its own section while that section is
     shown ("Hide servers" on a server row or "+ add server", "Hide agents" on an agent, "Hide dev servers" on a dev
     server), then "Show …" for every section hidden now (`servers`, `agents`, `devs`, `usage`: shown now): a hidden
     section has no row left to right-click. Owner, 26 Nov: "be more specific": no "Hide servers" on an agent.
 
     A usage line's own menu (usage_item, a right click on one) has only "Rename" (that subscription's display name),
-    "Refresh" (the same as r) and "Hide usage". HCGUI_USAGE=0: the caller passes `usage` True (no entry)."""
+    "Refresh" (the same as r) and "Hide usage". HCGUI_USAGE=0: the caller passes `usage` True (no entry). `claude`:
+    the row's terminal runs Claude Code (ROLE)."""
     if item.kind == USAGE_KIND:
         return [USAGE_RENAME, USAGE_REFRESH, usage_switch(True)]
     section = menu_section(item, group)
@@ -1573,7 +1644,7 @@ def menu_entries(item: Item, group: Optional[Group], first: str = FIRST, servers
                                     ("devs", devs_entry(True), devs)) if name == section and shown]
     hidden = [e for e, shown in ((servers_entry(False), servers), (agents_entry(False), agents),
                                  (devs_entry(False), devs), (usage_switch(False), usage)) if not shown]
-    return menu_actions(item, group, first) + own + hidden
+    return menu_actions(item, group, first, claude) + own + hidden
 
 
 def menu_section(item: Item, group: Optional[Group]) -> str:
@@ -1588,10 +1659,10 @@ def menu_section(item: Item, group: Optional[Group]) -> str:
     return ""
 
 
-def menu_actions(item: Item, group: Optional[Group], first: str = FIRST) -> List[Entry]:
+def menu_actions(item: Item, group: Optional[Group], first: str = FIRST, claude: bool = False) -> List[Entry]:
     """The entries of a row's menu that act on that row (see menu_entries; the usage lines' menu is built there)."""
     if item.kind == "needs":
-        return [OPEN]
+        return [OPEN] + ([ROLE] if claude else [])
     if item.kind == "dev":
         return [Entry("browse", "Open in browser", "↵")]
     if item.kind == "new_space":
@@ -1599,7 +1670,7 @@ def menu_actions(item: Item, group: Optional[Group], first: str = FIRST) -> List
     if item.kind == "add_rig":
         return [Entry("add_rig", "Add server", "↵")]
     if item.kind == "agent":
-        entries = [OPEN, RENAME]
+        entries = [OPEN, RENAME] + ([ROLE] if claude else [])
         if item.group.startswith("space:"):
             entries.append(Entry("move", "Move to space", "m"))
         return entries + [Entry("end", "End terminal", "d")]
@@ -2431,8 +2502,10 @@ def tab_info(tab: Mapping[str, object], room: int = 200, with_id: bool = False) 
     address = str(tab.get("address") or "") if with_id else ""
     folder = short_folder(str(tab.get("cwd") or ""))
     left = room - len(" · ".join(p for p in (program, status, address) if p)) - 3
-    if len(folder) > left:
-        folder = "…" + folder[len(folder) - left + 1:] if left >= 8 else ""
+    if text_width(folder) > left:
+        while folder and text_width(folder) > left - 1:
+            folder = folder[1:]
+        folder = "…" + folder if left >= 8 else ""
     line = " · ".join(p for p in (program, folder, status, address) if p)
     if address and text_width(line) > room:
         head = " · ".join(p for p in (program, folder, status) if p)
@@ -2441,21 +2514,29 @@ def tab_info(tab: Mapping[str, object], room: int = 200, with_id: bool = False) 
     return line
 
 
+ROLE_BESIDE_HINTS = 40  # columns " · role: …" gets beside the folder and the key hints; more where there is room
+
+
 def info_row(space: str, tab: Optional[Mapping[str, object]], room: int, hints: bool,
              alone: bool = False) -> Tuple[str, str]:
     """The row below the tabs in `room` columns: (left text, key hint drawn at the right end or ""). Normally the line
-    about the shown terminal only (tab_info; nothing while none is shown). After a click on the bar (`hints`): the
-    space's name first, then that line with hc's id and, for Claude Code, the subscription it runs on (the tab's
-    "account", as drawn, and its mark), and the longest key hint that fits two columns after it; when
-    none fits beside the whole line, the folder gives way for one (then the hint goes too). Owner, 24 Nov: the name
-    and the hints only on a click, one row below the tabs."""
-    if not hints:
-        return (clip(tab_info(tab, room), room) if tab is not None else "", "")
+    about the shown terminal only (tab_info, then its role; nothing while none is shown). After a click on the bar
+    (`hints`): the space's name first, then that line with hc's id and, for Claude Code, the subscription it runs on
+    (the tab's "account", as drawn, and its mark) and the start of its role, and the longest key hint that fits two
+    columns after it; when none fits beside the whole line, the folder gives way for one (then the hint goes too).
+    Owner, 24 Nov: the name and the hints only on a click, one row below the tabs; 24 Dec: the role only here."""
+    role = " · role: " + str(tab.get("role")) if tab is not None and tab.get("role") else ""
+    if not hints:  # the folder gives way for the role's start, then the role is cut
+        keep = min(text_width(role), ROLE_BESIDE_HINTS)
+        return (clip(tab_info(tab, max(1, room - keep)) + role, room) if tab is not None else "", "")
     prefix = space + " · " if space and tab is not None else space
     # the subscription a Claude Code tab runs on, at the end (owner, 24 Nov): its shown name and mark
     account = " ".join(p for p in (str(tab.get("account") or ""), str(tab.get("mark") or "")) if p) \
         if tab is not None and tab.get("account") else ""
     suffix = " · " + account if account else ""
+    if role:  # after the id: that is what the click is for
+        beside = min(ROLE_BESIDE_HINTS, room - text_width(prefix + str(tab.get("address") or "") + suffix))
+        suffix += clip(role, beside) if beside >= 10 else ""
     prefix_room = len(prefix) + text_width(suffix)
     whole = prefix_room + (len(tab_info(tab, room, True)) if tab is not None else 0)
     if tab is not None:  # the line without its folder: program, status, id
@@ -3060,6 +3141,8 @@ def make_snapshot(group: Group, now: float, servers: Optional[Mapping[str, str]]
         out = {"address": t.address, "label": t.shown, "status": t.status, "agent": t.agent, "cwd": t.cwd,
                "server": servers.get(t.machine, t.machine), "mark": t.mark, "own": t.label, "ends": ends(t),
                "account": account_of(t)}
+        if t.agent == CLAUDE_AGENT and t.address in infos and infos[t.address].role:
+            out["role"] = role_name(infos[t.address].role)
         if t.address in right:
             out["right"] = right[t.address]
         return out
@@ -3074,14 +3157,17 @@ def make_snapshot(group: Group, now: float, servers: Optional[Mapping[str, str]]
 
 def right_children(terms: Sequence[Term], infos: Mapping[str, Info]) -> Dict[str, str]:
     """parent address -> the shell of its right pane: a terminal of `terms` labelled pane=right (Info.pane) whose
-    parent is in `terms` too (else it is a tab like any other: its parent has gone, or is in another group). The
-    first one listed when a parent has several."""
+    parent is a tab of `terms`. Any other is a tab itself: its parent has gone, is in another group, or is in a
+    right pane (nothing would show the shell then). Of several with one parent the oldest has the pane, whatever
+    their names: a later one never pushes it out."""
     listed = {t.address for t in terms}
+    shells = [(info.created, i, t.address, info.parent) for i, t in enumerate(terms)
+              if (info := infos.get(t.address)) is not None and info.pane == RIGHT_PANE
+              and info.parent in listed and info.parent != t.address]
     out: Dict[str, str] = {}
-    for t in terms:
-        info = infos.get(t.address)
-        if info is not None and info.pane == RIGHT_PANE and info.parent in listed and info.parent != t.address:
-            out.setdefault(info.parent, t.address)
+    for _, _, address, parent in sorted(shells):
+        if parent not in out.values() and out.setdefault(parent, address) == address:
+            out.pop(address, None)  # in a pane now, so its own shell (listed first when no age is known) is a tab
     return out
 
 
@@ -3343,6 +3429,23 @@ def fetch_infos(addresses: Sequence[str], runner: Runner = None) -> Dict[str, Op
         return {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(addresses))) as pool:
         return dict(zip(addresses, pool.map(one, addresses)))
+
+
+def ask_terminal(term: Term, runner: Runner = None) -> Tuple[Optional[bool], Term]:
+    """(does the terminal still run, the terminal with its status and turn as they are now) from `hc get`. None: no
+    answer (its machine is too busy, or away)."""
+    try:
+        data = json.loads((runner or run_hc)("get", term.address, "--json", timeout=5.0))
+        if data.get("state") != "live":
+            return False, term
+        status, turn = data.get("status"), data.get("turn")
+        state = status.get("state") if isinstance(status, dict) else None
+        return True, replace(term, status=printable(state) if isinstance(state, str) else "",
+                             turn=turn if isinstance(turn, int) and not isinstance(turn, bool) and turn >= 0 else 0)
+    except subprocess.CalledProcessError as exc:
+        return (False if error_kind(exc) in ("not_found", "machine_unknown") else None), term
+    except Exception:  # noqa: BLE001 - no answer, or junk
+        return None, term
 
 
 def probe_folder(machine: str, folder: str, runner: Runner = None) -> Tuple[str, bool]:
@@ -3619,6 +3722,12 @@ def paste_to_view(text: str, win: Path = WINDOW) -> bool:
         loaded = tmux("paste-buffer", "-p", "-d", "-b", "hcgui-paste", "-t", view) is not None
     tmux("select-pane", "-t", view)
     return loaded or not text
+
+
+def role_text(text: str, had: int = 0) -> str:
+    """A role in one's own words: one line, in any language, at most ROLE_MAX characters; a longer one set by hand
+    (`had`: its length) is not cut."""
+    return printable(text.replace("\r", " ").replace("\n", " "))[:max(ROLE_MAX, had)]
 
 
 def prompt_text(text: str) -> str:
@@ -4045,18 +4154,72 @@ class Prompt:
     accept: Tuple[str, ...] = ()
     data: Tuple[str, ...] = ()
     by_mouse: bool = False  # opened from a right-click menu: a click in another pane cancels it
+    # "role" (one's own words; `own`: those it had)
+    half: bytes = b""  # "role": the first bytes of a letter outside ASCII, until its last one comes
+
+    def type_role(self, key: int) -> None:
+        """A key typed into a role: any letter. curses gives one outside ASCII byte by byte (UTF-8)."""
+        self.half += bytes([key])
+        try:
+            self.text, self.half = role_text(self.text + self.half.decode(), len(self.text)), b""
+        except UnicodeDecodeError as exc:
+            if exc.reason != "unexpected end of data":
+                self.half = b""
 
 
 @dataclass
 class Menu:
     """The open action menu: the row it belongs to, its entries, the selected one. `by_mouse`: opened with a right
-    click, so it takes clicks only (keys typed then were meant for the terminal: a key closes it)."""
+    click, so it takes clicks only (keys typed then were meant for the terminal: a key closes it).
+
+    `every`: a list to pick from (role_entries), of which `entries` is the part on screen, from entry `at`
+    (menu_page). It takes clicks and keys, and a letter goes to the next entry that starts with it. `back`: opened
+    from a right-click menu, so the keyboard goes back to the view once it is gone."""
 
     item: Item
     title: str
     entries: List[Entry]
     selected: int = 0
     by_mouse: bool = False
+    every: List[Entry] = field(default_factory=list)
+    at: int = 0
+    back: bool = False
+    room: int = 0  # the lines the part on screen was cut for (fit)
+    role: str = ""  # the role its terminal had when the list opened
+    row: int = 0  # the line of its row when last drawn: the list stays there when a "needs you" row goes
+
+    def fit(self, room: int) -> None:
+        """Cut the part on screen for `room` lines. Other lines than before (the window's size, a warning below):
+        the selected entry stays selected; "More…" too, and once it is gone nothing that sets a role."""
+        if self.room and room != self.room:
+            more = self.entries[self.selected].action == "role more"
+            index = self.at + self.selected
+            if len(self.every) <= room:
+                self.at, self.selected = 0, 0 if more else index
+            elif more:
+                self.selected = room - 1
+            else:
+                self.at = self.at if self.selected < room - 1 else index
+                self.selected = index - self.at
+        self.room, self.entries = room, menu_page(self.every, self.at, room)
+        self.selected = min(self.selected, len(self.entries) - 1)
+
+    def more(self) -> None:
+        """The next part of the list; after the last one the first."""
+        self.at += len(self.entries) - 1
+        self.at, self.selected = self.at if self.at < len(self.every) else 0, 0
+
+    def jump(self, letter: str) -> None:
+        """To the next entry that starts with `letter`, after the selected one, on whichever part it is."""
+        now = self.at + self.selected
+        order = [*range(now + 1, len(self.every)), *range(0, min(now + 1, len(self.every)))]
+        hit = next((i for i in order if self.every[i].label.lower().startswith(letter)), None)
+        if hit is None:
+            return
+        if len(self.every) > len(self.entries) or self.at:  # in parts: the one that starts with it
+            self.at, self.selected = hit, 0
+        else:
+            self.selected = hit
 
 
 @dataclass
@@ -4086,6 +4249,7 @@ class Engine:
         self.state = state
         self.win = win
         self.terms: List[Term] = []
+        self.gone_since: Dict[str, float] = {}  # a server left out of `hc ls`: when it last answered (left_out)
         self.machines: List[Machine] = []  # from `hc machine ls`: servers without terminals show too
         self.infos: Dict[str, Info] = {}  # per address, from `hc get`
         self.info_time = 0.0  # when all of them were last fetched
@@ -4099,6 +4263,10 @@ class Engine:
         self.full_due = False
         self.cache: Tuple[Tuple[int, int, bool], List[Group], List[Group]] = ((-1, -1, False), [], [])
         self.cur = read_text(state / "group")  # current group key
+        self.started = time.monotonic()
+        self.home_seen = False  # was a terminal of the home server listed since the start (home_awaited)?
+        self.cur_listed = False  # was the current group listed since the start (home_awaited)?
+        self.open_due = False  # begin had to show a terminal and could not yet: sync does, once
         self.last = read_last(state)
         self.written: Tuple[object, ...] = ()  # what the last snapshot was written for (sync)
         self.written_at = 0.0
@@ -4149,6 +4317,8 @@ class Engine:
             with self.lock:
                 infos = dict(self.infos)
             if terms is not None:
+                kept, silent = self.left_out(terms, machines)
+                terms = terms + kept
                 home = home_machine(terms, self.first(machines))
                 # the home machine's terminals (space, parent, account, the program in front), and anywhere else
                 # Claude Code (its account) and the shells (the program in front)
@@ -4156,17 +4326,19 @@ class Engine:
                           if t.machine == home or t.agent == CLAUDE_AGENT or t.agent in PLAIN_PROGRAMS]
                 now = time.monotonic()
                 full = full or now - self.info_time >= INFO_SECONDS
-                fetch = [a for a in wanted if full or a not in infos or a in also]
+                fetch = [a for a in wanted if (full or a not in infos or a in also) and machine_of(a) not in silent]
                 for address, info in fetch_infos(fetch).items():
                     info = info if info is not None else infos.get(address, Info())
-                    # off the home machine only the account and the program in front count: no space, and ending()
-                    # keeps to known parents; a shell of the right pane keeps its parent (the tab it belongs to)
+                    # off the home machine only the account, the role and the program in front count: no space, and
+                    # ending() keeps to known parents; a shell of the right pane keeps its parent (its tab)
                     infos[address] = info if machine_of(address) == home else Info(
                         account=info.account, foreground=info.foreground, pane=info.pane,
-                        parent=info.parent if info.pane else "", dies=info.dies)
+                        parent=info.parent if info.pane else "", dies=info.dies,
+                        created=info.created if info.pane else 0, role=info.role)
                 infos = {a: infos[a] for a in wanted if a in infos}
                 if full:
                     self.info_time = now
+                self.home_seen = self.home_seen or home != LOCAL
             with self.lock:
                 if terms is not None:
                     self.terms, self.infos, self.listed = terms, infos, True
@@ -4175,6 +4347,36 @@ class Engine:
                 self.error = error
                 self.version += 1
         self.loaded.set()
+
+    def left_out(self, terms: Sequence[Term],
+                 machines: Optional[Sequence[Machine]]) -> Tuple[List[Term], Set[str]]:
+        """The terminals `hc ls` left out, and the servers among theirs that do not answer at all now. hc gives each
+        machine 3 seconds and lists nothing of one that needs longer, without an error (herdr-core issue 698): its
+        spaces would go, and with the home machine's the home itself would move to this Mac. So when a server had
+        terminals and now has none, each is asked for (ask_terminal): one that runs stays, one that ended goes at
+        once, one without an answer stays until GONE_SECONDS after the server's last answer. One terminal of each
+        server first, the others only when that one got an answer: a silent server costs one wait of 5 seconds, not
+        one per terminal. Nothing is kept of a server that `hc machine ls` no longer knows."""
+        now = time.monotonic()
+        with self.lock:
+            last = list(self.terms)
+            known = {m.name for m in (self.machines if machines is None else machines)}
+        listed = {t.machine for t in terms}
+        missing = [t for t in last if t.machine in known and t.machine != LOCAL and t.machine not in listed]
+        self.gone_since = {t.machine: self.gone_since.get(t.machine, now) for t in missing}
+        if not missing:
+            return [], set()
+        probes = {t.machine: t for t in reversed(missing)}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(missing))) as pool:
+            asked = dict(zip((t.address for t in probes.values()), pool.map(ask_terminal, probes.values())))
+            silent = {t.machine for t in probes.values() if asked[t.address][0] is None}
+            rest = [t for t in missing if t.address not in asked and t.machine not in silent]
+            asked.update(zip((t.address for t in rest), pool.map(ask_terminal, rest)))
+        answers = [asked.get(t.address, (None, t)) for t in missing]
+        answered = time.monotonic()  # not `now`: a busy server's answers take their time
+        self.gone_since.update({t.machine: answered for runs, t in answers if runs})
+        return [t for runs, t in answers
+                if runs or (runs is None and now - self.gone_since[t.machine] < GONE_SECONDS)], silent
 
     def refresh_forever(self) -> None:
         poke = self.win / "poke"
@@ -4259,6 +4461,15 @@ class Engine:
             self.cur = key
             write_atomic(self.state / "group", key + "\n")
 
+    def home_awaited(self) -> bool:
+        """A start (a new window, the sidebar brought back) while `hc ls` leaves the home server out: left_out knows
+        none of its terminals yet, so its saved space looks gone. It keeps its place until GONE_SECONDS after the
+        start, or until the server or that space was listed once."""
+        first = self.first()
+        with self.lock:
+            waits = not self.home_seen and not self.cur_listed and any(m.name == first for m in self.machines)
+        return waits and bool(self.cur) and time.monotonic() - self.started < GONE_SECONDS
+
     def holds(self, key: str, address: str) -> bool:
         """Does the group `key` (as drawn now) hold the terminal at `address`?"""
         group = self.find_group(key)
@@ -4299,7 +4510,8 @@ class Engine:
         self.seen = (shown, holder.key if holder else "")
         self.unlisted = shown if shown and not self.listed_now(shown) else ""
         self.look(shown)
-        if listed and everything and self.cur not in [g.key for g in everything]:
+        self.cur_listed = self.cur_listed or (listed and self.cur in [g.key for g in everything])
+        if listed and everything and self.cur not in [g.key for g in everything] and not self.home_awaited():
             self.set_current(fallback_group(spaces, rigs, holder.key if holder else ""))
         self.title = self.title_for(shown)
         if (shown, self.title) != self.title_written:  # only on a change: view.sh reads it before each attach
@@ -4315,6 +4527,10 @@ class Engine:
             write_snapshot(group, self.win, servers=self.server_names(group), shown=shown, shown_title=self.title,
                            everything=self.all_terms(), infos=infos, names=self.names)
             self.written, self.written_at = stamp, now
+        if self.open_due and (shown or self.find_group(self.cur)):
+            self.open_due = False
+            if not shown:
+                self.show_group(self.cur)
 
     def seen_now(self) -> Dict[str, int]:
         """seen.json (shared by all windows: one person uses them all, a look in any window counts), read again only
@@ -4408,17 +4624,20 @@ class Engine:
             self.extras_wake.clear()
 
     def show_group(self, key: str, address: str = "") -> bool:
-        """Make `key` the current group and show `address`, else its remembered terminal, else its first tab. False
-        when the group is gone or empty (nothing changes then)."""
+        """Make `key` the current group and show `address`, else its remembered terminal, else its first tab (not
+        the shell of a right pane). False when the group is gone or empty (nothing changes then)."""
         group = self.find_group(key)
         if not group or not group.terms:
             return False
         addresses = [t.address for t in group.terms]
         if address not in addresses:
             address = self.last.get(key, "")
-        target = address if address in addresses else addresses[0]
+        if address not in addresses:
+            with self.lock:
+                in_pane = right_children(group.terms, self.infos).values()
+            address = next((a for a in addresses if a not in in_pane), addresses[0])
         self.set_current(key)
-        show(target, self.win, self.title_for(target))
+        show(address, self.win, self.title_for(address))
         self.sync()
         return True
 
@@ -4442,11 +4661,13 @@ class Engine:
         holder = self.group_of(shown) if shown else None
         if attached and holder is not None:
             self.set_current(holder.key)
-        elif listed and (spaces or rigs) and self.cur not in [g.key for g in spaces + rigs]:  # none saved, or gone
+        elif listed and (spaces or rigs) and self.cur not in [g.key for g in spaces + rigs] \
+                and not self.home_awaited():  # none saved, or gone
             self.set_current(fallback_group(spaces, rigs, holder.key if holder else ""))
         self.sync()
         if autoopen and self.cur and not attached:
-            self.show_group(self.cur)  # show only: the keyboard stays where it is
+            # show only: the keyboard stays where it is. Not there yet (the server away): once it is, or another is
+            self.open_due = not self.show_group(self.cur) and (not listed or self.home_awaited())
 
     def drive(self, autoopen: bool, beat: float = ENGINE_BEAT) -> None:
         """The tab bar's engine thread: a start (begin), then a sync every `beat` seconds until stop(). It never
@@ -4519,6 +4740,7 @@ class Sidebar(Engine):
         self.arrow_y = -1  # the line of "‹" (fold, or hide in the strip), for clicks
         self.open_y = -1  # the strip's line of "›" (open), for clicks
         self.menu: Optional[Menu] = None  # the open action menu
+        self.role_hook = True  # does Claude Code run role.sh where the last list of roles came from (ask_role)?
         self.menu_at: Optional[MenuBox] = None  # where it was drawn, for clicks
         # Presses are dropped until then (MOUSE_QUIET): the second press of a double click never acts on the row
         # under a menu that the first one closed.
@@ -4994,6 +5216,60 @@ class Sidebar(Engine):
         except Exception as exc:  # noqa: BLE001
             self.notice.say("move: " + describe_error(exc))
 
+    def ask_role(self, item: Item, back: bool = False) -> None:
+        """"Role assignment": the list to pick from (role_entries). The agents are those of the terminal's own
+        machine and of the folder its program runs in (`hc ls` has the one it was started in; a `cd` before `claude`
+        is usual), so asked each time (ROLES_SCRIPT), and its role as it is now. Without an answer one's own words
+        are still there."""
+        term = self.term_of(item.address)
+        if term is None:
+            self.notice.say("that terminal has ended")
+            return
+        self.busy("looking for agents…")
+        roles: List[str] = []
+        self.role_hook = True
+        with self.lock:
+            role = self.infos.get(item.address, Info()).role
+        try:
+            raw = run_hc("get", item.address, "--json", timeout=5.0)
+            folder, role = parse_folder(raw) or term.cwd, parse_info(raw, item.address).role
+            roles, self.role_hook = parse_roles(run_hc(*exec_args(term.machine, ROLES_SCRIPT), "roles", folder,
+                                                      timeout=ROLES_TIMEOUT))
+            self.notice.clear()
+        except Exception as exc:  # noqa: BLE001
+            self.notice.say("agents: " + describe_error(exc))
+        every = role_entries(roles, role)
+        self.menu = Menu(item, "role of " + term.shown, every, every=every, back=back, role=role)
+
+    def pick_role(self, what: str, menu: Menu) -> None:
+        """An entry of that list: `what` is "write", "none", "more" or the role itself ("agent:<name>")."""
+        address = menu.item.address
+        if what == "more":
+            menu.more()
+            self.menu = menu
+        elif what == "write":
+            words = "" if role_agent(menu.role) else menu.role
+            self.prompt = Prompt("role", menu.title + ":", words, address=address, own=words, by_mouse=menu.back)
+        else:
+            self.set_role(address, "" if what == "none" else what)
+
+    def set_role(self, address: str, role: str) -> str:
+        """Set the terminal's label "role" ("" removes it). Nothing is typed into the terminal: Claude Code gets it
+        from role.sh, with its next prompt. The error when it could not be saved, else ""."""
+        role = role.strip()
+        try:
+            run_hc("label", address, "role=" + role)
+            self.refresh_once(also=(address,))
+        except Exception as exc:  # noqa: BLE001
+            self.notice.say("role: " + describe_error(exc))
+            return describe_error(exc)
+        if not self.role_hook:
+            self.notice.say("saved, but Claude Code there does not run role.sh yet (README: Role assignment)",
+                            lines=NOTICE_LINES)
+        else:
+            self.notice.say("role set for its next prompt" if role else "role removed", bad=False)
+        return ""
+
     def submit(self, prompt: Prompt) -> None:
         if prompt.kind == "space":
             self.new_space(prompt.text)
@@ -5001,6 +5277,11 @@ class Sidebar(Engine):
             self.move_agent(prompt.address, prompt.text)
         elif prompt.kind == "rename":
             self.rename(prompt)
+        elif prompt.kind == "role":
+            if prompt.text.strip() or prompt.own:  # an emptied line removes the words it held, an empty one nothing
+                error = self.set_role(prompt.address, prompt.text)
+                if error:  # the words stay, to try again
+                    self.prompt = replace(prompt, title=f"not saved: {error}. Enter tries again:")
         elif prompt.kind == "rig_target":
             self.rig_target_given(prompt.text)
         elif prompt.kind == "rig_name":
@@ -5030,8 +5311,8 @@ class Sidebar(Engine):
             self.menu = Menu(item, usage_shown(item.address, self.names), entries, by_mouse=by_mouse)
             return
         group = self.find_group(item.group) if item.group else None
+        term = self.term_of(item.address) if item.kind in ("agent", "needs") else None
         if item.kind in ("agent", "needs"):
-            term = self.term_of(item.address)
             title = term.shown if term else item.address
         elif item.kind in PLUS_TEXT:
             title = PLUS_TEXT[item.kind]
@@ -5043,12 +5324,13 @@ class Sidebar(Engine):
         # "Show usage" only while they are hidden (menu_entries); with HCGUI_USAGE=0 there is nothing to show
         usage = read_usage_shown(self.state) or not usage_enabled()
         self.menu = Menu(item, title, menu_entries(item, group, self.first(), self.servers_shown(),
-                                                   read_agents_shown(self.state), read_devs_shown(self.state), usage),
+                                                   read_agents_shown(self.state), read_devs_shown(self.state), usage,
+                                                   term is not None and term.agent == CLAUDE_AGENT),
                          by_mouse=by_mouse)
 
     def run_entry(self, entry: Entry, item: Item) -> None:
         """What a menu entry does: the same as its direct key."""
-        self.menu = None
+        menu, self.menu = self.menu, None
         if item.kind != USAGE_KIND:  # a usage line is no row: the cursor stays
             self.cursor = item
         if entry.action == "open":
@@ -5075,6 +5357,10 @@ class Sidebar(Engine):
             self.toggle_usage()
         elif entry.action == "refresh":
             self.refresh_now()
+        elif entry.action == "role":
+            self.ask_role(item, back=menu is not None and menu.by_mouse)
+        elif entry.action.startswith("role ") and menu is not None:
+            self.pick_role(entry.action[len("role "):], menu)
         elif entry.action == "browse":
             self.activate(item)
 
@@ -5188,13 +5474,13 @@ class Sidebar(Engine):
             send_keys_to_view([key] + drain_keys(self.s.scr), self.win)
             self.forward_until = time.monotonic() + FORWARD_GRACE
             return
-        if key in (curses.KEY_UP, ord("k")):
+        if key == curses.KEY_UP or key == ord("k") and not menu.every:
             menu.selected = max(0, menu.selected - 1)
-        elif key in (curses.KEY_DOWN, ord("j")):
+        elif key == curses.KEY_DOWN or key == ord("j") and not menu.every:
             menu.selected = min(len(menu.entries) - 1, menu.selected + 1)
         elif key in (curses.KEY_ENTER, 10, 13):
             self.run_entry(menu.entries[menu.selected], menu.item)
-        elif key in (27, ord(MENU_KEY), ord("q"), MENU_FKEY):
+        elif key == 27 or not menu.every and key in (ord(MENU_KEY), ord("q"), MENU_FKEY):
             self.menu = None
         elif key == curses.KEY_MOUSE:
             click = click if click is not None else read_mouse()
@@ -5205,6 +5491,8 @@ class Sidebar(Engine):
             if what == "entry":
                 menu.selected = index
                 self.run_entry(menu.entries[index], menu.item)
+                if self.menu is not None and self.menu is not menu:  # a new list, after waiting for hc: a double
+                    self.mouse_quiet = time.monotonic() + MOUSE_QUIET  # click's second press picks nothing from it
                 if menu.by_mouse and self.prompt is not None:
                     self.prompt.by_mouse = True
             elif what == "outside":
@@ -5213,10 +5501,14 @@ class Sidebar(Engine):
                     self.right_press(click)  # was needed first)
             if menu.by_mouse and self.menu is None and self.prompt is None and not self.help:
                 focus_view(self.win)  # a right-click menu gone without a question: the keyboard back to the view
+        elif menu.every and 32 <= key < 127:
+            menu.jump(chr(key).lower())
         elif 32 <= key < 127:
             entry = next((e for e in menu.entries if e.key == chr(key).lower()), None)
             if entry is not None:
                 self.run_entry(entry, menu.item)
+        if menu.back and self.menu is None and self.prompt is None:
+            focus_view(self.win)  # the list a right-click menu opened: as above
 
     def right_press(self, click: Tuple[int, int, int]) -> None:
         """A right press at (x, y): the menu of the row drawn there, or of a usage line; nothing elsewhere (the
@@ -5411,7 +5703,9 @@ class Sidebar(Engine):
             for i, line in enumerate(question):
                 s.put(last - reserved + i, 0, line, curses.color_pair(ASK_PAIR))
             typed = "> " + self.prompt.text + "_"
-            s.put(last - 1, 0, typed if len(typed) < width else "…" + typed[-(width - 2):], ask_attr())
+            while text_width(typed) >= width:  # its end stays on screen (a role may hold two-column letters)
+                typed = "…" + typed[2:] if len(typed) > 2 else ""
+            s.put(last - 1, 0, typed, ask_attr())
         elif notice and reserved:
             lines = said if len(said) <= reserved else prompt_lines(notice, "", max(1, width - 1), reserved)
             for i, line in enumerate(lines):
@@ -5450,8 +5744,9 @@ class Sidebar(Engine):
 
     def draw_menu(self, height: int, width: int, items: Sequence[Item]) -> None:
         """The open menu, over everything else, next to its row (menu_box). A menu whose row has gone (ended, deleted
-        in another window) closes. A usage line's menu goes above the first of them, so it covers none; it closes
-        once its subscription's line is not drawn (hidden, a failed check, a short pane, its file gone)."""
+        in another window) closes; a list to pick from only with its terminal, not with its "needs you" row. A usage
+        line's menu goes above the first of them, so it covers none; it closes once its subscription's line is not
+        drawn (hidden, a failed check, a short pane, its file gone)."""
         self.menu_at = None
         menu = self.menu
         if menu is None:
@@ -5461,14 +5756,18 @@ class Sidebar(Engine):
                 self.menu = None
                 return
             row_y = room = self.usage_ys[0]
-        elif menu.item not in items:
+        elif menu.item not in items and not (menu.every and self.term_of(menu.item.address)):
             self.menu = None
+            if menu.back:
+                focus_view(self.win)  # letters typed on in the list would act on the sidebar
             return
         else:
-            row_y = next((y for y, item in self.rows.items() if item == menu.item), 0)
+            row_y = menu.row = next((y for y, item in self.rows.items() if item == menu.item), menu.row)
             # the arrow lines, the keychain warning and the usage lines stay readable
             room = next((y for y in (*self.usage_ys[:1], self.keychain_y, self.open_y, self.arrow_y) if y > row_y),
                         height)
+        if menu.every:
+            menu.fit(max(1, room - 2))  # 2: its border
         # a menu opened with a right click takes clicks only: no keys shown, nothing selected
         entries = [replace(e, key="") for e in menu.entries] if menu.by_mouse else menu.entries
         selected = -1 if menu.by_mouse else menu.selected
@@ -5667,7 +5966,7 @@ class Sidebar(Engine):
         """A menu opened with a right click, and any question, go once another pane has the keyboard (a click
         there): they would stay on screen, with no key to reach them. One tmux call a round, only while such a menu
         or a question is open."""
-        mouse_menu = self.menu is not None and self.menu.by_mouse
+        mouse_menu = self.menu is not None and (self.menu.by_mouse or self.menu.back)
         pane = own_pane()
         if (mouse_menu or self.prompt is not None) and pane and pane_active(pane) is False:
             self.menu = None  # a question too: with the keyboard elsewhere it can no longer be answered
@@ -5696,6 +5995,8 @@ class Sidebar(Engine):
             prompt.text = prompt.text[:-1]
         elif key == 21:  # ctrl+U: clear the line (a rename starts with the current name filled in)
             prompt.text = ""
+        elif prompt.kind == "role" and 32 <= key < 256:
+            prompt.type_role(key)
         elif 32 <= key < 127 and len(prompt.text) < 200:
             prompt.text += chr(key)
         if prompt.by_mouse and self.prompt is None:
@@ -5855,7 +6156,10 @@ class Sidebar(Engine):
         text, else to the terminal in the view. d's question takes one key, never text: a paste is no y, so it
         cancels that question and goes on to the view (as at the tab bar's Close)."""
         if self.prompt is not None and self.prompt.kind != "delete":
-            self.prompt.text = (self.prompt.text + prompt_text(text))[:200]
+            if self.prompt.kind == "role":
+                self.prompt.text = role_text(self.prompt.text + text, len(self.prompt.text))
+            else:
+                self.prompt.text = (self.prompt.text + prompt_text(text))[:200]
             return
         self.cancel_prompt()
         self.menu = None
@@ -7787,5 +8091,16 @@ def main(argv: Sequence[str]) -> int:
     return 0
 
 
+def leave(status: int) -> None:
+    """End now. A normal end waits for every `hc get` still running in a thread (up to 5 seconds while a server does
+    not answer), and the pane would stand there dead."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    os._exit(status)
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    leave(main(sys.argv))

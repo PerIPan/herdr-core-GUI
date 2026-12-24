@@ -40,6 +40,20 @@ is not needed there, and needs `jq`):
 - The same line labels each terminal with its subscription (`hc label <terminal> account=<name>`), once per
   terminal. Nothing to do by hand.
 
+### Role assignment (hooks, optional)
+
+Only when the person wants them (README: Role assignment), on each machine and account whose agents should get roles:
+
+- `~/.local/share/hcgui/role.sh` is on that machine: the clone, or `git pull` in it when it is older. Without it the
+  hooks do nothing.
+- Back up `settings.json`, then add one entry to `hooks.SessionStart` and one to `hooks.UserPromptSubmit`. Entries
+  already there stay, unchanged and in their order. Show the person the difference.
+- Config folders that share one `settings.json` need it once.
+- Take the command from the README as it is: without its first part, some shells block every prompt once `role.sh` is
+  gone.
+- Check: `hc label <terminal> role="Say the word papaya"` on a terminal the person names, one prompt there, then
+  `hc label <terminal> role=`.
+
 ## 4. Never
 
 - Edit Ghostty's config or `~/.tmux.conf` (hcGUI reads neither).

@@ -41,6 +41,10 @@ rights asked. Machines and agents in the images are made up.
 - **Dev servers.** Pages served on the home machine, one row per port: by `node`, and by any program whose port
   `tailscale serve --tcp` opens to your Tailscale network. Checked every 60 seconds: a page that stops leaves the
   list. A click opens the page.
+- **Role assignment.** In a Claude Code agent's menu: a role picked from a list, the agent files
+  (`.claude/agents`) of its project and of its account, or written in one's own words. The agent gets it with its next prompt
+  and again after `/clear` and compaction; nothing is typed into its terminal. Shown below the tabs. Needs the
+  [setup below](#role-assignment).
 - **Menus.** A right click on a sidebar row opens its menu; a right click on another row opens that row's menu at
   once. A right click on a tab, or in the shown terminal, opens its menu at the pointer: New terminal, Split right,
   Rename, Move to space, Close.
@@ -48,12 +52,14 @@ rights asked. Machines and agents in the images are made up.
   section (Hide agents on an agent); a hidden section's Show is in every menu.
 - **Split right.** A shell in a pane right of the shown terminal, started as that terminal's child: the agent
   there finds it in `hc ls` (its `parent`), reads it (`hc read`), types into it (`hc send`, `hc keys`) and gets
-  no notes from it. One per terminal. Shown only beside its terminal, never as a
+  no notes from it. One per terminal: the oldest; a second one is a tab. Shown only beside its terminal, never as a
   tab; it ends with that terminal. A header on top: its name, its folder and `×`. `×`, or
   a right click in it, asks to close it in that header; `y` closes. A width dragged by hand is kept. Old lines are
   not rewrapped to a new width: herdr-core keeps them as they were printed; new lines use the full width. An agent
   opens one itself:
-  `hc run --bg --label pane=right zsh`, or `hc label <child> pane=right` for a child it started already.
+  `hc run --bg --label pane=right zsh`, or `hc label <child> pane=right` for a child it started already. Agents know
+  this only when told: put that line in their instructions (Claude Code: `~/.claude/CLAUDE.md`). Started with
+  `--no-parent` it is always a tab.
 - **Questions in orange.** What a key does (`y closes`, `enter saves`) and the answer being typed; a new space's
   or server's name also on its `+` row.
 - **Safe deletes.** Delete space and End terminal list everything that ends and end it on `y`, taken only after
@@ -88,7 +94,7 @@ show a status only when they report one.
 | herdr-core | `hc` at `~/.local/bin/hc`, machines added with `hc machine add`. Tested with 0.1.22 |
 | Python | `python3` 3.9 or newer with `curses`; the Xcode Command Line Tools' one is enough |
 | git | `xcode-select --install` |
-| jq | Only for the 5-hour usage, only on the home machine |
+| jq | Only for the 5-hour usage (on the home machine) and role assignment (on each machine whose agents get roles). Part of recent macOS versions |
 
 ## Install
 
@@ -108,7 +114,10 @@ Update, then close every hcGUI window and start the app again:
 git -C ~/.local/share/hcgui pull && sh ~/.local/share/hcgui/build.sh
 ```
 
-Remove:
+Another machine that holds the files for the 5-hour usage or role assignment: `git -C ~/.local/share/hcgui pull` there.
+
+Remove: take the hooks and the status line of hcGUI out of Claude Code's `settings.json` first, if they were set up,
+then:
 
 ```sh
 rm -rf /Applications/hcGUI.app ~/Applications/hcGUI.app ~/.local/share/hcgui ~/.local/state/hcgui
@@ -186,6 +195,45 @@ On the home machine:
 
 A right click on a line opens its menu: Rename, Refresh, Hide usage. A display name changes only what hcGUI draws.
 Hidden (`u`), the files are not read. Off for good with `HCGUI_USAGE=0`.
+
+## Role assignment
+
+A role is the terminal's herdr-core label `role`. Claude Code runs a program at the start of a session and with each
+prompt, and adds what it prints to the session ([hooks](https://code.claude.com/docs/en/hooks)). `role.sh` is such
+a program: it reads the label with `hc get` and prints the role. No login, no token, no connection of its own.
+
+On each machine and account whose agents should get their roles:
+
+1. Put the files there (this Mac has them already). `role.sh` needs `jq`.
+
+   ```sh
+   git clone https://github.com/PerIPan/herdr-core-GUI ~/.local/share/hcgui
+   ```
+
+   There already, for the 5-hour usage: `git -C ~/.local/share/hcgui pull`.
+
+2. Add both hooks to `~/.claude/settings.json`, beside the ones already there (and to each other Claude Code config
+   folder's `settings.json`):
+
+   ```json
+   {"hooks": {
+     "SessionStart": [{"hooks": [{"type": "command", "timeout": 5, "command": "[ ! -r \"$HOME/.local/share/hcgui/role.sh\" ] || sh \"$HOME/.local/share/hcgui/role.sh\""}]}],
+     "UserPromptSubmit": [{"hooks": [{"type": "command", "timeout": 5, "command": "[ ! -r \"$HOME/.local/share/hcgui/role.sh\" ] || sh \"$HOME/.local/share/hcgui/role.sh\""}]}]
+   }}
+   ```
+
+3. Right click an agent, Role assignment, pick one. While `role.sh` is not there, or no Claude Code config folder there
+   has the hooks, the role is saved and shown, and hcGUI says that Claude Code there does not run `role.sh` yet.
+
+The list: "Write your own…" (up to 500 characters), "No role" while there is one, then the agent files by name:
+those directly in `.claude/agents` of the folder Claude Code runs in or of one above it, and in `agents` of the
+account's config folders (`~/.claude`, `~/.claude-*`). Not listed: files in subfolders, and names with anything but
+`A-Z a-z 0-9 . _ -`. Of two files with one name the project's counts, then the one of the session's own config folder.
+
+The role is the file's text only: its model and its tools do not apply. Of a file over 9,000 bytes the agent gets the
+description and the path. The whole text is given once per session, and again after `/clear` and compaction; each
+other prompt gets one line that names the role. A changed or removed role comes with the next prompt.
+By hand: `hc label <terminal> role=agent:<name>`, `role="<words>"`, or `role=` for none.
 
 ## Keys
 
@@ -267,6 +315,9 @@ folder's name.
 
 ## Limits
 
+- A server too busy to answer herdr-core within 3 seconds is left out of its list without an error. hcGUI then asks
+  for its terminals: those that run stay listed; they go once the server has not answered for 20 seconds (seen at the
+  next check, up to 10 seconds later).
 - macOS only. Built against herdr-core 0.1.21's output, tested with 0.1.22; other versions untested.
 - herdr-core 0.1.22 cannot rename a terminal: a rename is a display name in hcGUI only.
 - Keychain check and dev servers expect the home machine to be a Mac. Dev servers: only the home account's own,
@@ -282,6 +333,10 @@ folder's name.
 - 5-hour usage: the last number a session on the home machine saw; use on claude.ai, the phone apps or another
   machine shows with the next answer there. claude.ai subscriptions only, not API keys. Tried with Claude Code
   2.1.331, two subscriptions, one Mac mini.
+- Role assignment: Claude Code only. A role guides the agent, it does not limit it: what the user asks comes first,
+  and no tool is taken away. Every program that may use the account's herdr-core can read or set it. It belongs to
+  the terminal and ends with it. A subagent that starts fresh and a `claude -p` started by the agent do not get it; a fork has it with the conversation.
+  Tried with Claude Code 2.1.358.
 - tmux sits between Ghostty and the terminal: Ghostty's scrollback and search see what tmux draws.
 - Not tried in Ghostty itself: drops, and the keychain warning with a really locked keychain. The tests use a
   stand-in `hc`.

@@ -1499,9 +1499,11 @@ class FakeHc:
         self.dirs = set()
         # `hc exec --json` of the keychain check and of the dev servers: (exit code, stderr) and DEV_SCRIPT's output;
         # of the 5-hour usage: USAGE_SCRIPT's output (no files: nothing), or None for an exec that fails
+        self.roles = "hook\n"  # what ROLES_SCRIPT prints; None: no answer
         self.keychain = (0, 'Keychain "/Users/x/Library/Keychains/login.keychain-db" no-timeout\n')
         self.lsof = ""
         self.usage = ""
+        self.unlisted, self.unanswered = set(), set()  # addresses `hc ls` leaves out; those `hc get` cannot ask
         self.puts = []  # (address, local path, its size, its first bytes) of each `hc put`
         self.put_answer = None  # a put's stdout instead of the JSON it would print (junk, for the tests)
         self.put_error = None  # (kind, message, exit code) a put fails with
@@ -1524,7 +1526,7 @@ class FakeHc:
         if self.fail:
             raise subprocess.CalledProcessError(1, "hc", stderr=self.fail)
         if args[:2] == ("ls", "--json"):
-            return json.dumps({"terminals": self.terms})
+            return json.dumps({"terminals": [t for t in self.terms if t["address"] not in self.unlisted]})
         if args[:3] == ("machine", "ls", "--json"):  # a machine: its name, or (name, ssh target)
             pairs = [(m, m) if isinstance(m, str) else m for m in self.machines]
             return json.dumps({"machines": [{"name": n, "target": t, "id": "x", "host": n, "version": "0.1.21",
@@ -1537,11 +1539,18 @@ class FakeHc:
             self.terms = [t for t in self.terms if not t["address"].startswith(args[2] + "/")]
             return json.dumps({"removed": args[2]})
         if args[0] == "get":
-            info = self.infos.get(args[1], {})
+            if args[1] in self.unanswered:  # its machine is too busy, or away
+                raise hc_error("machine_unreachable", "no answer")
+            if args[1] in self.finished:
+                return json.dumps({"state": "finished"})
+            if self.find(args[1]) is None and args[1] not in self.unlisted:
+                raise hc_error("not_found", f'no terminal "{args[1]}"', 3)
+            info, listed = self.infos.get(args[1], {}), self.find(args[1]) or {}
             # "foreground": the leader of its foreground process group ({"pid", "name", "argv", "cwd"}), when given
-            return json.dumps({"labels": info.get("labels", {}), "parent": info.get("parent"),
+            return json.dumps({"state": "live", "labels": info.get("labels", {}), "parent": info.get("parent"),
                                "die_with_parent": info.get("dies", True), "foreground": info.get("foreground"),
-                               "reported": info.get("reported", False)})
+                               "status": {"app": "x", "state": listed["status"]} if listed.get("status") else None,
+                               "turn": listed.get("turn", 0), "reported": info.get("reported", False)})
         if args[0] == "run":
             address = f"t{50 + len(self.terms) + len(self.finished)}"
             if "--on" in args:  # a terminal on another machine: listed with its machine in front
@@ -1553,10 +1562,18 @@ class FakeHc:
                 self.infos[address] = {"labels": {"space": args[args.index("--label") + 1].split("=", 1)[1]}}
             return json.dumps({"address": address})
         if args[0] == "label":
-            self.infos.setdefault(args[1], {})["labels"] = {"space": args[2].split("=", 1)[1]}
+            labels = self.infos.setdefault(args[1], {}).setdefault("labels", {})
+            key, _, value = args[2].partition("=")
+            labels.pop(key, None)
+            if value:
+                labels[key] = value
             return "{}"
         if args[0] == "exec" and hcgui.KEYCHAIN_SCRIPT in args:
             return exec_json(*self.keychain)
+        if args[0] == "exec" and hcgui.ROLES_SCRIPT in args:
+            if self.roles is None:
+                raise hc_error("machine_unreachable", "mini: not connected")
+            return exec_json(0, "", self.roles)
         if args[0] == "exec" and hcgui.DEV_SCRIPT in args:
             return exec_json(0, "", self.lsof)
         if args[0] == "exec" and hcgui.USAGE_SCRIPT in args:
@@ -4684,7 +4701,7 @@ class ActionTests(unittest.TestCase):
         self.go(hcgui.Item("agent", "space:dev", "t1"))
         self.key("a")
         self.assertEqual(self.side.mode, "open")
-        self.assertEqual([e.action for e in self.side.menu.entries], ["open", "rename", "move", "end", "agents"])
+        self.assertEqual([e.action for e in self.side.menu.entries], ["open", "rename", "role", "move", "end", "agents"])
 
     def test_right_click_opens_the_rows_menu_and_clicks_inside_and_outside(self):
         row = self.line_of(hcgui.Item("group", "rig:vps", ""))
@@ -5378,7 +5395,7 @@ class ScriptTests(unittest.TestCase):
     def test_build_needs_tmux_and_the_new_files(self):
         text = (ROOT / "build.sh").read_text()
         self.assertIn('echo "hcGUI: tmux not found (brew install tmux)" >&2; exit 1', text)
-        self.assertIn("for f in hcgui.py view.sh start.sh hcgui.tmux.conf usage.sh; do", text)
+        self.assertIn("for f in hcgui.py view.sh start.sh hcgui.tmux.conf usage.sh role.sh; do", text)
 
     def test_launcher_types_start_sh_into_one_window(self):
         text = (ROOT / "build.sh").read_text()
@@ -8759,6 +8776,157 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(read(HCGUI_SHARED_MARK="xy", HCGUI_DEV_PROGRAM="a b")[3:5], ["³", "node"])
         self.assertFalse(self.state.exists())  # importing creates no folder
 
+    def test_first_show_of_a_space_skips_the_right_panes_shell(self):
+        hc = FakeHc([term("mini/t1", "/Users/x/dev/api", "claude-code", "web"),
+                     term("mini/t2", "/Users/x/dev/api", "zsh", "a-log")], machines=[("mini", "me@mini")])
+        hc.infos["mini/t2"] = {"labels": {"pane": "right"}, "parent": "t1"}
+        engine = self.engine(hc, "mini")
+        self.assertEqual([t.address for t in engine.find_group("space:api").terms], ["mini/t2", "mini/t1"])
+        self.assertTrue(engine.show_group("space:api"))
+        self.assertEqual(hcgui.current_target(engine.win), "mini/t1")
+
+    def test_a_busy_machine_keeps_its_terminals(self):
+        # hc leaves every terminal of a machine that does not answer in time out of its list, without an error
+        # (herdr-core issue 698): the home machine must not become this Mac meanwhile
+        hc = FakeHc([term("mini/t1", "/Users/x/dev/api", "claude-code"), term("mini/t2", "/Users/x/dev/web", "zsh"),
+                     term("t1", "/Users/me", "zsh")], machines=[("mini", "me@mini")])
+        engine = self.engine(hc, "mini")
+        listed = lambda: [t.address for t in engine.terms]
+        now = [1000.0]
+        with mock.patch.object(hcgui.time, "monotonic", lambda: now[0]):
+            hc.unlisted = {"mini/t1", "mini/t2"}  # left out of the list, yet each one answers
+            for _ in range(3):
+                now[0] += 60
+                engine.refresh_once()
+                self.assertEqual(sorted(listed()), ["mini/t1", "mini/t2", "t1"])
+                self.assertEqual(engine.home(), "mini")
+            hc.unanswered = {"mini/t1", "mini/t2"}  # no answer at all: kept for GONE_SECONDS, then gone
+            now[0] += hcgui.GONE_SECONDS - 1
+            engine.refresh_once()
+            self.assertEqual(engine.home(), "mini")
+            now[0] += hcgui.GONE_SECONDS + 1
+            engine.refresh_once()
+            self.assertEqual(listed(), ["t1"])
+            hc.unlisted = hc.unanswered = set()  # back
+            engine.refresh_once()
+            self.assertEqual(engine.home(), "mini")
+
+    def test_a_silent_machine_is_asked_once_a_round(self):
+        # one call that runs into its 5 seconds, not one per terminal: the refresh waits for it
+        hc = FakeHc([term(f"mini/t{i}", "/Users/x/dev/api") for i in range(24)] + [term("t1", "/Users/me")],
+                    machines=[("mini", "me@mini")])
+        engine = self.engine(hc, "mini")
+        hc.unlisted = hc.unanswered = {f"mini/t{i}" for i in range(24)}
+        for full in (False, True):  # also when every label is due
+            hc.calls.clear()
+            engine.refresh_once(full)
+            self.assertEqual(len([c for c in hc.calls if c[0] == "get" and c[1].startswith("mini/")]), 1, full)
+            self.assertEqual(len(engine.terms), 25)
+
+    def test_the_wait_counts_from_the_last_answer(self):
+        hc = FakeHc([term("mini/t1", "/Users/x/dev/api"), term("t1", "/Users/me")], machines=[("mini", "me@mini")])
+        engine = self.engine(hc, "mini")
+        now = [1000.0]
+
+        hc.unlisted = {"mini/t1"}
+        ask = hcgui.ask_terminal
+
+        def slow_ask(term, runner=None):
+            now[0] += hcgui.GONE_SECONDS  # the answers of a busy machine take their time
+            return ask(term, runner)
+
+        with mock.patch.object(hcgui.time, "monotonic", lambda: now[0]):
+            with mock.patch.object(hcgui, "ask_terminal", slow_ask):
+                engine.refresh_once()
+            hc.unanswered = {"mini/t1"}
+            now[0] += 5
+            engine.refresh_once()  # 5 s after the last answer
+            self.assertEqual(engine.home(), "mini")
+
+    def test_a_terminal_left_out_shows_its_status_now(self):
+        hc = FakeHc([term("mini/t1", "/Users/x/dev/api", "claude-code", "web", "working")],
+                    machines=[("mini", "me@mini")])
+        engine = self.engine(hc, "mini")
+        hc.unlisted = {"mini/t1"}
+        hc.terms[0].update(status="blocked", turn=7)
+        engine.refresh_once()
+        self.assertEqual([(t.status, t.turn, t.name) for t in engine.terms], [("blocked", 7, "web")])
+
+    def test_a_start_while_the_home_server_is_left_out_keeps_the_saved_space(self):
+        hc = FakeHc([term("mini/t1", "/Users/x/dev/api", "claude-code"), term("t1", "/Users/me", "claude-code")],
+                    machines=[("mini", "me@mini")])
+        first = self.engine(hc, "mini")
+        first.set_current("space:api")
+        hc.unlisted = {"mini/t1"}
+        now = [1000.0]
+        with mock.patch.object(hcgui.time, "monotonic", lambda: now[0]):
+            second = hcgui.Engine(first.state, first.win)  # another window, or the sidebar brought back
+            second.refresh_once()
+            second.begin(False)
+            second.sync()
+            self.assertEqual(hcgui.read_text(first.state / "group"), "space:api")
+            now[0] += hcgui.GONE_SECONDS + 1  # it stays away
+            second.sync()
+            self.assertNotEqual(hcgui.read_text(first.state / "group"), "space:api")
+
+    def test_a_start_while_the_home_server_is_left_out_shows_a_terminal_later(self):
+        for away, want in ((4, "mini/t1"), (hcgui.GONE_SECONDS + 1, "t1")):
+            with self.subTest(away=away):
+                hc = FakeHc([term("mini/t1", "/Users/x/dev/api", "claude-code"),
+                             term("t1", "/Users/me/dev/docs", "claude-code")], machines=[("mini", "me@mini")])
+                self.engine(hc, "mini").set_current("space:api")
+                hcgui.write_atomic(self.win / "target", "\n")
+                hc.unlisted, now = {"mini/t1"}, [1000.0]
+                with mock.patch.object(hcgui.time, "monotonic", lambda: now[0]):
+                    engine = hcgui.Engine(self.state, self.win)
+                    engine.refresh_once()
+                    engine.begin(True)
+                    self.assertEqual(hcgui.current_target(self.win), "")
+                    now[0] += away
+                    if away < hcgui.GONE_SECONDS:
+                        hc.unlisted = set()
+                    engine.refresh_once()
+                    engine.sync()
+                    self.assertEqual(hcgui.current_target(self.win), want)
+
+    def test_a_home_server_without_terminals_is_not_waited_for(self):
+        hc = FakeHc([term("t1", "/Users/me/dev/docs", "claude-code"), term("t2", "/Users/me/dev/web", "claude-code")],
+                    machines=[("mini", "me@mini")])
+        self.engine(hc, "mini").set_current("space:docs")
+        engine = hcgui.Engine(self.state, self.win)
+        engine.refresh_once()
+        engine.begin(False)
+        self.assertEqual(engine.cur, "space:docs")
+        hc.terms = hc.terms[1:]  # t1 ends seconds after the start
+        engine.refresh_once()
+        engine.sync()
+        self.assertEqual(engine.cur, "space:web")
+
+    def test_leaving_does_not_wait_for_hc(self):
+        code = ("import concurrent.futures, sys, time, hcgui\n"
+                "pool = concurrent.futures.ThreadPoolExecutor(1)\n"
+                "pool.submit(time.sleep, 20)\n"
+                "print('bye')\n"
+                "hcgui.leave(3)\n")
+        started = time.monotonic()
+        out = subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=30,
+                             env=dict(os.environ, HCGUI_STATE=str(self.state)), check=False)
+        self.assertEqual((out.returncode, out.stdout), (3, "bye\n"), out.stderr)
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_terminals_that_ended_go_at_once(self):
+        hc = FakeHc([term("mini/t1", "/Users/x/dev/api"), term("mini/t2", "/Users/x/dev/api"),
+                     term("rig/t1", "/home/x")], machines=[("mini", "me@mini"), ("rig", "me@rig")])
+        engine = self.engine(hc, "mini")
+        hc.end("mini/t1")  # finished: hc still knows it
+        hc.terms = [t for t in hc.terms if t["address"] != "mini/t2"]  # removed: it does not
+        engine.refresh_once()
+        self.assertEqual([t.address for t in engine.terms], ["rig/t1"])
+        hc.unlisted = hc.unanswered = {"rig/t1"}
+        hc.machines = [("mini", "me@mini")]  # forgotten: no server any more, nothing to wait for
+        engine.refresh_once()
+        self.assertEqual(engine.terms, [])
+
     def test_dev_program(self):
         for value, want in (("bun", "bun"), (" deno ", "deno"), ("", "node"), ("-x", "node"), ("a b", "node"),
                             ("a;b", "node"), ("x" * 16, "node"), ("x" * 15, "x" * 15)):
@@ -8811,6 +8979,577 @@ def usage_line(name, used, resets, at=0):
 
 
 @unittest.skipUnless(JQ, "no jq on this Mac")
+class RoleMenuTests(unittest.TestCase):
+    """"Role assignment" in an agent's menu: the list, the label "role", the row below the tabs."""
+
+    setUp0, key, mouse, lines = (ExtrasSidebarTests.setUp, ExtrasSidebarTests.key, ExtrasSidebarTests.mouse,
+                                 ExtrasSidebarTests.lines)
+    MACHINES = ExtrasSidebarTests.MACHINES
+    AGENT = hcgui.Item("agent", "space:dev", "mini/t1")
+
+    def setUp(self):
+        self.setUp0()
+        self.hc.roles = "hook\nrole reviewer\nrole tester\nrole architect\nrole reviewer\n"
+        hcgui.write_atomic(self.win / "panes", PANES)
+        self.tm = FakeTmux().install(self)
+
+    def labels(self):
+        return [c for c in self.hc.calls if c[0] == "label"]
+
+    def open_list(self, by_mouse=False, item=AGENT):
+        self.side.open_menu(item, by_mouse)
+        entry = next(e for e in self.side.menu.entries if e.action == "role")
+        self.side.run_entry(entry, item)
+        self.side.draw()
+
+    def test_only_for_claude_code(self):
+        self.side.open_menu(self.AGENT)
+        self.assertEqual([e.label for e in self.side.menu.entries][:3], ["Open", "Rename", "Role assignment"])
+        self.side.open_menu(hcgui.Item("needs", "", "mini/t3"))
+        self.assertEqual([e.label for e in self.side.menu.entries][:2], ["Open", "Role assignment"])
+        codex = hcgui.menu_entries(self.AGENT, None)
+        self.assertNotIn("role", [e.action for e in codex])
+
+    def test_the_list_asks_the_terminals_own_machine_and_folder(self):
+        self.open_list()
+        call = next(c for c in self.hc.calls if hcgui.ROLES_SCRIPT in c)
+        self.assertEqual(call[call.index("--on") + 1], "mini")
+        self.assertEqual(call[-2:], ("roles", "/Users/x/dev"))  # an argument, never part of the script
+        self.assertEqual([e.label for e in self.side.menu.entries],
+                         ["Write your own…", "architect", "reviewer", "tester"])
+        self.assertEqual(self.side.menu.title, "role of atlas")
+
+    def test_a_pick_sets_the_label_and_shows_below_the_tabs(self):
+        self.open_list()
+        self.key(hcgui.curses.KEY_DOWN, hcgui.curses.KEY_DOWN, 10)
+        self.assertEqual(self.labels(), [("label", "mini/t1", "role=agent:reviewer")])
+        self.assertIsNone(self.side.menu)
+        self.assertIn("next prompt", self.side.notice.current())
+        self.assertEqual(self.side.infos["mini/t1"].role, "agent:reviewer")
+        self.open_list()  # the one it has is marked, and can go
+        self.assertEqual([(e.label, e.key) for e in self.side.menu.entries][:4],
+                         [("Write your own…", ""), ("No role", ""), ("architect", ""), ("reviewer", "now")])
+        self.key(hcgui.curses.KEY_DOWN, 10)
+        self.assertEqual(self.labels()[-1], ("label", "mini/t1", "role="))
+        self.assertEqual(self.side.infos["mini/t1"].role, "")
+
+    def test_letters_jump_in_the_list(self):
+        self.open_list()
+        self.key("t")
+        self.assertEqual(self.side.menu.entries[self.side.menu.selected].label, "tester")
+        self.key("a")  # not "close": a letter
+        self.assertEqual(self.side.menu.entries[self.side.menu.selected].label, "architect")
+        self.key(27)
+        self.assertIsNone(self.side.menu)
+        self.assertEqual(self.labels(), [])
+
+    def test_ones_own_words(self):
+        self.open_list()
+        self.key(10)
+        self.assertEqual((self.side.prompt.kind, self.side.prompt.text), ("role", ""))
+        self.key(*"Tests: caf", *"é".encode(), *"\x01", *" Δ".encode(), 10)
+        self.assertEqual(self.labels(), [("label", "mini/t1", "role=Tests: café Δ")])
+        self.open_list()
+        self.assertEqual(self.side.menu.entries[0].key, "now")
+        self.key(10)
+        self.assertEqual(self.side.prompt.text, "Tests: café Δ")  # to change it
+        self.key(127, 127, 127)
+        self.side.pasted(" au\nlait ü")
+        self.assertEqual(self.side.prompt.text, "Tests: caf au lait ü")
+        self.key(21, 10)  # emptied: no role
+        self.assertEqual(self.labels()[-1], ("label", "mini/t1", "role="))
+
+    def test_with_the_mouse_the_keyboard_goes_back_to_the_view(self):
+        self.open_list(by_mouse=False)
+        self.side.menu = None
+        self.side.open_menu(self.AGENT, by_mouse=True)
+        self.side.draw()
+        at = next(i for i, e in enumerate(self.side.menu.entries) if e.action == "role")
+        self.mouse(self.side.menu_at.left + 3, self.side.menu_at.entry_y(at))
+        self.side.draw()
+        self.assertEqual(self.side.menu.title, "role of atlas")
+        self.side.mouse_quiet = 0.0
+        self.tm.calls.clear()
+        self.mouse(self.side.menu_at.left + 3, self.side.menu_at.entry_y(1))
+        self.assertEqual(self.labels(), [("label", "mini/t1", "role=agent:architect")])
+        self.assertEqual(self.tm.selected()[-1], "%0")
+
+    def test_a_long_list_comes_in_pages(self):
+        self.hc.roles = "hook\n" + "".join(f"role r{i:02}\n" for i in range(90))
+        self.open_list()
+        seen = []
+        for _ in range(6):
+            entries = self.side.menu.entries
+            self.assertLessEqual(len(entries) + 2, self.side.body_height + 1)
+            self.assertEqual(self.side.menu_at.shown, len(entries))  # every one of the page is on screen
+            seen += [e.label for e in entries if e.action != "role more"]
+            if len(set(seen)) == 91:
+                break
+            self.side.menu.selected = len(entries) - 1
+            self.key(10)
+            self.side.draw()
+        self.assertEqual(len(seen), 91)  # each once
+        self.key("w", "r")  # a letter finds a role on any page
+        self.side.draw()
+        self.assertEqual(self.side.menu.entries[self.side.menu.selected].label, "r00")
+
+    def test_a_long_list_keeps_its_entry_when_the_room_changes(self):
+        every = hcgui.role_entries([f"r{i:02}" for i in range(34)], "")
+        menu = hcgui.Menu(self.AGENT, "x", every, every=every)
+        menu.fit(20)
+        menu.selected = 19
+        self.assertEqual(menu.entries[19].label, "More…")
+        menu.fit(24)  # the pane grew
+        self.assertEqual(menu.entries[menu.selected].label, "More…")
+        menu.selected = 5
+        menu.fit(4)
+        self.assertEqual(menu.entries[menu.selected].label, "r04")
+        menu.jump("w")
+        menu.fit(4)
+        menu.jump("r")
+        menu.fit(4)
+        self.assertEqual(menu.entries[menu.selected].label, "r00")
+        menu.fit(60)  # all of it fits now
+        self.assertEqual((menu.entries[menu.selected].label, len(menu.entries)), ("r00", 35))
+        menu.jump("w")
+        self.assertEqual(menu.entries[menu.selected].label, "Write your own…")
+        menu.fit(10)
+        menu.selected = 9
+        menu.fit(60)
+        self.assertEqual(menu.selected, 0)  # "More…" is gone: on nothing that sets a role
+
+    def test_a_double_click_picks_nothing_from_the_list_it_opens(self):
+        real = hcgui.parse_roles
+        self.side.open_menu(self.AGENT, by_mouse=True)
+        self.side.draw()
+        at = next(i for i, e in enumerate(self.side.menu.entries) if e.action == "role")
+        x, y = self.side.menu_at.left + 3, self.side.menu_at.entry_y(at)
+
+        def slow(raw):  # the answer takes longer than a double click
+            self.side.mouse_quiet = 0.0
+            return real(raw)
+
+        with mock.patch.object(hcgui, "parse_roles", slow):
+            self.mouse(x, y)
+            self.side.draw()
+            for row in range(self.side.menu_at.entry_y(0), self.side.menu_at.entry_y(3)):
+                self.mouse(x, row)
+        self.assertEqual(self.labels(), [])
+        self.assertIsNotNone(self.side.menu)
+
+    def test_the_list_stays_when_its_needs_you_row_goes(self):
+        self.open_list(item=hcgui.Item("needs", "", "mini/t3"))
+        self.side.menu.back = True
+        next(t for t in self.hc.terms if t["address"] == "mini/t3")["status"] = "working"
+        self.side.refresh_once()
+        self.side.draw()
+        self.assertIsNotNone(self.side.menu)
+        self.tm.calls.clear()
+        self.hc.terms = [t for t in self.hc.terms if t["address"] != "mini/t3"]  # it ended
+        self.side.refresh_once()
+        self.side.draw()
+        self.assertIsNone(self.side.menu)
+        self.assertEqual(self.tm.selected()[-1:], ["%0"])  # letters typed on go to no sidebar command
+
+    def test_the_list_keeps_its_place_when_its_needs_you_row_goes(self):
+        self.open_list(item=hcgui.Item("needs", "", "mini/t3"))
+        before = self.side.menu_at
+        next(t for t in self.hc.terms if t["address"] == "mini/t3")["status"] = "working"
+        self.side.refresh_once()
+        self.side.draw()
+        self.assertEqual(self.side.menu_at.top, before.top)  # the pointer is on an entry already
+
+    def test_a_click_right_after_a_menu_action_counts(self):
+        self.side.open_menu(self.AGENT, by_mouse=True)
+        self.side.draw()
+
+        def slow(item):  # an action that waits for hc: a press during the wait is read after it
+            self.side.mouse_quiet = 0.0
+
+        with mock.patch.object(self.side, "activate", slow):
+            self.mouse(self.side.menu_at.left + 3, self.side.menu_at.entry_y(0))
+        self.assertEqual(self.side.mouse_quiet, 0.0)
+
+    def test_enter_on_an_empty_line_keeps_an_agents_role(self):
+        self.hc.infos["mini/t1"]["labels"]["role"] = "agent:reviewer"
+        self.open_list()
+        self.key(10, 10)  # "Write your own…", a second thought
+        self.assertEqual(self.labels(), [])
+        self.assertIsNone(self.side.prompt)
+
+    def test_words_stay_when_saving_fails(self):
+        self.open_list()
+        self.key(10, *"Write the docs")
+        with mock.patch.object(hcgui, "run_hc", mock.Mock(side_effect=hc_error("machine_unreachable", "no answer"))):
+            self.key(10)
+        self.assertEqual((self.side.prompt.kind, self.side.prompt.text), ("role", "Write the docs"))
+        self.assertIn("not saved", self.side.prompt.title)
+        self.key(10)
+        self.assertEqual(self.labels(), [("label", "mini/t1", "role=Write the docs")])
+        self.assertIsNone(self.side.prompt)
+
+    def test_a_refresh_under_way_does_not_bring_an_older_role_back(self):
+        self.hc.infos["mini/t1"]["labels"]["role"] = "Write the docs"
+        self.open_list()
+        with self.side.lock:
+            self.side.infos["mini/t1"] = hcgui.replace(self.side.infos["mini/t1"], role="agent:tester")
+        self.key(10)
+        self.assertEqual(self.side.prompt.text, "Write the docs")
+
+    def test_no_role_is_always_sent(self):
+        self.hc.infos["mini/t1"]["labels"]["role"] = "agent:tester"
+        self.open_list()
+        with self.side.lock:  # a refresh that began before the list opened puts its older answer back
+            self.side.infos["mini/t1"] = hcgui.replace(self.side.infos["mini/t1"], role="")
+        self.key("n", 10)
+        self.assertEqual(self.labels()[-1], ("label", "mini/t1", "role="))
+        self.hc.calls.clear()
+        self.open_list()
+        self.key(10, 10)  # "Write your own…", then enter on an empty line
+        self.assertEqual(self.labels(), [])
+
+    def test_words_that_look_like_an_agents_name(self):
+        self.open_list()
+        self.key(10)
+        self.key(*"agent: fix the login page", 10)
+        self.assertEqual(hcgui.role_name(self.side.infos["mini/t1"].role), "agent: fix the login page")
+        self.open_list()
+        self.assertEqual(self.side.menu.entries[0].key, "now")
+        self.key(10)
+        self.assertEqual(self.side.prompt.text, "agent: fix the login page")
+
+    def test_a_role_set_elsewhere_meanwhile(self):
+        self.hc.infos["mini/t1"]["labels"]["role"] = "agent:tester"  # by hand: no refresh has seen it
+        self.open_list()
+        self.assertEqual([e.label for e in self.side.menu.entries if e.key == "now"], ["tester"])
+        self.hc.infos["mini/t1"]["labels"]["role"] = "agent:reviewer"
+        self.key("t", 10)
+        self.assertEqual(self.labels()[-1], ("label", "mini/t1", "role=agent:tester"))  # a pick always counts
+
+    def test_a_long_role_set_by_hand_is_not_cut(self):
+        words = "word " * 160
+        self.hc.infos["mini/t1"]["labels"]["role"] = words + "end"
+        self.open_list()
+        self.key(10, "!")
+        self.side.pasted("more")
+        self.assertEqual(self.side.prompt.text, words + "end")
+
+    def test_the_list_is_for_the_folder_claude_runs_in(self):
+        self.hc.infos["mini/t1"]["foreground"] = {"name": "claude", "argv": ["claude"], "cwd": "/Users/x/dev/app"}
+        self.open_list()  # started in ~/dev, then cd app && claude
+        call = next(c for c in self.hc.calls if hcgui.ROLES_SCRIPT in c)
+        self.assertEqual(call[-1], "/Users/x/dev/app")
+
+    def test_what_is_missing_is_said(self):
+        self.hc.roles = "role tester\n"
+        self.open_list()
+        self.key("t", 10)
+        self.assertIn("role.sh", self.side.notice.current())  # Claude Code there does not run the hook
+        self.hc.roles = None
+        self.open_list()
+        self.assertEqual([e.label for e in self.side.menu.entries][0], "Write your own…")
+        self.assertIn("not connected", self.side.notice.current())
+        self.side.menu = None
+        self.hc.terms = [t for t in self.hc.terms if t["address"] != "mini/t1"]
+        self.side.refresh_once()
+        self.side.ask_role(self.AGENT)
+        self.assertEqual(self.side.notice.current(), "that terminal has ended")
+
+    def test_a_role_off_the_home_machine_is_kept(self):
+        self.hc.infos["guest/t1"] = {"labels": {"role": "agent:tester", "space": "x"}}
+        self.side.refresh_once(full=True)
+        self.assertEqual((self.side.infos["guest/t1"].role, self.side.infos["guest/t1"].space), ("agent:tester", ""))
+
+    def test_the_row_below_the_tabs_names_it(self):
+        tab = {"address": "mini/t5", "cwd": "/Users/r/dev/atlas", "agent": "claude-code", "status": "idle",
+               "role": "reviewer"}
+        self.assertEqual(hcgui.info_row("atlas", tab, 80, False)[0],
+                         "Claude Code · ~/dev/atlas · idle · role: reviewer")
+        self.assertLessEqual(hcgui.text_width(hcgui.info_row("atlas", tab, 40, False)[0]), 40)
+        deep = dict(tab, cwd="/Users/r/dev/.trees/online-shop/checkout-page-new-layout", status="working",
+                    role="security-engineer")
+        for room in (60, 66, 76, 86):  # the folder gives way, not the status and the role
+            left = hcgui.info_row("atlas", deep, room, False)[0]
+            self.assertTrue(left.endswith(" · working · role: security-engineer"), left)
+            self.assertLessEqual(hcgui.text_width(left), room)
+        wide = dict(deep, cwd="/Users/r/dev/" + "日本語" * 8)
+        for room in (60, 76):
+            left = hcgui.info_row("atlas", wide, room, False)[0]
+            self.assertTrue(left.endswith(" · working · role: security-engineer"), left)
+            self.assertLessEqual(hcgui.text_width(left), room)
+        words = dict(tab, account="main", mark="¹", role="Review the open changes and don't edit any file")
+        for room in range(40, 140):  # the id is what a click on the bar is for
+            self.assertIn("mini/t5", hcgui.info_row("atlas", words, room, True)[0], room)
+        # owner, 24 Dec: the role shows only here, so also in the seconds after a switch (id and key hints)
+        left, hint = hcgui.info_row("atlas", tab, 100, True)
+        self.assertEqual(left, "atlas · Claude Code · ~/dev/atlas · idle · mini/t5 · role: reviewer")
+        self.assertTrue(hint)
+        long = dict(tab, role="Review every open change, then write the docs and keep them short")
+        for room in range(20, 160):
+            left, hint = hcgui.info_row("atlas", long, room, True)
+            self.assertLessEqual(hcgui.text_width(left) + (len(hint) + 2 if hint else 0), room, room)
+        self.assertIn("role: Review every open", hcgui.info_row("atlas", long, 140, True)[0])
+        info = hcgui.parse_info(json.dumps({"labels": {"role": " agent:reviewer\n"}}), "mini/t1")
+        self.assertEqual((info.role, hcgui.role_name(info.role)), ("agent:reviewer", "reviewer"))
+        self.assertEqual(hcgui.role_name("Review the docs"), "Review the docs")
+
+    def test_the_script_lists_the_projects_and_the_own_agents(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d).resolve()
+            for name in (".claude/agents/one.md", ".claude/agents/notes.txt", "dev/app/.claude/agents/two.md",
+                         "dev/app/.claude/agents/bad name.md"):
+                (home / name).parent.mkdir(parents=True, exist_ok=True)
+                (home / name).write_text("x")
+            (home / "dev/app/src").mkdir()
+
+            def roles(cwd):
+                out = subprocess.run(["/bin/sh", "-c", hcgui.ROLES_SCRIPT, "roles", cwd], capture_output=True,
+                                     text=True, env={"HOME": str(home), "PATH": "/usr/bin:/bin"})
+                self.assertEqual((out.returncode, out.stderr), (0, ""))
+                return hcgui.parse_roles(exec_json(0, "", out.stdout))
+
+            self.assertEqual(roles(str(home / "dev/app/src")), (["one", "two"], False))
+            self.assertEqual(roles(str(home)), (["one"], False))
+            self.assertEqual(roles(""), (["one"], False))
+            (home / ".claude/settings.json").write_text('{"command": "sh \\"$HOME/.local/share/hcgui/role.sh\\""}')
+            self.assertEqual(roles("relative"), (["one"], False))  # the hook is set up, its file is not there
+            (home / ".local/share/hcgui").mkdir(parents=True)
+            shutil.copy(ROOT / "role.sh", home / ".local/share/hcgui/role.sh")
+            self.assertEqual(roles("relative"), (["one"], True))
+            for folder, name in ((".claude-work", "three"), ("dev/app/.claude", "one"), (".claude-work", "two")):
+                (home / folder / "agents").mkdir(parents=True, exist_ok=True)
+                (home / folder / "agents" / f"{name}.md").write_text(f"{name} of {folder}")
+            # every name in the list is one role.sh finds, in any config folder
+            hc = home / ".local/bin/hc"
+            hc.parent.mkdir(parents=True)
+            hc.write_text('#!/bin/sh\n/bin/cat "$HOME/label"\n')
+            hc.chmod(0o755)
+            told = {}
+            for config in ("", ".claude", ".claude-work"):
+                for cwd in (home / "dev/app/src", home):
+                    names = roles(str(cwd))[0]
+                    self.assertEqual(names, ["one", "three", "two"])
+                    for name in names:
+                        (home / "label").write_text(json.dumps({"labels": {"role": "agent:" + name}}))
+                        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "HC_TERMINAL_ID": "t7",
+                               "CLAUDE_PROJECT_DIR": str(cwd)}
+                        if config:
+                            env["CLAUDE_CONFIG_DIR"] = str(home / config)
+                        out = subprocess.run(["/bin/sh", str(ROOT / "role.sh")], capture_output=True, text=True, env=env,
+                                             input=json.dumps({"hook_event_name": "SessionStart", "source": "startup",
+                                                               "session_id": "s", "cwd": str(cwd)})).stdout
+                        self.assertNotIn("not on this machine", out, (config, cwd, name))
+                        told[config, cwd.name, name] = out.strip().splitlines()[-1]
+            self.assertEqual(told["", "src", "one"], "one of dev/app/.claude")  # the project's first
+            self.assertEqual(told["", home.name, "one"], "x")
+            self.assertEqual(told["", "src", "three"], "three of .claude-work")
+
+
+class RoleScriptTests(unittest.TestCase):
+    """role.sh, run as Claude Code runs a hook: the event's JSON on stdin; what it prints is what the session is told."""
+
+    HC = '#!/bin/sh\n[ "$1 $2" = "get t7" ] && [ -f "$HOME/label" ] || exit 4\n/bin/cat "$HOME/label"\n'
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name).resolve() / "home"
+        self.agents = self.home / ".claude" / "agents"
+        self.agents.mkdir(parents=True)
+        hc = self.home / ".local" / "bin" / "hc"
+        hc.parent.mkdir(parents=True)
+        hc.write_text(self.HC)
+        hc.chmod(0o755)
+        self.agent("reviewer", "You review code.\n\n---\nBe brief.")
+        self.project = self.home / "dev" / "app"
+        (self.project / "src").mkdir(parents=True)
+
+    def agent(self, name, text, folder=None, about="Reviews."):
+        (folder or self.agents).mkdir(parents=True, exist_ok=True)
+        ((folder or self.agents) / f"{name}.md").write_text(
+            f"---\nname: {name}\ndescription: {about}\ntools: Read\nmodel: opus\n---\n\n{text}\n")
+
+    def role(self, value):
+        (self.home / "label").write_text(json.dumps({"labels": {} if value is None else {"role": value}}))
+
+    def told(self, event="UserPromptSubmit", source="", session="s-1", stdin=None, **env):
+        data = {"hook_event_name": event, "session_id": session, "cwd": str(self.project / "src")}
+        environ = {"PATH": "/usr/bin:/bin", "HOME": str(self.home), "HC_TERMINAL_ID": "t7", "LANG": "en_US.UTF-8",
+                   **env}
+        out = subprocess.run(["/bin/sh", str(ROOT / "role.sh")], capture_output=True, text=True, timeout=30,
+                             input=json.dumps({**data, **({"source": source} if source else {})})
+                             if stdin is None else stdin, env={k: v for k, v in environ.items() if v is not None})
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+        return out.stdout
+
+    def test_in_full_once_then_one_line_with_each_prompt(self):
+        self.role("Review the open changes. Don't edit.")
+        self.assertIn("The role: Review the open changes. Don't edit.\n", self.told("SessionStart", "startup"))
+        # a prompt taken back (esc, /rewind) or blocked takes the hook's text with it: each prompt names the role
+        for _ in range(2):
+            self.assertEqual(self.told(), "Role of this terminal: Review the open changes. Don't edit. "
+                                          "No other role given earlier applies.\n")
+        self.assertEqual(self.told("SessionStart", "resume"), "")
+        for source in ("compact", "clear"):
+            self.assertIn("The role: Review the open changes.", self.told("SessionStart", source), source)
+        self.role("Write the docs")
+        out = self.told()
+        self.assertIn("The role: Write the docs", out)  # set while the session runs: with the next prompt
+        self.assertIn("replaces the role given earlier", out)  # both are in the conversation: which one counts
+        self.assertNotIn("replaces", self.told("SessionStart", "compact"))
+        out = self.told(session="s-2")  # another session knows nothing yet
+        self.assertIn("The role: Write the docs", out)
+        self.assertNotIn("replaces", out)
+        self.assertEqual(self.told("PreToolUse"), "")
+        self.role("agent:reviewer")
+        self.told()
+        self.assertEqual(self.told(), f"Role of this terminal: reviewer, from {self.agents}/reviewer.md. "
+                                      "No other role given earlier applies.\n")
+
+    def test_a_role_of_one_character(self):
+        self.role("1")
+        self.assertIn("The role: 1\n", self.told())
+
+    def test_a_removed_role(self):
+        self.role("Write the docs")
+        self.told()
+        self.role(None)
+        self.assertIn("was removed", self.told())
+        for _ in range(2):
+            self.assertEqual(self.told(), "This terminal has no role; one given earlier no longer applies.\n")
+        self.assertEqual(self.told("SessionStart", "resume"), "")
+        self.assertEqual(self.told("SessionStart", "compact"), "")
+        self.assertEqual(self.told(), "")  # nothing of it is left in the conversation
+        self.assertEqual(self.told(session="s-9"), "")  # never had one: never a word
+
+    def test_no_answer_at_a_compaction_tells_it_with_the_next_prompt(self):
+        self.role("Write the docs")
+        self.told()
+        (self.home / "label").rename(self.home / "away")
+        self.assertEqual(self.told("SessionStart", "compact"), "")
+        (self.home / "away").rename(self.home / "label")
+        self.assertIn("The role: Write the docs", self.told())
+
+    def test_a_fork_says_which_role_counts(self):
+        self.role("Write the docs")
+        self.assertIn("replaces any role given earlier", self.told("SessionStart", "fork", session="s-5"))
+        self.role(None)
+        self.assertIn("does not apply here", self.told("SessionStart", "fork", session="s-6"))
+        self.assertEqual(self.told(session="s-6"), "")
+
+    def test_a_session_in_use_is_not_forgotten(self):
+        self.role("Write the docs")
+        self.told()
+        seen = self.home / ".local/state/hcgui/roles/s-1"
+        os.utime(seen, (1, 1))
+        self.told()
+        self.told(session="s-2")  # its cleanup: files not used for 30 days
+        self.assertTrue(seen.exists())
+        os.utime(seen, (1, 1))
+        self.told(session="s-3")
+        self.assertFalse(seen.exists())
+
+    def test_the_file_is_looked_for_from_the_sessions_start_folder(self):
+        self.role("agent:p")
+        self.agent("p", "Project text.", self.project / ".claude" / "agents")
+        other = self.home / "dev" / "other"
+        self.agent("p", "Another project's text.", other / ".claude" / "agents")
+        data = json.dumps({"hook_event_name": "SessionStart", "source": "compact", "session_id": "s-1",
+                           "cwd": str(other)})  # Claude ran cd
+        self.assertIn("Project text.", self.told(stdin=data, CLAUDE_PROJECT_DIR=str(self.project)))
+        self.assertIn("Another project's text.", self.told(stdin=data))
+        # every name the list shows works with a second config folder too
+        self.role("agent:reviewer")
+        self.assertIn("You review code.", self.told(CLAUDE_CONFIG_DIR=str(self.home / ".claude-2")))
+
+    def test_a_headless_run_started_from_the_terminal_gets_no_role(self):
+        self.role("Write the docs")  # `claude -p` in the agent's shell: the same HC_TERMINAL_ID, a script reads it
+        for entry, told in (("sdk-cli", False), ("sdk-py", False), ("cli", True), (None, True)):
+            out = self.told(session=f"s-{entry}", CLAUDE_CODE_ENTRYPOINT=entry)
+            self.assertEqual("Write the docs" in out, told, entry)
+
+    def test_a_file_with_a_byte_order_mark(self):
+        for name, text in (("short", "Text."), ("long", "x" * 20000)):
+            self.agent(name, text)
+            path = self.agents / f"{name}.md"
+            path.write_text("\ufeff" + path.read_text())
+            self.role("agent:" + name)
+            out = self.told()
+            self.assertNotIn("model: opus", out)
+            self.assertIn("Text." if name == "short" else "In short: Reviews.", out)
+
+    def test_an_accounts_role_stays_when_claude_goes_to_another_project(self):
+        self.role("agent:reviewer")
+        other = self.home / "dev" / "other"
+        self.agent("reviewer", "Another project's.", other / ".claude" / "agents")
+        self.agent("only", "Only there.", other / ".claude" / "agents")
+        for event, source in (("SessionStart", "startup"), ("UserPromptSubmit", ""), ("SessionStart", "compact")):
+            data = json.dumps({"hook_event_name": event, "source": source, "session_id": "s-1", "cwd": str(other)})
+            out = self.told(stdin=data, CLAUDE_PROJECT_DIR=str(self.project))
+            self.assertIn(f"from {self.agents}/reviewer.md", out, (event, source))
+        self.role("agent:only")
+        self.assertIn("Only there.", self.told(stdin=data, CLAUDE_PROJECT_DIR=str(self.project)))  # last resort
+
+    def test_a_description_over_several_lines(self):
+        for mark, name in ((">-", "a"), ("|", "b"), ("", "c")):
+            self.agent(name, "x" * 20000, about=f"{mark}\n  First line,\n  second line.")
+            self.role("agent:" + name)
+            self.assertRegex(self.told(), r"In short: +First line, second line\.\n")
+
+    def test_an_agent_file_without_its_frontmatter(self):
+        self.role("agent:reviewer")
+        out = self.told()
+        self.assertIn(f"The role: reviewer. Its text, from {self.agents}/reviewer.md:\n\n\nYou review code.\n\n---\nBe brief.\n",
+                      out)
+        self.assertNotIn("model: opus", out)
+        self.assertIn("what the user asks here comes first", out)
+
+    def test_the_projects_own_file_wins_and_the_config_folder_counts(self):
+        self.role("agent:reviewer")
+        self.agent("reviewer", "The project's reviewer.", self.project / ".claude" / "agents")
+        self.assertIn("The project's reviewer.", self.told())
+        self.role("agent:other")
+        self.agent("other", "Of another login.", self.home / ".claude-2" / "agents")
+        self.assertIn("Of another login.", self.told())  # as hcGUI's list, which cannot tell the login
+        self.agent("other", "Of the account.")
+        self.assertIn(f"from {self.agents}/other.md", self.told())
+        self.role("agent:nowhere")
+        self.assertIn("is not on this machine", self.told())
+        self.assertIn("Of another login.", (self.role("agent:other"), self.told(
+            session="s-3", CLAUDE_CONFIG_DIR=str(self.home / ".claude-2")))[1])
+
+    def test_a_long_file_is_named_not_repeated(self):
+        self.agent("long", "x" * 20000, about="Reads long books.")
+        self.role("agent:long")
+        out = self.told()
+        self.assertLess(len(out), 1000)
+        self.assertIn("In short: Reads long books.", out)
+        self.assertIn(f"{self.agents}/long.md", out)
+        self.agent("full", "é" * 4400)  # 8800 bytes: whole, and under Claude Code's 10,000 characters
+        self.role("agent:full")
+        self.assertIn("é" * 4400, self.told())
+
+    def test_no_file_outside_the_agents_folders(self):
+        (self.home / ".claude" / "secret.md").write_text("private")
+        for i, name in enumerate(("../secret", "/etc/hosts", ".hidden", "$(id)", " fix the login page")):
+            self.role("agent:" + name)
+            out = self.told(session=f"s-{i}")
+            self.assertIn(f"The role: agent:{name}\n", out)  # no file's name: one's own words
+            self.assertNotIn("private", out)
+
+    def test_says_nothing_when_it_cannot_know(self):
+        self.role("x")
+        for env in ({"HC_TERMINAL_ID": None}, {"HC_TERMINAL_ID": "../t7"}, {"HC_TERMINAL_ID": "t8"}):
+            self.assertEqual(self.told(**env), "", env)
+        for stdin in ("", "junk", "[]", "{}", '{"session_id": "../x", "hook_event_name": "UserPromptSubmit"}'):
+            self.assertEqual(self.told(stdin=stdin), "", stdin)
+        self.told()
+        (self.home / "label").unlink()  # hc does not answer: the role is not taken for removed
+        self.assertEqual(self.told(), "")
+        self.assertEqual(self.told(), "")
+        self.assertEqual([f.name for f in (self.home / ".local/state/hcgui/roles").iterdir()], ["s-1"])
+
+
 class UsageScriptTests(unittest.TestCase):
     """usage.sh, run as Claude Code runs it: `sh usage.sh <name>`, the JSON on stdin."""
 
@@ -10966,6 +11705,28 @@ class RightPaneTests(unittest.TestCase):
         raw = json.dumps({"labels": {"pane": "right"}, "parent": "t1"})
         self.assertEqual(hcgui.parse_info(raw, "rig/t2"), hcgui.Info(parent="rig/t1", pane="right"))
         self.assertEqual(hcgui.parse_info(json.dumps({"labels": {"pane": "left"}}), "t2").pane, "")
+
+    def right(self, *children, order=("t1", "t2", "t3", "t4")):
+        """right_children of terminals in this order; `children`: (address, parent, created_ms)."""
+        terms = [hcgui.Term(a, "", "", "zsh", "", "/x") for a in order]
+        return hcgui.right_children(terms, {a: hcgui.Info(parent=p, pane="right", created=c) for a, p, c in children})
+
+    def test_the_oldest_shell_keeps_the_pane(self):
+        # listed by name: a later shell with an earlier name does not push the first one out into a tab
+        self.assertEqual(self.right(("t2", "t1", 200), ("t3", "t1", 100)), {"t1": "t3"})
+        self.assertEqual(self.right(("t2", "t1", 0), ("t3", "t1", 0)), {"t1": "t2"})  # age not known: the first
+        raw = json.dumps({"labels": {"pane": "right"}, "parent": "t1", "created_ms": 1798114342260})
+        self.assertEqual(hcgui.parse_info(raw, "t2").created, 1798114342260)
+        for junk in (None, "x", True, -1, 1.5):
+            self.assertEqual(hcgui.parse_info(json.dumps({"created_ms": junk}), "t2").created, 0)
+
+    def test_a_shell_started_in_the_pane_is_a_tab(self):
+        # its parent is in the pane, so nothing would show it; also when it is listed first or its age is not known
+        for ages in ((100, 200), (0, 0)):
+            for order in (("t1", "t2", "t3"), ("t3", "t2", "t1")):
+                self.assertEqual(self.right(("t2", "t1", ages[0]), ("t3", "t2", ages[1]), order=order), {"t1": "t2"})
+        # a tab with a pane of its own, as any other: t3 is a tab (t2 has the pane), t4 is right of it
+        self.assertEqual(self.right(("t2", "t1", 1), ("t3", "t1", 2), ("t4", "t3", 3)), {"t1": "t2", "t3": "t4"})
 
     def test_the_shell_is_no_tab_and_its_parent_names_it(self):
         snap = self.snapshot()
