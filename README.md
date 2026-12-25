@@ -24,11 +24,11 @@ rights asked. Machines and agents in the images are made up.
 
 - **Spaces.** The home machine's terminals, grouped by project.
 - **Servers.** Every machine `hc machine ls` knows, as `user@host`. Hidden until shown (`v`).
-- **Agents with live status.** `idle`, `working`, `done`, `blocked`, `error`, each a coloured dot (no word on the
+- **Agents with live status.** `idle`, `working`, `at limit`, `done`, `blocked`, `error`, each a coloured dot (no word on the
   row), read every 2 seconds. Listed by space and server: a heading only for two or more agents; a single agent on one row, with its
   space dim after its name (`notes² · docs`). One blank row between two groups.
 - **Needs you.** A section below the dev servers for agents `blocked`, in `error`, or `done` and not shown since.
-  Present only while it has a row; the rows above it never move. Such an agent leaves the agents list until it no longer needs you.
+  Present only while it has a row; the rows above it never move. Such an agent leaves the agents list until it no longer needs you. `option+space` shows the next one from anywhere in the window.
 - **Claude Code started from a shell.** `claude` typed in a terminal's shell is listed as an agent too, named
   Claude Code in the tab bar (found as the terminal's foreground program, every 30 seconds).
 - **Account marks.** `¹ ² ³` after a Claude Code agent name the Claude login it bills, from the terminal's label
@@ -44,7 +44,7 @@ rights asked. Machines and agents in the images are made up.
 - **Role assignment.** In a Claude Code agent's menu: a role picked from a list, the agent files
   (`.claude/agents`) of its project and of its account, or written in one's own words. The agent gets it with its next prompt
   and again after `/clear` and compaction; nothing is typed into its terminal. Shown below the tabs. Needs the
-  [setup below](#role-assignment).
+  [setup below](#role-assignment). Four roles for a small team come with it: tech lead, architect, product owner, developer.
 - **Menus.** A right click on a sidebar row opens its menu; a right click on another row opens that row's menu at
   once. A right click on a tab, or in the shown terminal, opens its menu at the pointer: New terminal, Split right,
   Files, Rename, Move to space, Close.
@@ -57,6 +57,11 @@ rights asked. Machines and agents in the images are made up.
   menu, or `f` in the tab bar. Also for a terminal on another machine. Enter or a click opens a folder; on a file it
   copies the full path to the clipboard of the Mac the window is on, and closes. Only names are read, one folder at a
   time; no file is opened or changed.
+- **Team.** The agents of one space, in a window over hcGUI: Show team in the menu of a space or of an agent in it,
+  or `t`. Listed by the folder each one works in, with its git branch, the number of changes and how many agents of the
+  space share it. For each agent: its role, its status and since when, and the title of its session. A folder with a
+  `blocked` or `error` agent comes first, that agent on top, with the reason it gave. Enter or a click shows an agent's
+  terminal; `r` sets its role. Nothing is typed into a terminal, and nothing in a folder is changed.
 - **Split right.** A shell in a pane right of the shown terminal, started as that terminal's child: the agent
   there finds it in `hc ls` (its `parent`), reads it (`hc read`), types into it (`hc send`, `hc keys`) and gets
   no notes from it. One per terminal: the oldest; a second one is a tab. Shown only beside its terminal, never as a
@@ -89,6 +94,11 @@ rights asked. Machines and agents in the images are made up.
   <img src="docs/files-light.png" width="650" alt="The files window over hcGUI: the folder ~/dev/api on me@mini as a tree, two folders open, the file health.ts selected">
 </picture>
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/team-dark.png">
+  <img src="docs/team-light.png" width="650" alt="The team window over hcGUI: the four agents of the space api in two folders, with role, status, time and title; the blocked one first, with its reason">
+</picture>
+
 ## Status needs agents that report it
 
 The dots and Needs you come from the status each program reports to herdr-core. Claude Code 2.1.295 or newer
@@ -114,7 +124,8 @@ show a status only when they report one.
 git clone https://github.com/PerIPan/herdr-core-GUI ~/.local/share/hcgui && sh ~/.local/share/hcgui/build.sh
 ```
 
-Installed by an AI agent: point it to [AGENTS.md](AGENTS.md) first.
+Installed by an AI agent: point it to [AGENTS.md](AGENTS.md) first. What is not obvious once it runs, and what your agents
+can do in it: [GUIDE.md](GUIDE.md).
 
 `build.sh` checks the requirements, then builds `hcGUI.app` in `/Applications` (in `~/Applications` when that
 needs admin rights). Each start of the app opens one new Ghostty window. The app runs the files in
@@ -166,6 +177,8 @@ time ([status line input](https://code.claude.com/docs/en/statusline)). `usage.s
 numbers to `~/.local/state/hcgui/usage/<name>.json` and prints nothing. The status line stays empty. hcGUI reads
 the files on the home machine through `hc exec`. No login, no token, no connection of its own.
 
+Set up by an AI agent: tell it to read [SETUP-USAGE.md](SETUP-USAGE.md). By hand:
+
 On the home machine:
 
 1. Put the files there (`build.sh` is not needed there):
@@ -200,7 +213,7 @@ On the home machine:
    the other command's output):
 
    ```json
-   {"statusLine": {"type": "command", "command": "i=$(cat); printf '%s' \"$i\" | sh \"$HOME/.local/share/hcgui/usage.sh\" claude; printf '%s' \"$i\" | <the command already there>"}}
+   {"statusLine": {"type": "command", "command": "i=$(cat); printf '%s' \"$i\" | sh \"$HOME/.local/share/hcgui/usage.sh\" claude; printf '%s' \"$i\" | { <the command already there>; }"}}
    ```
 
 3. Send a message in a session of each subscription. Its line shows within 10 minutes, or at once on `r`.
@@ -242,6 +255,16 @@ those directly in `.claude/agents` of the folder Claude Code runs in or of one a
 account's config folders (`~/.claude`, `~/.claude-*`). Not listed: files in subfolders, and names with anything but
 `A-Z a-z 0-9 . _ -`. Of two files with one name the project's counts, then the one of the session's own config folder.
 
+Four role files come with hcGUI, in `roles`: `0tech-lead`, `0architect`, `0product-owner` and `0developer`. The `0` puts
+them first in the list, and the key `0` jumps there. The tech lead's file tells it to look for the other agents of its
+space, to show its plan and wait for an OK, then to brief them with `hc send`, check their work and report; the other
+three are told to take a brief only from a terminal with the role `agent:0tech-lead`. Each works alone too. To use them
+(files already there with the same name stay as they are):
+
+```sh
+mkdir -p ~/.claude/agents && cp -n ~/.local/share/hcgui/roles/*.md ~/.claude/agents/
+```
+
 The role is the file's text only: its model and its tools do not apply. Of a file over 9,000 bytes the agent gets the
 description and the path. The whole text is given once per session, and again after `/clear` and compaction; each
 other prompt gets one line that names the role. A changed or removed role comes with the next prompt.
@@ -249,7 +272,7 @@ By hand: `hc label <terminal> role=agent:<name>`, `role="<words>"`, or `role=` f
 
 ## Keys
 
-Sidebar (`?` shows the full list, then what the status dots mean):
+Sidebar (`i`, `?` or a click on `(i)` shows the full list, then what the status dots mean):
 
 | Key | Action |
 |-----|--------|
@@ -257,9 +280,11 @@ Sidebar (`?` shows the full list, then what the status dots mean):
 | enter | Show the terminal; the keyboard goes to it |
 | a, right click | Menu of the row |
 | shift+F10 | Menu of whatever has the keyboard: a row, the shown terminal, the right pane (Close) |
+| option+space | The next agent that needs you, with the keyboard; also while typing in a terminal, zoomed, or with the sidebar hidden |
 | n / s | New shell / new space (a name, or a folder starting with `/` or `~/`) |
 | e / d | Rename / delete, end or forget |
 | m | Move an agent to another space |
+| t | Show the team: the agents of the space |
 | v / g / w | Show or hide servers / agents / dev servers |
 | u, right click on a usage line | Show or hide the 5-hour usage lines (the right click opens that line's menu) |
 | c / o / q | Fold to a strip, then hide / open again / hide |
@@ -268,7 +293,7 @@ Sidebar (`?` shows the full list, then what the status dots mean):
 | r | Refresh now |
 
 Tab bar: left/right or h/l between tabs, enter or down to the terminal, `a` the shown terminal's menu, `f` its
-files, `?` for its keys. A tab dragged left or
+files, `i` or `?` for its keys. A tab dragged left or
 right keeps its new place, in every window, per space or server; the agents list follows. "Sort by name" in a tab's
 menu goes back to the names' order. The line below the tabs
 shows the space, the herdr-core id, the subscription and the key hints for a few seconds each time a terminal is
@@ -278,7 +303,11 @@ Files: up/down or j/k, page up/down, home/end or g/G and the wheel move; enter o
 or copies a file's path and closes the window; right/left or l/h into a folder and back out; `c` copies the selected
 path, a folder's too; `.` shows or hides hidden files; `r` reads the open folders again; esc or `q` closes.
 
-Shown terminal: no tmux keys, so ctrl+b and every other key reach it. A drag selects and copies; shift+drag is
+Team: up/down or j/k, page up/down, home/end or g/G and the wheel move; enter or a click shows the agent's terminal and
+closes the window; `r` opens the list of roles (enter chooses, a letter jumps to a name, esc goes back); esc or `q`
+closes.
+
+Shown terminal: no tmux keys, so ctrl+b and every other key but `shift+F10` and `option+space` reach it. A drag selects and copies; shift+drag is
 Ghostty's own selection; the wheel scrolls back (`q` or esc ends it). ctrl+\ detaches.
 
 A menu opened with a right click takes clicks only: in the sidebar, keys typed then go on to the terminal; a tab's
@@ -292,12 +321,16 @@ Every tab, and every agent in the sidebar, has a dot in the colour of its herdr-
 | Dot | Status | Meaning |
 |-----|--------|---------|
 | red | `blocked`, `error` | Waits for you (a permission or a question), or failed |
+| orange | `at limit` | Stopped until its subscription's 5-hour or weekly limit resets |
 | yellow | `working` | Working |
 | green | `done` | Finished its turn: an answer to read |
 | blue | `idle` | Waiting, nothing new |
 | grey, hollow | none | No status: a plain shell, or a program that reports none |
 
 A space or server row shows the most urgent dot of its terminals.
+
+`at limit` is hcGUI's own word: Claude Code reports `working` while it waits for the reset. It needs the
+[5-hour usage](#5-hour-usage) set up and its lines shown.
 
 ## Settings
 
@@ -349,6 +382,14 @@ folder's name.
 - 5-hour usage: the last number a session on the home machine saw; use on claude.ai, the phone apps or another
   machine shows with the next answer there. claude.ai subscriptions only, not API keys. Tried with Claude Code
   2.1.331, two subscriptions, one Mac mini.
+- `option+space`: another app that has claimed it takes it first. ChatGPT's and Raycast's Mac apps do so by default; it
+  can be changed there. Not tried in Ghostty yet.
+- `option+space` within half a second after a sign that needs option on some keyboards (`|`, `[`, `{`, `@`, `&` and
+  others) types a space: option is often still held there. Pressed again, it shows the next agent.
+- `at limit`: a Claude Code agent that reports `working` while the subscription named by its label `account` stands at
+  100%. The usage is read every 10 minutes, so it can show up to 10 minutes late (`r` in the sidebar: at once). With extra
+  usage switched on for the subscription, an agent can go on working and still show it. Not shown while the sidebar is
+  hidden.
 - Role assignment: Claude Code only. A role guides the agent, it does not limit it: what the user asks comes first,
   and no tool is taken away. Every program that may use the account's herdr-core can read or set it. It belongs to
   the terminal and ends with it. A subagent that starts fresh and a `claude -p` started by the agent do not get it; a fork has it with the conversation.
@@ -357,6 +398,11 @@ folder's name.
   listed but never copied: pasted into a shell, the rest of it would run as a command. The same for a path that is not
   valid text (UTF-8). A folder the account cannot read says so. A swipe to the side on a trackpad can scroll the list
   up or down: macOS's Python takes it for the wheel.
+- Team: spaces only, a server has none. An agent of another space in the same folder is not counted there. The time is since the agent's last change of status or message, as herdr-core
+  tells it; an agent that sends messages while it works shows `working` without a time. Branch and changes are read
+  every 15 seconds with `git status`, for the whole repository, also when the agent works in a folder inside it. A new
+  folder counts as one change; changes inside a submodule are not counted. A repository with a filter program in its own
+  settings shows only its branch: counting would run that program.
 - Active folder: while herdr-core does not tell it (a program with admin rights, such as `top`), the last one it told,
   else the folder the terminal was started in.
 - tmux sits between Ghostty and the terminal: Ghostty's scrollback and search see what tmux draws.
@@ -369,7 +415,7 @@ folder's name.
 /usr/bin/python3 -m unittest discover -s tests
 ```
 
-Standard library only, under a minute. The real `hc` and Ghostty are never called; four tests start the real tmux
+Standard library only, under two minutes. The real `hc` and Ghostty are never called; six tests start the real tmux
 and are skipped without it.
 
 ## Licence

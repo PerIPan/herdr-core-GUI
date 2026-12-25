@@ -1,7 +1,7 @@
 # Installing hcGUI: notes for AI agents
 
 Read this before installing or setting up hcGUI for a person. README.md has the details; this file says what to
-check, what to ask and what never to change on your own.
+check, what to ask and what never to change on your own. Questions on how to use it: [GUIDE.md](GUIDE.md).
 
 ## 1. Install
 
@@ -28,15 +28,13 @@ Most setups need nothing more (README: Setup). Ask the person, and set only what
 - **Marks after agent names:** only with two or more subscriptions. `export HCGUI_MARKS="name1=¹,name2=²"`, the
   same names as the status line. One subscription: no marks, nothing to set.
 
-## 3. Claude Code's status line (the usage lines)
+## 3. The subscriptions: usage lines and marks (optional)
 
-On the home machine (README: 5-hour usage; a home machine that is not this Mac gets the clone too, `build.sh`
-is not needed there, and needs `jq`):
+Follow [SETUP-USAGE.md](SETUP-USAGE.md) on the home machine: what to look at, what to ask, the commands, a test. In short:
 
 - Back up each `settings.json` before changing it, change only the `statusLine` key, keep every other key.
-- **A `statusLine` is already there:** never replace it. Run both, `usage.sh` first; the README gives the
-  one-line command. Show the person the old and the new value.
-- Config folders that share one `settings.json` pick the name by `CLAUDE_CONFIG_DIR` (README example).
+- **A `statusLine` is already there:** never replace it. Run both, `usage.sh` first. Show the person the old and the new
+  value.
 - The same line labels each terminal with its subscription (`hc label <terminal> account=<name>`), once per
   terminal. Nothing to do by hand.
 
@@ -49,6 +47,8 @@ Only when the person wants them (README: Role assignment), on each machine and a
 - Back up `settings.json`, then add one entry to `hooks.SessionStart` and one to `hooks.UserPromptSubmit`. Entries
   already there stay, unchanged and in their order. Show the person the difference.
 - Config folders that share one `settings.json` need it once.
+- The four role files in `~/.local/share/hcgui/roles`: ask whether they are wanted, then copy them to the account's
+  `~/.claude/agents` with `cp -n` (README). Never replace a file already there.
 - Take the command from the README as it is: without its first part, some shells block every prompt once `role.sh` is
   gone.
 - Check: `hc label <terminal> role="Say the word papaya"` on a terminal the person names, one prompt there, then

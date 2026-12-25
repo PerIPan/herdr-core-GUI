@@ -80,10 +80,10 @@ def top_rows(spaces, rigs):
 
 
 def fold_line(mode, width=30):
-    """The sidebar's last line as drawn: "‹ fold" (or "‹ hide"), and in the open sidebar a dim "?" at its end."""
+    """The sidebar's last line as drawn: "‹ fold" (or "‹ hide"), and in the open sidebar a dim "(i)" at its end."""
     label = hcgui.fold_label(mode, width - 1)
     x = hcgui.help_column(label, width)
-    return hcgui.glyph(label).ljust(x) + "?" if mode == "open" and x >= 0 else hcgui.glyph(label)
+    return hcgui.glyph(label).ljust(x) + "(i)" if mode == "open" and x >= 0 else hcgui.glyph(label)
 
 
 def mouse_at(x, y, bstate):
@@ -641,7 +641,7 @@ class SidebarPlanTests(unittest.TestCase):
                      " m       move to a space", " v       show/hide servers", " c       fold, then hide",
                      " o       open the strip", " q       hide", " z       zoom the view",
                      " ‹ back  click: zoom ends", " [ ] - = separator up/down",
-                     " r       refresh", " ?       this list"):
+                     " r       refresh", " i ?     this list", " ⌥space  next that needs you"):
             self.assertIn(line, lines)
         self.assertNotIn("quit", text)  # q hides the sidebar: its pane closes
         self.assertIsNone(re.search(r"\brigs?\b", text))
@@ -653,18 +653,19 @@ class SidebarPlanTests(unittest.TestCase):
 
     def test_the_list_of_keys_ends_with_the_status_dots(self):
         rows = hcgui.help_rows(29, 60)
-        tail = [(r.text, r.dim, r.status, r.spans) for r in rows[-7:]]
+        tail = [(r.text, r.dim, r.status, r.spans) for r in rows[-8:]]
         self.assertEqual(tail, [(" status dots", True, None, ()),
                                 (" ●       red: blocked, error", False, "blocked", ((1, 1), (9, 3))),
+                                (" ●       orange: at limit", False, "at limit", ((1, 1), (9, 6))),
                                 (" ●       yellow: working", False, "working", ((1, 1), (9, 6))),
                                 (" ●       green: done, to read", False, "done", ((1, 1), (9, 5))),
                                 (" ●       blue: idle, no news", False, "idle", ((1, 1), (9, 4))),
                                 (" ○       grey: no status", False, "", ((1, 1), (9, 4))),
                                 (" spaces, servers: most urgent", True, None, ())])
         self.assertEqual([r.text for r in rows], hcgui.help_lines(29, 60))
-        self.assertEqual((rows[0].dim, [r for r in rows[1:-7] if r.dim or r.status is not None]), (True, []))
+        self.assertEqual((rows[0].dim, [r for r in rows[1:-8] if r.dim or r.status is not None]), (True, []))
         # each colour as dot_attr draws that status (STATUS_COLOR: 1 red, 3 yellow, 2 green, 4 blue; none dim)
-        colours = {"red": 1, "yellow": 3, "green": 2, "blue": 4, "grey": 0}
+        colours = {"red": 1, "orange": hcgui.ASK_PAIR, "yellow": 3, "green": 2, "blue": 4, "grey": 0}
         for status, _, word, _ in hcgui.DOT_HELP:
             self.assertEqual(hcgui.STATUS_COLOR.get(status, 0), colours[word], status)
         self.assertEqual(hcgui.STATUS_COLOR["error"], colours["red"])
@@ -4674,7 +4675,7 @@ class ActionTests(unittest.TestCase):
         self.key("a")
         menu = self.side.menu
         self.assertEqual([e.label for e in menu.entries],
-                         ["Open", "New terminal here", "Rename", "Delete space"])  # spaces: no switch
+                         ["Open", "New terminal here", "Show team", "Rename", "Delete space"])  # spaces: no switch
         box = self.side.menu_at
         lines = self.scr.lines()
         self.assertTrue(all(len(line) <= 29 for line in lines), lines)
@@ -4685,7 +4686,7 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(menu.selected, 1)
         self.key(27)
         self.assertIsNone(self.side.menu)
-        self.key("a", "j", "j", 10)  # Rename
+        self.key("a", "j", "j", "j", 10)  # Rename
         self.assertEqual((self.side.prompt.kind, self.side.prompt.text), ("rename", "dev"))
         self.key(27, "a", "e")  # a direct key inside the menu does the same
         self.assertEqual(self.side.prompt.kind, "rename")
@@ -4710,7 +4711,8 @@ class ActionTests(unittest.TestCase):
         self.go(hcgui.Item("agent", "space:dev", "t1"))
         self.key("a")
         self.assertEqual(self.side.mode, "open")
-        self.assertEqual([e.action for e in self.side.menu.entries], ["open", "rename", "role", "move", "end", "agents"])
+        self.assertEqual([e.action for e in self.side.menu.entries], ["open", "rename", "role", "team", "move", "end",
+                                                                       "agents"])
 
     def test_right_click_opens_the_rows_menu_and_clicks_inside_and_outside(self):
         row = self.line_of(hcgui.Item("group", "rig:vps", ""))
@@ -4823,10 +4825,14 @@ class ActionTests(unittest.TestCase):
         tm.active = False  # a click in the view
         self.side.watch_menu()
         self.assertIsNone(self.side.menu)
-        self.key("a")  # a menu opened with a is not watched: the keyboard is here
-        tm.active = False
-        self.side.watch_menu()
-        self.assertIsNotNone(self.side.menu)
+        for key in "ai":  # a menu opened with a key, and the key list: Option+Space takes the keyboard away too
+            tm.active = True
+            self.key(key)
+            self.side.watch_menu()
+            self.assertTrue(self.side.menu is not None or self.side.help, key)
+            tm.active = False
+            self.side.watch_menu()
+            self.assertEqual((self.side.menu, self.side.help), (None, False), key)
 
     def test_a_menu_whose_row_has_gone_closes(self):
         self.go(hcgui.Item("agent", "space:other", "t4"))
@@ -5057,7 +5063,7 @@ class ActionTests(unittest.TestCase):
         clock = [1000.0]
         dev = hcgui.Item("group", "space:dev", "")
         with mock.patch.object(hcgui.time, "monotonic", lambda: clock[0]):
-            for word in ("tidy", "lady"):  # d asks (in "lady": a opens the menu, d is its Delete space); y waits
+            for word in ("body", "lady"):  # d asks (in "lady": a opens the menu, d is its Delete space); y waits
                 self.go(dev)
                 self.key(*word)
                 self.assertEqual((self.side.prompt.kind, self.ends()), ("delete", []), word)
@@ -5955,15 +5961,15 @@ class HelpTests(unittest.TestCase):
         at = lines.index(" status dots")
         self.assertEqual(self.scr.cells[(at, 1)][1], hcgui.curses.A_DIM)
         dim = hcgui.curses.A_DIM
-        for i, (pair, word) in enumerate(((1, "red"), (3, "yellow"), (2, "green"), (4, "blue"), (0, "grey"))):
+        for i, (pair, word) in enumerate(((1, "red"), (5, "orange"), (3, "yellow"), (2, "green"), (4, "blue"), (0, "grey"))):
             y = at + 1 + i
             attr = pair << 8 if pair else dim  # as dot_attr: the colour pair, or dim for no status
             self.assertEqual(self.scr.cells[(y, 1)][1], attr, word)  # the dot
             self.assertEqual({self.scr.cells[(y, x)][1] for x in range(9, 9 + len(word))}, {attr}, word)
             self.assertEqual(self.scr.cells[(y, 9 + len(word))], (":", 0), word)  # the rest plain
             self.assertEqual(self.scr.cells[(y, 9 + len(word) + 2)][1], 0, word)
-        self.assertEqual(lines[at + 6], " spaces, servers: most urgent")
-        self.assertEqual(self.scr.cells[(at + 6, 1)][1], dim)
+        self.assertEqual(lines[at + 7], " spaces, servers: most urgent")
+        self.assertEqual(self.scr.cells[(at + 7, 1)][1], dim)
         self.assertEqual(self.scr.cells[(1, 1)][1], 0)  # a key line: plain
         self.key("j")
         self.assertFalse(self.side.help)
@@ -5993,11 +5999,11 @@ class HelpTests(unittest.TestCase):
         notes = NOTES.read_text()
         section = notes[notes.index("## Status dots"):]
         block = next(b for b in section.split("\n\n") if all(line.startswith("    ") for line in b.splitlines()))
-        self.assertEqual([" " + line[4:] for line in block.splitlines()], hcgui.help_lines(29, 60)[-7:])
+        self.assertEqual([" " + line[4:] for line in block.splitlines()], hcgui.help_lines(29, 60)[-8:])
 
     def test_question_mark_shows_the_list_and_any_key_closes_it_without_acting(self):
         self.assertEqual(self.scr.line(23), fold_line("open"))
-        self.assertEqual(self.side.help_x, 28)
+        self.assertEqual(self.side.help_x, 26)
         self.key("?")
         lines = self.scr.lines()
         self.assertEqual(lines[:len(hcgui.help_lines(29, 24))], hcgui.help_lines(29, 24))
@@ -6014,7 +6020,7 @@ class HelpTests(unittest.TestCase):
         self.assertTrue(self.side.help)
 
     def test_a_click_on_the_dim_question_mark_opens_it_and_a_click_closes_it(self):
-        self.click(27, 23)  # the "‹" line beside the "?": c's step, as before
+        self.click(self.side.help_x - 1, 23)  # the "‹" line beside the "(i)": c's step, as before
         self.assertEqual(self.side.mode, "strip")
         self.key("o")
         self.click(self.side.help_x, 23)
@@ -6035,16 +6041,16 @@ class HelpTests(unittest.TestCase):
     def test_in_the_strip_it_opens_the_sidebar_first_and_draws_no_question_mark(self):
         self.key("c")
         self.assertEqual(self.side.help_x, -1)
-        self.assertNotIn("?", self.scr.line(23))
-        self.key("?")
+        self.assertNotIn("(i)", self.scr.line(23))
+        self.key("i")
         self.assertEqual((self.side.mode, self.side.help), ("open", True))
 
     def test_the_question_mark_needs_room_beside_the_label(self):
-        self.assertEqual(hcgui.help_column(" ‹ fold", 30), 28)
-        self.assertEqual(hcgui.help_column(" ‹ fold", 10), 8)
-        self.assertEqual(hcgui.help_column(" ‹ fold", 9), -1)  # it would touch the word
-        self.assertEqual(hcgui.sidebar_hit(23, 23, -1, {}, 28, 28), ("help", None))
-        self.assertEqual(hcgui.sidebar_hit(23, 23, -1, {}, 27, 28), ("step", None))
+        self.assertEqual(hcgui.help_column(" ‹ fold", 30), 26)
+        self.assertEqual(hcgui.help_column(" ‹ fold", 12), 8)
+        self.assertEqual(hcgui.help_column(" ‹ fold", 11), -1)  # it would touch the word
+        for x, hit in ((25, "step"), (26, "help"), (27, "help"), (28, "help"), (29, "step")):
+            self.assertEqual(hcgui.sidebar_hit(23, 23, -1, {}, x, 26), (hit, None), x)
         self.assertEqual(hcgui.sidebar_hit(23, 23, -1, {}, 28, -1), ("step", None))
 
     def test_small_panes_do_not_crash(self):
@@ -6058,8 +6064,8 @@ class HelpTests(unittest.TestCase):
     def test_tab_bar_question_mark_says_its_keys(self):
         bar = hcgui.TabBar(FakeScr(5, 120), self.win, self.state)
         bar.handle_key(ord("?"), None, "")
-        keys = ("←→ h l switch · enter ↓ focus · a, ⇧F10 or right click: menu (←→ enter) · f files · z zoom (a click "
-                "on the top line ends it)")
+        keys = ("←→ h l switch · enter ↓ focus · a, ⇧F10 or right click: menu (←→ enter) · f files · ⌥space next that "
+                "needs you · z zoom (a click on the top line ends it)")
         self.assertEqual(bar.notice.current(), "keys: " + keys)
         bar.alone = True
         bar.handle_key(ord("?"), None, "")
@@ -6759,7 +6765,7 @@ class LoopWakeTests(unittest.TestCase):
 
     def test_pick_stamp_moves_on_a_pick_and_on_new_tabs(self):
         first = hcgui.pick_stamp(self.win)
-        self.assertEqual(first, (0, 0, 0))
+        self.assertEqual(first, (0, 0, 0, 0, 0))
         hcgui.show("t1", self.win)
         second = hcgui.pick_stamp(self.win)
         self.assertNotEqual(second[0], 0)
@@ -6790,6 +6796,10 @@ class LoopWakeTests(unittest.TestCase):
             calls.clear()
             self.assertEqual(hcgui.wait_key(scr, self.win, hcgui.pick_stamp(self.win), now - 1), -1)  # round due
             self.assertEqual(len(calls), 1)
+            calls.clear()
+            popup = mock.Mock(poll=mock.Mock(side_effect=[None, 0]))  # the files or team window closed: at once
+            self.assertEqual(hcgui.wait_key(scr, self.win, hcgui.pick_stamp(self.win), time.monotonic(), popup), -1)
+            self.assertEqual(len(calls), 2)
         with mock.patch.object(hcgui, "terminal_gone", return_value=True):
             self.assertIsNone(hcgui.wait_key(mock.Mock(getch=lambda: -1), self.win, (0, 0), time.monotonic()))
 
@@ -6798,8 +6808,8 @@ class LoopWakeTests(unittest.TestCase):
         side = text[text.index("    def run(self) -> None:\n        setup_curses(self.s.scr, right=True, motion=True)"):
                     text.index("class TabBar:")]
         tabs = text[text.index("class TabBar:"):text.index("def start_hidden(")]
-        for loop in (side, tabs):
-            self.assertIn("wait_key(self.s.scr, self.win, seen,", loop)
+        for loop, popup in ((side, "self.team"), (tabs, "self.files")):
+            self.assertRegex(loop, r"wait_key\(self\.s\.scr, self\.win, seen, \w+, " + re.escape(popup) + r"\)")
             self.assertNotIn(".getch()", loop)
 
 
@@ -7813,6 +7823,22 @@ class NeedsYouTests(unittest.TestCase):
         names = [t.name for t in hcgui.needs_you(self.terms(), {}, "mini/t2")]
         self.assertNotIn("alpha", names)
 
+    def test_the_next_one_goes_through_all_of_them(self):
+        terms, seen, shown, order = self.terms(), {}, "mini/t3", []
+        for _ in range(7):
+            shown = hcgui.next_needed(terms, seen, shown)
+            order.append(next(t.name for t in terms if t.address == shown))
+            seen = hcgui.mark_seen(seen, terms, shown)  # shown: a done one counts as looked at
+        # the two that wait come back each time round, a done one does not
+        self.assertEqual(order, ["alpha", "gamma", "remote", "zeta", "alpha", "gamma", "alpha"])
+
+    def test_the_next_one_starts_at_the_top_when_the_shown_one_needs_nothing(self):
+        for shown in ("", "mini/t3", "mini/t5", "mini/t6", "gone/t1"):  # none, idle, working, a shell, ended
+            self.assertEqual(hcgui.next_needed(self.terms(), {}, shown), "mini/t2", shown)
+        only = [t for t in self.terms() if t.address in ("mini/t2", "mini/t3")]
+        self.assertEqual(hcgui.next_needed(only, {}, "mini/t2"), "")  # the only one is shown already
+        self.assertEqual(hcgui.next_needed(only[1:], {}, "mini/t3"), "")
+
     def test_mark_seen_records_the_turn_of_the_shown_done_terminal(self):
         terms = self.terms()
         self.assertEqual(hcgui.mark_seen({}, terms, "mini/t1"), {"mini/t1": 2})
@@ -8373,14 +8399,28 @@ class ExtrasSidebarTests(unittest.TestCase):
         self.assertTrue(lines[at + 3].startswith(hcgui.glyph(" ● tracker²")) and lines[at + 3].endswith("done"),
                         lines[at + 3])
 
+    def read_it(self):
+        """The shown terminal stays shown for LOOK_AFTER, and a round of the loop."""
+        shown, since = self.side.shown_since
+        self.side.shown_since = (shown, since - hcgui.LOOK_AFTER)
+        self.key(-1)
+
+    def test_a_finished_agent_passed_in_a_moment_stays_unread(self):
+        for address in ("mini/t2", "mini/t1"):  # as Option+Space held down, or an arrow key in the tab bar
+            hcgui.show(address, self.win)
+            self.key(-1)
+        self.assertEqual(hcgui.read_seen(self.state), {})
+        self.assertIn("tracker", " ".join(self.needs_lines()))
+
     def test_enter_on_a_needs_row_shows_it_and_clears_a_done(self):
         self.key("j")  # the cursor starts on the current group: down to the needs rows
         while self.side.cursor_item().kind != "needs" or self.side.cursor_item().address != "mini/t2":
             self.key("j")
         self.key(10)
         self.assertEqual(hcgui.current_target(self.win), "mini/t2")
+        self.assertNotIn("tracker", " ".join(self.needs_lines()))  # shown: gone from "needs you"
+        self.read_it()
         self.assertEqual(hcgui.read_seen(self.state), {"mini/t2": 2})
-        self.assertNotIn("tracker", " ".join(self.needs_lines()))  # looked at: gone from "needs you"
         hcgui.show("mini/t1", self.win)  # another terminal shown: tracker stays seen until its next done
         self.key(-1)
         self.assertNotIn("tracker", " ".join(self.needs_lines()))
@@ -8394,6 +8434,7 @@ class ExtrasSidebarTests(unittest.TestCase):
         y = next(i for i, line in enumerate(self.lines()) if "harry" in line)
         self.mouse(5, y)
         self.assertEqual(hcgui.current_target(self.win), "guest/t1")
+        self.read_it()
         self.assertEqual(hcgui.read_seen(self.state), {"guest/t1": 1})
         self.assertNotIn("harry", " ".join(self.needs_lines()))
 
@@ -9416,6 +9457,18 @@ class RoleScriptTests(unittest.TestCase):
         self.assertEqual(self.told(), f"Role of this terminal: reviewer, from {self.agents}/reviewer.md. "
                                       "No other role given earlier applies.\n")
 
+    def test_the_role_files_that_come_with_hcgui(self):
+        files = sorted((ROOT / "roles").glob("*.md"))
+        self.assertEqual([f.stem for f in files], ["0architect", "0developer", "0product-owner", "0tech-lead"])
+        readme = (ROOT / "README.md").read_text()
+        for file in files:
+            head, _, text = file.read_text().removeprefix("---\n").partition("\n---\n")
+            self.assertEqual(head.splitlines()[0], f"name: {file.stem}")
+            self.assertIn(f"`{file.stem}`", readme)
+            shutil.copy(file, self.agents)
+            self.role("agent:" + file.stem)
+            self.assertIn(text.strip(), self.told("SessionStart", "startup"), file.stem)  # whole: not over the limit
+
     def test_a_role_of_one_character(self):
         self.role("1")
         self.assertIn("The role: 1\n", self.told())
@@ -9595,7 +9648,8 @@ class UsageScriptTests(unittest.TestCase):
         self.assertEqual(data["seven_day"], {"used_percentage": 7, "resets_at": self.now + 86400})
         self.assertLessEqual(abs(data["at"] - time.time()), 5)
         self.assertEqual(list(data), ["name", "five_hour", "seven_day", "at"])
-        self.assertEqual(hcgui.parse_usage(text), [hcgui.Usage("claude", 42.4, self.now + 3600)])  # mini reads it
+        self.assertEqual(hcgui.parse_usage(text),  # mini reads it
+                         [hcgui.Usage("claude", 42.4, self.now + 3600, 7.0, self.now + 86400)])
 
     def test_hidden_usage_lines_do_not_stop_the_saving(self):
         # one Mac: the sidebar's switch (u) sits in this same state folder; usage.sh still saves (a switch file named
@@ -9774,6 +9828,104 @@ class UsageScriptTests(unittest.TestCase):
         self.assertLess((time.monotonic() - start) / 5, 1.0)  # about 10 ms on the Mac mini
 
 
+class SetupUsageTests(unittest.TestCase):
+    """SETUP-USAGE.md: its own commands, run in a home folder of the test's."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name).resolve()
+        install = self.home / ".local" / "share" / "hcgui"
+        install.mkdir(parents=True)
+        shutil.copy(ROOT / "usage.sh", install)
+        for name in (".claude", ".claude-work"):
+            (self.home / name).mkdir()
+        self.settings = self.home / ".claude" / "settings.json"
+        text = (ROOT / "SETUP-USAGE.md").read_text()
+        blocks = [b.split("\n```", 1)[0] for b in text.split("```sh\n")[1:]]
+        self.look, self.add, self.test = [b for b in blocks if b.startswith("sh <<'EOF'")]
+
+    def sh(self, script, shell="/bin/zsh"):
+        """The block as an agent runs it: in the account's own shell, zsh on a Mac."""
+        out = subprocess.run([shell, "-c", script], capture_output=True, text=True, timeout=30,
+                             env={"HOME": str(self.home), "PATH": os.environ["PATH"]})
+        return out.stdout + out.stderr
+
+    def write(self, data):
+        self.settings.write_text(json.dumps(data))
+
+    def added(self, script=None):
+        return self.sh((script or self.add).replace("do=show", "do=write"))
+
+    def line(self, stdin="{}", folder=".claude"):
+        """What Claude Code would show, and which subscription's file came of it."""
+        numbers = json.dumps({"model": "m", "rate_limits": {"five_hour": {"used_percentage": 42,
+                                                                          "resets_at": 4102444800}}})
+        out = subprocess.run(["/bin/sh", "-c", json.loads(self.settings.read_text())["statusLine"]["command"]],
+                             input=numbers, capture_output=True, text=True, timeout=30,
+                             env={"HOME": str(self.home), "PATH": os.environ["PATH"],
+                                  "CLAUDE_CONFIG_DIR": str(self.home / folder)})
+        usage = self.home / ".local/state/hcgui/usage"
+        names = sorted(p.stem for p in usage.glob("*.json"))
+        shutil.rmtree(usage, ignore_errors=True)
+        return out.stdout, out.stderr, names
+
+    def test_a_folder_without_a_status_line(self):
+        self.write({"model": "opus", "hooks": {"Stop": []}})
+        out = self.sh(self.look)
+        self.assertIn("statusLine: null", out)
+        self.assertIn("no settings.json", out)  # .claude-work
+        before = self.settings.read_text()
+        self.assertIn("new: n=personal; sh ", self.sh(self.add))
+        self.assertEqual(self.settings.read_text(), before)  # do=show writes nothing
+        self.assertIn("written", self.added())
+        after = json.loads(self.settings.read_text())
+        self.assertEqual({k: v for k, v in after.items() if k != "statusLine"}, {"model": "opus", "hooks": {"Stop": []}})
+        self.assertEqual(self.line(), ("", "", ["personal"]))
+        backups = list(self.settings.parent.glob("settings.json.before-hcgui-*"))
+        self.assertEqual([b.read_text() for b in backups], [before])
+        self.assertIn("is there already", self.added())  # twice does no harm
+        self.assertEqual(json.loads(self.settings.read_text()), after)
+
+    def test_a_status_line_that_is_there_keeps_its_output(self):
+        for command in ("jq -r .model", "i=$(cat); printf '%s ' \"$i\" | jq -r .model; echo two",
+                        "cat >/dev/null; echo 'it''s' # end", "cat >/dev/null; echo x;"):
+            self.write({"statusLine": {"type": "command", "command": command, "padding": 2}})
+            shown = self.line()
+            self.assertEqual(shown[2], [])
+            self.assertIn("written", self.added())
+            self.assertEqual(self.line(), (shown[0], "", ["personal"]), command)
+            self.assertEqual(json.loads(self.settings.read_text())["statusLine"]["padding"], 2)
+
+    def test_two_folders_with_one_settings_file(self):
+        self.write({})
+        link = self.home / ".claude-work" / "settings.json"
+        link.symlink_to(self.settings)
+        self.assertIn(f"is a link to {self.settings}", self.sh(self.look))
+        lines = self.add.splitlines()
+        pick = next(line for line in lines if line.startswith("# pick="))
+        self.added("\n".join(pick[2:] if line.startswith("pick=") else line for line in lines).replace(
+            "f=$HOME/.claude/", "f=$HOME/.claude-work/"))
+        self.assertTrue(link.is_symlink())
+        self.assertEqual([self.line(folder=f)[2] for f in (".claude", ".claude-work")], [["personal"], ["work"]])
+        out = self.sh(self.test)
+        self.assertIn(".claude: personal.json\n", out)
+        self.assertIn(".claude-work: work.json\n", out)
+        self.assertFalse((self.home / ".local/state/hcgui/usage").exists())  # the test's numbers go nowhere
+
+    def test_a_broken_settings_file_stays(self):
+        self.settings.write_text("{ not json")
+        self.assertIn("not valid JSON", self.added())
+        self.assertEqual(self.settings.read_text(), "{ not json")
+
+    def test_the_files_for_people_and_agents_name_each_other(self):
+        for name, others in (("README.md", ("GUIDE.md", "SETUP-USAGE.md", "AGENTS.md")),
+                             ("AGENTS.md", ("GUIDE.md", "SETUP-USAGE.md")), ("GUIDE.md", ("SETUP-USAGE.md", "AGENTS.md"))):
+            for other in others:
+                self.assertIn(f"[{other}]({other})", (ROOT / name).read_text().replace("subscription lines](", f"{other}]("))
+                self.assertTrue((ROOT / other).exists())
+
+
 class UsageParseTests(unittest.TestCase):
     """The usage check: its script, its answer, its schedule (pure, and the script run with sh)."""
 
@@ -9881,6 +10033,216 @@ class UsageParseTests(unittest.TestCase):
         self.assertEqual(waits, [600, 1200, 2400, 3600, 3600, 3600, 3600, 3600])
         self.assertTrue(due(0.0, 3600.0, 10 ** 6))  # no overflow
         self.assertFalse(due(0.0, 3599.0, 10 ** 6))
+
+
+class AtLimitTests(unittest.TestCase):
+    """An agent that Claude Code calls working while its subscription is used up (owner, 25 Dec: "maybe orange is
+    better?")."""
+
+    setUp0, key, lines = ExtrasSidebarTests.setUp, ExtrasSidebarTests.key, ExtrasSidebarTests.lines
+    MACHINES = ExtrasSidebarTests.MACHINES
+
+    def setUp(self):
+        self.setUp0()
+        self.clock = 1_800_000_000.0
+        patcher = mock.patch.object(hcgui.time, "time", lambda: self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.hc.infos["mini/t5"] = {"labels": {"account": "work"}}  # gecko, working
+        self.side.refresh_once(full=True)
+
+    def usage(self, *entries):
+        """What the home machine has saved: (name, share, in how many seconds it resets, and of the week)."""
+        self.hc.usage = "\n".join(json.dumps(dict(
+            {"name": name, "five_hour": {"used_percentage": used, "resets_at": int(self.clock) + resets}},
+            **({"seven_day": {"used_percentage": week[0], "resets_at": int(self.clock) + week[1]}} if week else {})))
+            for name, used, resets, *week in entries)
+        self.side.usage_at = None
+        self.now += 1
+        self.side.refresh_extras(self.now)
+        self.side.sync()
+        self.side.draw()
+
+    def status(self, address="mini/t5"):
+        return next(t.status for t in self.side.all_terms() if t.address == address)
+
+    def test_when(self):
+        for entry, status in ((("work", 100, 60), "at limit"), (("work", 99.6, 60), "working"),
+                              (("work", 100, 0), "working"), (("work", 100, -60), "working"),
+                              (("claude", 100, 60), "working"),  # another subscription
+                              (("work", 3, 60, 100, 60), "at limit"), (("work", 3, 60, 100, -60), "working"),
+                              (("work", 3, 60, 99, 60), "working")):
+            self.usage(entry)
+            self.assertEqual(self.status(), status, entry)
+        self.usage(("work", 100, 60), ("main", 100, 60), ("team", 100, 60))
+        self.assertEqual([self.status(a) for a in ("mini/t1", "mini/t2", "mini/t3", "mini/t4")],
+                         ["idle", "done", "blocked", ""])  # only one that says it works
+
+    def test_until_the_reset_without_a_new_check(self):
+        self.usage(("work", 100, 60))
+        self.assertEqual(self.status(), "at limit")
+        self.clock += 61
+        self.assertEqual(self.status(), "working")
+
+    def test_where_it_shows(self):
+        self.usage(("work", 100, 60))
+        y = next(i for i, line in enumerate(self.scr.lines()) if "gecko" in line)
+        self.assertEqual(self.scr.cells[(y, 2)][1] & 0xff00, hcgui.ASK_PAIR << 8)
+        self.assertEqual(hcgui.summary_status(self.side.find_group("space:dev").terms), "at limit")
+        tab = next(t for t in hcgui.read_snapshot(self.win)["tabs"] if t["address"] == "mini/t5")
+        self.assertIn("at limit", hcgui.tab_info(tab))
+        self.assertNotIn("gecko", "\n".join(line for line in self.lines()[self.lines().index(" needs you"):][:4]))
+
+    def test_with_the_usage_lines_hidden(self):
+        self.usage(("work", 100, 60))
+        self.key("u")
+        self.side.refresh_extras(self.now + 1)
+        self.assertEqual(self.status(), "working")  # not known then: no usage is asked for
+
+    def test_what_a_file_may_hold(self):
+        for week in (None, 3, [], {}, {"used_percentage": 100}, {"used_percentage": "100", "resets_at": 9},
+                     {"used_percentage": True, "resets_at": 9}, {"used_percentage": 100, "resets_at": 1.5}):
+            entry = hcgui.parse_usage(json.dumps({"name": "work", "five_hour": {"used_percentage": 5, "resets_at": 9},
+                                                  "seven_day": week}))
+            self.assertEqual([(u.name, u.used, u.used_up(1.0)) for u in entry], [("work", 5.0, False)], week)
+
+    def test_the_team_window(self):
+        self.usage(("work", 100, 60))
+        with mock.patch.object(hcgui, "open_popup"):
+            self.side.open_team(hcgui.Item("agent", "space:dev", "mini/t5"))
+        members = json.loads((self.win / hcgui.TEAM_FILE).read_text())["members"]
+        self.assertEqual([(m["name"], m["limit"]) for m in members], [("atlas", ""), ("gecko", "yes"), ("tracker", "")])
+        facts = {"mini/t5": {"status": {"state": "working"}, "status_ms": 1000, "title": "Health"}}
+        scr = FakeScr(16, 74)
+        team = hcgui.TeamWindow(scr, self.win, lambda *a, **k: json.dumps(facts.get(a[1], {"status": {"state": "done"}}))
+                                if a[0] == "get" else exec_json(128, "x"))
+        self.addCleanup(team.pool.shutdown)
+        self.addCleanup(team.git_pool.shutdown)
+
+        def drawn():
+            team.member_due = 0.0
+            self.assertTrue(wait_for(lambda: (team.take(), not team.asked)[1]))
+            team.draw()
+            return scr.lines()
+        self.assertIn("1 at limit", drawn()[0])
+        row = next(y for y, line in enumerate(scr.lines()) if "gecko" in line)
+        self.assertRegex(scr.line(row), r"at limit +Health$")  # no time: hc's is that of the work
+        self.assertEqual(scr.cells[(row, 2)][1] & 0xff00, hcgui.ASK_PAIR << 8)
+        facts["mini/t5"]["status"]["state"] = "blocked"  # the window hears it before the sidebar does
+        self.assertRegex(next(line for line in drawn() if "gecko" in line), "blocked")
+
+
+class CheckNextTests(unittest.TestCase):
+    """Option+Space: what the sidebar (and the tab bar's engine) does with the file "next"."""
+
+    setUp0, lines, key = ExtrasSidebarTests.setUp, ExtrasSidebarTests.lines, ExtrasSidebarTests.key
+    MACHINES = ExtrasSidebarTests.MACHINES
+
+    def setUp(self):
+        self.setUp0()
+        self.tm = FakeTmux().install(self)
+        hcgui.write_atomic(self.win / "panes", PANES)
+
+    def press(self):
+        with open(self.win / "next", "a") as file:
+            file.write("next\n")
+        self.side.check_next()
+        return hcgui.current_target(self.win)
+
+    def notices(self):
+        return [line for line in hcgui.take_ask(self.win)]
+
+    def test_shows_it_with_the_keyboard(self):
+        self.side.check_next()  # not pressed: nothing
+        self.assertEqual((hcgui.current_target(self.win), self.tm.calls), ("", []))
+        needs = [t.address for t in self.side.needs("")]
+        self.assertEqual([self.press() for _ in needs], needs)
+        self.assertGreater(len(needs), 1)
+        self.assertIn(["select-pane", "-t", "%0"], [list(c) for c in self.tm.calls])
+        self.assertEqual((self.notices(), (self.win / "next").exists()), ([], False))
+
+    def test_nobody_needs_you(self):
+        for terminal in self.hc.terms:
+            terminal["status"] = "idle"
+        self.side.refresh_once()
+        self.assertEqual(self.press(), "")
+        self.assertEqual(self.notices(), ["info no agent needs you"])
+        self.assertIn("window_zoomed_flag", str(self.tm.calls[-1]))  # said on top too while zoomed
+
+    def test_only_the_shown_agent_waits(self):
+        for terminal in self.hc.terms:
+            terminal["status"] = "idle"
+        self.hc.find("mini/t3")["status"] = "blocked"
+        self.side.refresh_once()
+        hcgui.show("mini/t3", self.win)
+        self.tm.calls.clear()
+        self.assertEqual(self.press(), "mini/t3")
+        self.assertEqual(self.notices(), ["info no other agent needs you"])
+        self.assertIn(["select-pane", "-t", "%0"], [list(c) for c in self.tm.calls])  # it gets the keyboard
+
+    def typed(self, text, wait=0.0):
+        """`text` typed in the sidebar in one go, its last character `wait` s after the rest."""
+        for i, char in enumerate(text):
+            if i == len(text) - 1:
+                self.side.typed.at -= wait
+            raw = char.encode()
+            self.scr.typed.extend(raw[1:])
+            self.side.on_key(raw[0])
+        asked = (self.win / "next").exists()
+        if asked:
+            (self.win / "next").unlink()
+        return asked
+
+    def test_the_character_macos_types_for_it(self):
+        self.assertTrue(self.typed("\u00a0"))  # no question open
+        self.side.ask_new_space()
+        self.assertFalse(self.typed("docs |\u00a0"))  # option still held after a sign that needs it: a space
+        self.assertEqual(self.side.prompt.text, "docs | ")
+        self.assertTrue(self.typed("\u00a0"))  # again: meant
+        self.assertTrue(self.typed("|\u00a0", wait=1.0))  # some time after the sign: meant
+        self.assertTrue(self.typed("a\u00a0"))  # after a letter: meant
+        self.assertEqual(self.side.prompt.text, "docs | |a")
+        self.assertFalse(self.typed("\u00a3"))  # another sign with the same first byte stays whole
+        self.assertEqual(self.scr.typed, [0xa3])
+
+    def test_before_the_first_listing(self):
+        self.side = hcgui.Sidebar(self.scr, self.state, self.win)
+        self.assertEqual(self.press(), "")
+        self.assertEqual(self.notices(), ["info the agents are not listed yet"])
+
+    def test_a_loop_wakes_up_for_it(self):
+        before = hcgui.pick_stamp(self.win)
+        hcgui.write_atomic(self.win / "next", "next\n")
+        self.assertNotEqual(hcgui.pick_stamp(self.win), before)
+
+    def test_tmux_writes_it(self):
+        lines = [x for x in (ROOT / "hcgui.tmux.conf").read_text().splitlines() if "WINDOW/next" in x]
+        self.assertEqual([x.split()[:3] for x in lines], [["bind", "-n", "M-Space"], ["bind", "-n", '"\\u00a0"']])
+        self.assertIn(f"send-keys -H {hcgui.OPTION_SPACE.hex(' ')} ", lines[1])
+        self.assertIn(f"send-keys -H {hcgui.NBSP.hex(' ')} ", lines[1])
+
+
+class TypedTests(unittest.TestCase):
+    """Was a non-breaking space Option+Space, or a space typed with option still held?"""
+
+    def test_slip(self):
+        for typed, slip in ((b"cat log |", True), (b"{", True), (b"a &&", True), ("wait \u2013".encode(), True),
+                            ("5 \u20ac".encode(), True), (b"hello", False), ("gr\u00fc\u00df".encode(), False),
+                            (b"done.", False), (b"ok?", False), (b"ls |\r", False), (b"| ", False), (b"", False),
+                            (b"|\x1b[C", False), (b"\x1b[3~", False), (b"\x1bOA", False), (b"\x1b[200~a|\x1b[201~", False),
+                            (b"\x1b[3~|", True), (b"x" * 9000 + b"|", True)):
+            last = hcgui.Typed()
+            last.add(typed, 100.0)
+            self.assertEqual(last.slip(100.2), slip, typed[-20:])
+            self.assertFalse(last.slip(100.0 + hcgui.SLIP), typed[-20:])
+
+    def test_byte_by_byte(self):
+        last = hcgui.Typed()
+        for byte in "ab\u2026".encode():
+            last.add(bytes([byte]), 5.0)
+        self.assertTrue(last.slip(5.1))
+        last.add(b"", 5.2)  # nothing typed changes nothing
+        self.assertEqual(last.at, 5.0)
 
 
 class UsageTextTests(unittest.TestCase):
@@ -11445,6 +11807,30 @@ class RelayDropTests(unittest.TestCase):
     def paste_of(self, *paths):
         return OPEN + " ".join(hcgui.shell_escape(str(p)) for p in paths).encode() + CLOSE
 
+    def test_option_space(self):
+        key, asked = hcgui.OPTION_SPACE, self.win / "next"
+        self.type(b"cat log |")
+        self.type(key)  # option still held after a sign that needs it: a space
+        self.type(b"head -3\r")
+        self.assertEqual((self.got(), asked.exists()), (b"cat log | head -3\r", False))
+        self.type(b"hello" + key + b"x")
+        self.assertEqual((self.got(), hcgui.read_text(asked)), (b"hellox", "next"))
+        asked.unlink()
+        self.type(OPEN + "a|\u00a0b".encode() + CLOSE)  # in a paste, marked or not, the character stays
+        self.type("c|\u00a0d".encode())
+        self.assertEqual((self.got(), asked.exists()), (OPEN + "a|\u00a0b".encode() + CLOSE + "c|\u00a0d".encode(), False))
+
+    def test_option_space_while_a_drop_is_sent(self):
+        self.during = lambda args: self.go.wait(5)
+        self.type(self.paste_of(self.shot))
+        self.type(b"a |" + hcgui.OPTION_SPACE + b"b")
+        self.assertFalse((self.win / "next").exists())
+        self.type(hcgui.OPTION_SPACE)  # at once: it does not wait for the drop
+        self.assertTrue((self.win / "next").exists())
+        self.go.set()
+        self.sent()
+        self.assertTrue(self.got().endswith(CLOSE + b"a | b"))
+
     def test_a_pick_while_it_is_sent_pastes_nothing_into_the_terminal_shown_then(self):
         paste = self.paste_of(self.shot)
         for shown in ("mini/t8", "rig/t1", "t3"):  # the same machine, another one, this Mac
@@ -12504,7 +12890,7 @@ class OpenFilesTests(unittest.TestCase):
         """Patches the popup away: what was asked for, and a process that runs until `rc` is set."""
         self.ran = mock.Mock()
         self.ran.poll.return_value = None
-        patcher = mock.patch.object(hcgui, "files_popup", return_value=self.ran)
+        patcher = mock.patch.object(hcgui, "open_popup", return_value=self.ran)
         self.addCleanup(patcher.stop)
         return patcher.start()
 
@@ -12523,7 +12909,7 @@ class OpenFilesTests(unittest.TestCase):
         popup.assert_not_called()
         self.bar.mouse_quiet = 0.0
         self.press(x + 8, 4)
-        self.assertEqual(popup.call_args[0][0], "~/dev/app · mini")
+        self.assertEqual(popup.call_args[0][1], "~/dev/app · mini")
         self.assertEqual(self.asked(), {"machine": "mini", "folder": "/Users/x/dev/app"})
         self.assertEqual(self.tm.selected()[-1], "%0")  # once it closes the terminal has the keyboard
         self.press(x, 4)  # one at a time
@@ -12599,14 +12985,957 @@ class OpenFilesTests(unittest.TestCase):
         self.assertIn("could not", self.bar.notice.current())
 
     def test_the_command(self):
+        win = self.win / "w x"
+        win.mkdir(parents=True)
         with mock.patch.object(hcgui, "tmux_enabled", return_value=True), \
                 mock.patch.object(hcgui.subprocess, "Popen") as run:
-            hcgui.files_popup("~/#{pane_id}", Path("/w x"), Path("/app"), [("TERM", "xterm-hcgui")])
-        args = run.call_args[0][0]
-        self.assertEqual(args[1:3], ["display-popup", "-E"])
+            hcgui.open_popup("files", "~/#{pane_id}", 64, 0, win, Path("/app"), [("TERM", "xterm-hcgui")])
+            hcgui.open_popup("team", "x", 64, 20, win, Path("/app"), [])
+            hcgui.open_popup("files", "x", 0, 0, win, Path("/app"), [])  # tmux did not tell the window's size
+        self.assertEqual(run.call_args_list[1][0][0][3:7], ["-w", "64", "-h", "20"])
+        self.assertEqual(run.call_args[0][0][3:7], ["-w", "80%", "-h", "80%"])
+        args = run.call_args_list[0][0][0]
+        self.assertEqual(args[1:7], ["display-popup", "-E", "-w", "64", "-h", "80%"])
         self.assertEqual(args[args.index("-T") + 1], " ~/##{pane_id} ")  # a title is a tmux format
-        self.assertEqual(args[-1], "exec env HCGUI_WINDOW='/w x' TERM=xterm-hcgui python3 /app/hcgui.py files")
-        self.assertIsNone(hcgui.files_popup("x", Path("/w"), Path("/app"), []))  # no tmux
+        self.assertEqual(args[-1], f"exec env HCGUI_WINDOW='{win}' TERM=xterm-hcgui python3 /app/hcgui.py files")
+        self.assertIsNone(hcgui.open_popup("files", "x", 64, 0, win, Path("/app"), []))  # no tmux
+
+    def test_one_window_at_a_time(self):
+        """tmux only gives a popup that is open the new title, and says all went well (seen with 3.8)."""
+        self.win.mkdir(parents=True, exist_ok=True)
+        stub = self.win / "tmux"
+        stub.write_text("#!/bin/sh\nexec sleep 20\n")
+        stub.chmod(0o755)
+
+        def start():
+            return hcgui.open_popup("team", "x", 64, 20, self.win, Path("/app"), [])
+        with mock.patch.object(hcgui, "tmux_enabled", return_value=True), \
+                mock.patch.object(hcgui, "tmux_program", return_value=str(stub)):
+            first = start()
+            try:
+                with self.assertRaises(BlockingIOError):
+                    start()
+            finally:
+                first.kill()
+                self.assertTrue(wait_for(lambda: first.poll() is not None))
+            second = start()  # however the first one ended
+            second.kill()
+            second.wait()
+
+    def test_not_over_the_team_window(self):
+        popup = self.popup()
+        popup.side_effect = BlockingIOError()
+        self.bar.draw(self.snap, "mini/t1")
+        self.key("f")
+        self.assertIsNone(self.bar.files)
+        self.assertIn("close the window that is open", self.bar.notice.current())
+
+    def test_its_width(self):
+        """Owner, 25 Dec: "it is very wide" (80% of a wide window)."""
+        self.assertEqual([hcgui.share_of(n, hcgui.FILES_COLUMNS) for n in (0, 40, 79, 80, 120, 300)],
+                         [0, 32, 63, 64, 64, 64])
+        popup, tab = self.popup(), {"address": "mini/t1", "cwd": "/Users/x/dev/app", "server": "mini"}
+        for look, width in ((hcgui.WindowLook(False, 300, 60, 269, 3), 64), (None, 0)):
+            self.bar.files = None
+            with mock.patch.object(hcgui, "own_pane", return_value="%1"), \
+                    mock.patch.object(hcgui, "window_look", return_value=look):
+                self.bar.open_files(tab)
+            self.assertEqual(popup.call_args[0][:4], ("files", "~/dev/app · mini", width, 0))
+        room = hcgui.FILES_COLUMNS - 4  # the window without its border and the two columns kept free
+        self.assertTrue(any(len(h) == max(map(len, hcgui.FILES_HINTS)) <= room for h in hcgui.FILES_HINTS))
+
+    def test_a_long_folder_loses_its_start_in_the_title(self):
+        folder = "~/dev/app/" + "docs/" * 12 + "r9-before-after"
+        title = hcgui.files_title(folder, "mini", 64)
+        self.assertEqual(hcgui.text_width(title), 58)  # tmux draws it in the width less 4, with a space at both ends
+        self.assertTrue(title.startswith("…") and title.endswith("/r9-before-after · mini"), title)
+        self.assertEqual(hcgui.files_title("~/dev/app", "", 64), "~/dev/app")
+        self.assertEqual(hcgui.files_title(folder, "mini", 0), folder + " · mini")  # width not known: tmux cuts it
+        for width in range(1, 30):
+            self.assertTrue(hcgui.files_title(folder, "mini", width))
+
+
+class TeamFactsTests(unittest.TestCase):
+    """What the team window says about an agent and a folder (pure)."""
+
+    NOW = 1_800_000_000.0
+
+    def member(self, **facts):
+        return hcgui.Member(**{"address": "mini/t1", "name": "atlas", "agent": "claude-code", "start": "/Users/x/dev",
+                               **facts})
+
+    def raw(self, state="done", msg=None, ago=60.0, title="Fix the login", role=None, cwd="/Users/x/dev/app", **more):
+        status = {"app": "claude-code", "state": state, **({"msg": msg} if msg else {})}
+        return json.dumps({"state": "live", "status": status, "status_ms": int((self.NOW - ago) * 1000), "title": title,
+                           "labels": {"role": role} if role else {}, "foreground": {"argv": ["claude"], "cwd": cwd},
+                           **more})
+
+    def test_what_hc_tells(self):
+        facts = hcgui.member_facts(self.raw("blocked", "needs your \x1b[31mOK\n", role="agent:reviewer"))
+        member = dataclasses.replace(self.member(), **facts)
+        self.assertEqual((member.status, member.message, member.title, member.role, member.folder),
+                         ("blocked", "needs your  [31mOK", "Fix the login", "agent:reviewer", "/Users/x/dev/app"))
+        self.assertEqual(member.name, "atlas")  # the sidebar's
+        for junk in ("[]", "x", "null"):
+            with self.assertRaises(ValueError):
+                hcgui.member_facts(junk)
+        empty = hcgui.member_facts(json.dumps({"status": None, "title": 3, "labels": [], "status_ms": True}))
+        self.assertEqual(empty, {"status": "", "message": "", "since": 0, "title": "", "role": ""})  # no folder: kept
+
+    def test_how_long(self):
+        def words(ago, state="done", msg=None):
+            return hcgui.status_words(dataclasses.replace(self.member(), **hcgui.member_facts(
+                self.raw(state, msg, ago))), self.NOW)
+        self.assertEqual([words(n) for n in (-90, 0, 59, 60, 3599, 3600, 47 * 3600, 48 * 3600, 30 * 86400)],
+                         ["done just now"] * 3 + ["done 1 min", "done 59 min", "done 1 h", "done 47 h", "done 2 days",
+                                                  "done 30 days"])
+        self.assertEqual(words(7200, "working"), "working 2 h")
+        # with a message hc's time is that of the message, not of the start of the work
+        self.assertEqual(words(7200, "working", "Reading the tests"), "working")
+        self.assertEqual(words(7200, "blocked", "needs your OK"), "blocked 2 h")
+        self.assertEqual(hcgui.status_words(self.member(), self.NOW), "no status")
+        self.assertEqual(hcgui.status_words(self.member(status="idle"), self.NOW), "idle")  # hc not asked yet
+
+    def test_the_count(self):
+        team = [self.member(status=s) for s in ("done", "working", "", "blocked", "done")]
+        self.assertEqual(hcgui.team_count(team), "5 agents · 1 blocked · 1 working · 2 done")
+        self.assertEqual(hcgui.team_count(team[:1]), "1 agent · 1 done")
+        self.assertEqual(hcgui.team_count([]), "no agents in this space")
+
+    def test_rows_by_folder_problems_first(self):
+        team = [self.member(address="a", name="t9", folder="/w/api", status="done"),
+                self.member(address="b", name="t10", folder="/w/api", status="working"),
+                self.member(address="c", name="t2", folder="/w/api", status="idle", role="agent:lead"),
+                self.member(address="d", name="z", folder="/w/web", status="done"),
+                self.member(address="e", name="y", folder="/w/web", status="error", message="hit your limit"),
+                self.member(address="f", name="x", folder="", start="")]
+        team[0], team[2] = team[2], team[0]
+        team[1] = dataclasses.replace(team[1], role="agent:lead")  # a role comes before the names' order
+        team[0] = dataclasses.replace(team[0], role="")
+        rows = hcgui.team_rows(team)
+        self.assertEqual([(r.kind, r.member.address if r.member else r.folder, r.count) for r in rows],
+                         [("folder", "/w/web", 2), ("member", "e", 0), ("why", "e", 0), ("member", "d", 0),
+                          ("blank", "", 0),
+                          ("folder", "/w/api", 3), ("member", "b", 0), ("member", "c", 0), ("member", "a", 0),
+                          ("blank", "", 0), ("folder", "", 1), ("member", "f", 0)])  # not known: last
+        self.assertEqual(hcgui.team_rows([]), [])
+
+    def test_git(self):
+        def said(out="", code=0, err="", **more):
+            return hcgui.parse_git(exec_json(code, err, out, **more))
+        self.assertEqual(said("## main...origin/main [ahead 1]\n4\n"), "main · 3 changes")
+        self.assertEqual(said("## feat/x.y\n2\n"), "feat/x.y · 1 change")
+        self.assertEqual(said("## No commits yet on main\n1\n"), "main · no changes")
+        self.assertEqual(said("## HEAD (no branch)\n1\n"), "no branch · no changes")
+        self.assertEqual(said("", 128, "fatal: not a git repository (or any of the parent directories): .git\n"),
+                         "not a git folder")
+        self.assertEqual(said("", 3), "not there any more")
+        for raw in (("", 128, "fatal: detected dubious ownership"), ("junk", 0), ("junk\n3\n", 0), ("## main\nx\n", 0),
+                    ("", 5)):
+            self.assertEqual(said(*raw), "")  # not known: nothing is said
+        self.assertEqual(said("## main\n"), "main")  # its own filters are not run: the branch alone
+        with self.assertRaises(ValueError):  # too slow: what was known stays
+            said("## main\n1\n", timed_out=True)
+
+    def test_the_git_script(self):
+        """In a real repository, with sh: no program its own settings name is run, and nothing in it is changed."""
+        if shutil.which("git") is None:
+            self.skipTest("git not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "a repo; echo x"
+            env = dict(os.environ, HOME=tmp, GIT_CONFIG_NOSYSTEM="1", GIT_CEILING_DIRECTORIES=tmp)
+
+            def git(*args):
+                subprocess.run(["git", "-C", str(repo), "-c", "user.name=x", "-c", "user.email=x@x", *args], check=True,
+                               capture_output=True, env=env)
+
+            def ask(folder):
+                args = hcgui.git_args("mini", str(folder))
+                self.assertEqual(args[args.index("--on") + 1], "mini")
+                run = subprocess.run(args[args.index("/bin/sh"):], capture_output=True, text=True, env=env)
+                return hcgui.parse_git(exec_json(run.returncode, run.stderr, run.stdout))
+            self.assertEqual(ask(repo), "not there any more")
+            repo.mkdir()
+            self.assertEqual(ask(repo), "not a git folder")
+            git("init", "-q", "-b", "main")
+            self.assertEqual(ask(repo), "main · no changes")
+            (repo / "a").write_text("1")
+            (repo / "new").mkdir()
+            (repo / "new" / "b").write_text("1")
+            (repo / "new" / "c").write_text("1")
+            self.assertEqual(ask(repo), "main · 2 changes")  # a new folder counts once
+            git("add", "-A")
+            git("commit", "-q", "-m", "x")
+            hook = Path(tmp) / "hook"
+            hook.write_text(f"#!/bin/sh\ntouch {shlex.quote(tmp)}/ran\n")
+            hook.chmod(0o755)
+            git("config", "core.fsmonitor", str(hook))
+            os.utime(repo / "a", (1, 1))  # git would now like to write its index
+            index = (repo / ".git" / "index").read_bytes()
+            self.assertEqual(ask(repo / "new"), "main · no changes")
+            self.assertFalse((Path(tmp) / "ran").exists())
+            self.assertEqual((repo / ".git" / "index").read_bytes(), index)
+            git("config", "--unset", "core.fsmonitor")
+            # a filter: one of the person's own settings (Git LFS) is theirs to run, one of the repository's is not
+            (repo / ".gitattributes").write_text("a filter=local\n")
+            git("config", "--global", "filter.local.clean", "cat")
+            self.assertEqual(ask(repo), "main · 1 change")
+            for scope in (("--local",), ("--file", str(Path(tmp) / "more"))):
+                git("config", *scope, "filter.local.process", str(hook))
+                self.assertEqual(ask(repo), "main")
+                git("config", *scope, "--unset", "filter.local.process")
+                git("config", "--local", "include.path", str(Path(tmp) / "more"))
+            git("config", "--local", "--unset", "include.path")
+            git("checkout", "-q", "--detach")
+            git("config", "filter.local.clean", str(hook))
+            self.assertEqual(ask(repo), "no branch")
+            git("config", "--unset", "filter.local.clean")
+            self.assertFalse((Path(tmp) / "ran").exists())
+
+    def test_the_git_script_stays_out_of_submodules_and_off_the_network(self):
+        if shutil.which("git") is None:
+            self.skipTest("git not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, HOME=tmp, GIT_CONFIG_NOSYSTEM="1", GIT_CEILING_DIRECTORIES=tmp)
+            sub, top, part = Path(tmp) / "sub", Path(tmp) / "top", Path(tmp) / "part"
+            ran = Path(tmp) / "ran"
+
+            def git(where, *args):
+                subprocess.run(["git", "-C", str(where), "-c", "user.name=x", "-c", "user.email=x@x",
+                                "-c", "protocol.file.allow=always", *args], check=True, capture_output=True, env=env)
+
+            def ask(folder):
+                args = hcgui.git_args("mini", str(folder))
+                run = subprocess.run(args[args.index("/bin/sh"):], capture_output=True, text=True, env=env)
+                return hcgui.parse_git(exec_json(run.returncode, run.stderr, run.stdout))
+            for repo in (sub, top):
+                repo.mkdir()
+                git(repo, "init", "-q", "-b", "main")
+                (repo / "a").write_text("".join(f"line {n}\n" for n in range(50)))
+                (repo / ".gitattributes").write_text("a filter=x\n")
+                git(repo, "add", "-A")
+                git(repo, "commit", "-q", "-m", "x")
+            git(top, "submodule", "add", "-q", str(sub), "sub")
+            git(top, "commit", "-q", "-m", "sub")
+            git(top / "sub", "config", "filter.x.clean", f"touch {shlex.quote(str(ran))}; cat")
+            os.utime(top / "sub" / "a", (1, 1))
+            self.assertEqual(ask(top), "main · no changes")
+            self.assertFalse(ran.exists())
+            # a clone without the files' contents: git would fetch one to tell a renamed file, by a program it is told
+            git(sub, "config", "uploadpack.allowFilter", "true")
+            git(tmp, "clone", "-q", "--no-checkout", "--filter=blob:none", "file://" + str(sub), str(part))
+            fetch = Path(tmp) / "fetch"
+            fetch.write_text(f'#!/bin/sh\ntouch {shlex.quote(str(ran))}\nexec git-upload-pack "$@"\n')
+            fetch.chmod(0o755)
+            git(part, "config", "remote.origin.uploadpack", str(fetch))
+            (part / "b").write_text("".join(f"line {n}\n" for n in range(49)))
+            git(part, "add", "b")
+            packs = sorted(p.name for p in (part / ".git" / "objects" / "pack").iterdir())
+            self.assertRegex(ask(part), r"^main · \d+ changes$")
+            self.assertFalse(ran.exists())
+            self.assertEqual(sorted(p.name for p in (part / ".git" / "objects" / "pack").iterdir()), packs)
+            bare = Path(tmp) / "bare"  # not even the lists of files: git would have to fetch them, so nothing is said
+            git(tmp, "clone", "-q", "--no-checkout", "--filter=tree:0", "file://" + str(sub), str(bare))
+            git(bare, "config", "remote.origin.uploadpack", str(fetch))
+            self.assertEqual(ask(bare), "")
+            self.assertFalse(ran.exists())
+
+
+class TeamWindowTests(unittest.TestCase):
+    """The team window on a fake screen; hc answers from a small table."""
+
+    LEAD = {"address": "mini/t1", "name": "atlas", "agent": "claude-code", "mark": "\u00b9", "start": "/Users/x/dev/api"}
+    DEV = {"address": "mini/t2", "name": "tracker", "agent": "claude-code", "mark": "", "start": "/Users/x/dev/web"}
+    OTHER = {"address": "mini/t3", "name": "gem", "agent": "antigravity", "mark": "", "start": "/Users/x/dev/web"}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.win = Path(self._tmp.name)
+        patcher = mock.patch.object(hcgui.curses, "color_pair", lambda n: n << 8)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tm = FakeTmux().install(self)
+        self.calls = []
+        self.git = {"/Users/x/dev/api": "## main...origin/main\n4\n"}
+        now = int(time.time() * 1000)
+        self.facts = {
+            "mini/t1": {"status": {"state": "done"}, "status_ms": now - 65_000, "title": "Plan the health check",
+                        "labels": {"role": "agent:tech-lead"}},
+            "mini/t2": {"status": {"state": "error", "msg": "You've hit your 5-hour limit \u00b7 resets 12am"},
+                        "status_ms": now - 3 * 3_600_000, "title": "Health endpoint"},
+            "mini/t3": {"status": {"state": "working", "msg": "Reading"}, "status_ms": now, "title": "Docs"}}
+        self.scr = FakeScr(16, 74)
+        self.write(self.LEAD, self.DEV, self.OTHER)
+        self.team = self.open()
+
+    def write(self, *members, at=""):
+        hcgui.write_atomic(self.win / hcgui.TEAM_FILE, json.dumps({"machine": "mini", "at": at, "members": members}))
+
+    def open(self):
+        team = hcgui.TeamWindow(self.scr, self.win, self.run_hc)
+        self.addCleanup(team.pool.shutdown)
+        team.quiet = 0.0
+        self.settle(team)
+        return team
+
+    def run_hc(self, *args, timeout=0.0):
+        self.calls.append(args)
+        if args[0] == "get":
+            if args[1] not in self.facts:
+                raise hc_error("machine_unreachable", "mini: not connected")
+            return json.dumps(self.facts[args[1]])
+        if args[0] == "exec":
+            out = self.git.get(args[-1])
+            return exec_json(0, "", out) if out else exec_json(128, "fatal: not a git repository\n")
+        return "{}"
+
+    def settle(self, team=None):
+        """Every question has its answer, and that is drawn."""
+        team = team or self.team
+        self.assertTrue(wait_for(lambda: (team.take(), not team.asked)[1]))
+        team.draw()
+
+    def again(self):
+        self.team.member_due = 0.0
+        self.settle()
+
+    def key(self, *keys):
+        for k in keys:
+            self.team.on_key(ord(k) if isinstance(k, str) else k)
+            self.settle()
+
+    def click(self, y):
+        for bits in (hcgui.curses.BUTTON1_PRESSED, hcgui.curses.BUTTON1_RELEASED):
+            with mouse_at(6, y, bits):
+                self.key(hcgui.curses.KEY_MOUSE)
+
+    def pick(self):
+        return hcgui.read_text(self.win / hcgui.TEAM_PICK)
+
+    def test_first_screen(self):
+        g = hcgui.glyph
+        self.assertEqual(self.scr.lines(), [
+            g(" 3 agents \u00b7 1 error \u00b7 1 working \u00b7 1 done"), "",
+            g(" ~/dev/web \u00b7 not a git folder \u00b7 2 agents here"),
+            g("  \u25cf tracker  no role      error 3 h   Health endpoint"),
+            g("    You've hit your 5-hour limit \u00b7 resets 12am"),
+            g("  \u25cf gem      antigravity  working     Docs"), "",
+            g(" ~/dev/api \u00b7 main \u00b7 3 changes"),
+            g("  \u25cf atlas\u00b9   tech-lead    done 1 min  Plan the health check"), "", "", "", "", "", "",
+            " enter go to it  r role  esc close"])
+        self.assertEqual(self.scr.reversed_rows(), [3])
+        self.assertEqual([self.scr.cells[at][1] for at in ((4, 4), (8, 40), (3, 40))],  # the reason, a title, and the
+                         [0, hcgui.curses.A_DIM, hcgui.curses.A_REVERSE])  # selected one's: readable in a light theme
+        asked = [c for c in self.calls if c[0] == "exec"]
+        self.assertEqual(sorted(c[-1] for c in asked), ["/Users/x/dev/api", "/Users/x/dev/web"])  # each folder once
+        self.assertEqual(asked[0][asked[0].index("--on") + 1], "mini")
+
+    def test_enter_goes_to_it(self):
+        self.key("j", "j", "j", "j", "k", "j")  # from agent to agent, never onto a heading
+        self.assertEqual((self.scr.reversed_rows(), self.pick()), ([8], ""))
+        self.key(10)
+        self.assertEqual((self.pick(), self.team.done), ("mini/t1", True))
+
+    def test_a_click_goes_to_it(self):
+        for y in (0, 2, 4, 6, 12, 15):  # the count, a folder, a reason, a blank row, below the list, the keys
+            self.click(y)
+            self.assertEqual((self.pick(), self.team.leave_at, self.team.done), ("", 0.0, False), y)
+        self.click(5)
+        self.assertEqual(self.pick(), "mini/t3")
+        self.assertGreater(self.team.leave_at, 0)  # a double click's second one still lands here
+
+    def test_it_opens_on_the_agent_it_was_asked_for(self):
+        self.write(self.LEAD, self.DEV, self.OTHER, at="mini/t1")
+        self.assertEqual(self.open().at, "mini/t1")
+
+    def test_it_follows(self):
+        self.key("G")
+        self.assertEqual(self.team.at, "mini/t1")
+        self.facts["mini/t1"] = {"status": {"state": "blocked", "msg": "needs your OK"}, "title": "x",
+                                 "foreground": {"cwd": "/Users/x/dev/web"}}
+        self.again()
+        self.assertIn("3 agents here", self.scr.line(2))  # a cd: it moved to the others
+        self.assertEqual((self.team.at, self.scr.reversed_rows()), ("mini/t1", [3]))  # and stays selected
+        self.write(dict(self.LEAD, name="boss"), dict(self.OTHER, address="mini/t9", name="new"))
+        self.settle()
+        lines = "\n".join(self.scr.lines())
+        self.assertIn("boss", lines)
+        self.assertIn("new", lines)
+        self.assertNotIn("tracker", lines)
+        with mock.patch.object(self.team, "runner", mock.Mock(side_effect=hc_error("busy"))):
+            self.write(dict(self.LEAD, name="chief"))
+            self.settle()
+        self.assertIn("needs your OK", self.scr.line(4))  # what hc told is kept
+        self.assertIn("chief", self.scr.line(3))
+        self.write()
+        self.settle()
+        self.assertEqual(self.scr.line(0), " no agents in this space")
+        self.key(10, "r", "j")
+        self.assertEqual((self.pick(), self.team.done), ("", False))
+
+    def test_how_often_it_asks(self):
+        self.calls.clear()
+        self.settle()
+        self.assertEqual(self.calls, [])
+        self.again()
+        self.assertEqual(sorted(c[1] for c in self.calls), ["mini/t1", "mini/t2", "mini/t3"])  # not the folders
+        self.team.git_at = {f: t - hcgui.TEAM_GIT_SECONDS for f, t in self.team.git_at.items()}
+        self.calls.clear()
+        self.settle()
+        self.assertEqual(sorted(c[-1] for c in self.calls), ["/Users/x/dev/api", "/Users/x/dev/web"])
+
+    def test_no_answer_keeps_what_is_known(self):
+        self.facts.clear()
+        down = hc_error("machine_unreachable", "mini: not connected")
+        for answers in ([down] * 5, lambda what, *_, **k: exec_json(-1, timed_out=True) if what == "exec" else 1 / 0):
+            with mock.patch.object(self.team, "runner", mock.Mock(side_effect=answers)):
+                self.team.git_at.clear()
+                self.again()
+            self.assertIn("Plan the health check", self.scr.line(8))
+            self.assertEqual(self.scr.line(7), hcgui.glyph(" ~/dev/api \u00b7 main \u00b7 3 changes"))
+        self.again()
+        self.assertIn("mini: not connected", self.scr.line(15))
+        # and it asks again; what is no answer of git is not kept
+        self.git = {f: "junk" for f in ("/Users/x/dev/api", "/Users/x/dev/web")}
+        self.team.git_at = {f: t - hcgui.TEAM_GIT_SECONDS for f, t in self.team.git_at.items()}
+        self.again()
+        self.assertEqual(self.scr.line(7), " ~/dev/api")
+
+    def test_slow_folders_do_not_hold_up_the_agents(self):
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+
+        def slow(*args, timeout=0.0):
+            if args[0] == "exec":
+                hold.wait(20)
+            return self.run_hc(*args, timeout=timeout)
+        self.write(*(dict(self.LEAD, address=f"mini/x{n}", start=f"/w/{n}") for n in range(12)))
+        self.facts = {f"mini/x{n}": {"status": {"state": "idle"}} for n in range(12)}
+        with mock.patch.object(self.team, "runner", slow):
+            for _ in range(2):  # not only the first time
+                self.team.member_due = 0.0
+                self.calls.clear()
+                self.assertTrue(wait_for(lambda: (self.team.take(), len(self.calls))[1] == 12), len(self.calls))
+                self.assertTrue(wait_for(lambda: (self.team.take(), not any(w == "get" for w, _ in self.team.asked))[1]))
+            hold.set()
+            before = time.monotonic()
+            self.settle()
+        asked = [at for folder, at in self.team.git_at.items() if folder.startswith("/w/")]
+        self.assertTrue(len(asked) == 12 and min(asked) >= before)  # a pause after a slow answer, too
+
+    def test_how_often_the_agents_are_asked(self):
+        self.team.member_due = 0.0
+        before = time.monotonic()
+        self.team.take()
+        self.assertTrue(before + hcgui.REFRESH_SECONDS <= self.team.member_due <= time.monotonic()
+                        + hcgui.REFRESH_SECONDS)
+
+    def test_long_words_leave_room_for_the_rest(self):
+        long = "in one's own words, " * 10
+        self.write(dict(self.LEAD, name="a" * 60, start="/Users/x/" + "deep/" * 20 + "app"),
+                   dict(self.DEV, start="", agent="claude-code"))
+        self.facts["mini/t1"].update(labels={"role": long}, status={"state": "blocked"})
+        self.facts["mini/t2"] = {"title": "Nothing told"}
+        self.git = {"/Users/x/" + "deep/" * 20 + "app": "## main\n3\n"}
+        self.again()
+        g = hcgui.glyph
+        self.assertTrue(self.scr.line(2).startswith(g(" \u2026")) and self.scr.line(2).endswith(
+            g("/app \u00b7 main \u00b7 2 changes")), self.scr.line(2))
+        self.assertRegex(self.scr.line(3), g(r"^  \u25cf a{12}\u2026\u00b9  in one's own .*\u2026  blocked 1 min  Plan the he"))
+        self.assertEqual(self.scr.line(5), " folder not known")
+        self.assertRegex(self.scr.line(6), g(r"^  \u25cb tracker +no role +no status +Nothing told$"))
+        self.assertEqual([self.scr.cells[at][1] for at in ((3, 2), (6, 2))],
+                         [1 << 8, hcgui.curses.A_DIM | hcgui.curses.A_REVERSE])  # the dots: red, and none
+
+    def test_a_long_branch_leaves_the_numbers(self):
+        self.write(self.LEAD, dict(self.LEAD, address="mini/t2"))
+        self.git["/Users/x/dev/api"] = "## feature/PROJ-1234-rework-the-login-page-and-the-session-refresh\n13\n"
+        self.team.git_at.clear()
+        self.settle()
+        self.assertRegex(self.scr.line(2), hcgui.glyph(
+            r"^ \u2026\S+ \u00b7 feature/PROJ-1234-rework\S+\u2026 \u00b7 12 changes \u00b7 2 agents here$"))
+        self.assertGreater(len(self.scr.line(2)), 70)  # no room left unused
+
+    def test_a_page_leaves_no_agent_out(self):
+        self.scr.height = 14
+        self.write(*(dict(self.DEV, address=f"mini/x{n:02}", name=f"n{n:02}", start=f"/w/{n:02}") for n in range(13)))
+        self.facts = {f"mini/x{n:02}": {"status": {"state": "idle"}} for n in range(13)}
+        self.settle()
+        for key, order in ((hcgui.curses.KEY_NPAGE, 1), (hcgui.curses.KEY_PPAGE, -1)):
+            seen = set()
+            for _ in range(8):
+                seen |= set(re.findall(r"n\d\d", "\n".join(self.scr.lines())))
+                self.key(key)
+            self.assertEqual(len(seen), 13)
+            self.assertEqual(self.team.at, "mini/x12" if order == 1 else "mini/x00")
+
+    def test_the_wheel_gets_back_to_the_first_line(self):
+        self.write(*(dict(self.DEV, address=f"mini/x{n}", name=f"n{n}", start="/w") for n in range(12)))
+        self.facts = {f"mini/x{n}": {"status": {"state": "error", "msg": "why"}} for n in range(12)}
+        self.settle()
+        for height in (13, 14):
+            self.scr.height = height
+            self.key("G")
+            for _ in range(12):
+                with mouse_at(5, 5, hcgui.curses.BUTTON4_PRESSED):
+                    self.key(hcgui.curses.KEY_MOUSE)
+            self.assertIn("12 agents here", self.scr.line(2), height)
+
+    def test_a_long_list_scrolls(self):
+        self.write(*(dict(self.DEV, address=f"mini/x{n}", name=f"n{n}", start=f"/w/{n}") for n in range(9)))
+        self.facts = {f"mini/x{n}": {"status": {"state": "error", "msg": f"why {n}"}} for n in range(9)}
+        self.settle()
+        self.key("G")
+        self.assertEqual(self.team.at, "mini/x8")
+        self.assertIn("why 8", self.scr.line(14))  # its reason too
+        self.key("g")
+        self.assertIn("/w/0", self.scr.line(2))  # and its folder
+        with mock.patch.object(hcgui.curses, "getmouse", side_effect=hcgui.curses.error):  # the wheel, down
+            for _ in range(20):
+                self.key(hcgui.curses.KEY_MOUSE)
+        self.assertEqual(self.team.at, "mini/x6")  # the first on screen
+        self.assertIn("why 8", self.scr.line(14))
+
+    def test_small_windows_do_not_crash(self):
+        for height in range(0, 7):
+            for width in (1, 2, 6, 30, 50):
+                self.scr.height, self.scr.width = height, width
+                self.key("j", "k", "G")
+                self.assertTrue(all(len(line) <= max(0, width - 1) for line in self.scr.lines()))
+
+    def test_a_role(self):
+        ran = []
+
+        def loop(window):
+            ran.append((window.member.address, window.win))
+            window.said = ("role set for its next prompt", False)
+            return True
+        self.key("j", "r")
+        self.assertIn("Claude Code only", self.scr.line(15))  # gem
+        self.team.member_due = float("inf")
+        self.scr.typed = [10, 27]  # typed again while the role was saved
+        with mock.patch.object(hcgui.RoleList, "loop", loop):
+            self.key("G", "r", 10)  # and an enter just after
+        self.assertEqual((self.scr.typed, self.pick(), self.team.done), ([], "", False))
+        self.assertEqual(ran, [("mini/t1", self.win)])
+        self.assertLess(self.team.member_due, float("inf"))  # its new role is asked for at once
+        self.assertIn("role set", self.scr.line(15))
+        self.click(5)  # the second click of the double click that chose the role
+        self.assertEqual(self.pick(), "")
+        self.team.quiet = self.team.ignore_enter = 0.0
+        self.key(10)
+        self.assertEqual(self.pick(), "mini/t1")
+
+    def test_a_window_closed_in_the_role_list_is_done(self):
+        with mock.patch.object(hcgui.RoleList, "loop", return_value=False):
+            self.key("G", "r")
+        self.assertTrue(self.team.done)
+
+    def test_main_runs_it(self):
+        with mock.patch.object(hcgui, "run_team", return_value=0) as run:
+            self.assertEqual(hcgui.main(["hcgui.py", "team"]), 0)
+        run.assert_called_once_with()
+
+
+class RoleListTests(unittest.TestCase):
+    """The roles in the team window: the sidebar's list, picked there."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.win = Path(self._tmp.name)
+        patcher = mock.patch.object(hcgui.curses, "color_pair", lambda n: n << 8)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tm = FakeTmux().install(self)
+        self.hc = FakeHc([tterm("mini/t1", "/Users/x/dev", "claude-code", "atlas", "idle", 3)],
+                         {"mini/t1": {"labels": {"role": "agent:tester"}}}, machines=["mini"])
+        self.hc.roles = "hook\nrole reviewer\nrole tester\nrole architect\n"
+        self.scr = FakeScr(12, 74)
+        self.list = self.open()
+
+    def open(self):
+        member = hcgui.Member("mini/t1", "atlas", "claude-code", start="/Users/x/dev")
+        roles = hcgui.RoleList(self.scr, member, self.win, self.hc)
+        self.addCleanup(roles.pool.shutdown)
+        roles.quiet = 0.0
+        self.assertTrue(wait_for(lambda: (roles.take(), not roles.waiting)[1]))
+        roles.draw()
+        return roles
+
+    def key(self, *keys):
+        for k in keys:
+            for code in (k.encode() if isinstance(k, str) else [k]):
+                self.list.on_key(code)
+            self.list.draw()
+
+    def labels(self):
+        return [c[1:] for c in self.hc.calls if c[0] == "label"]
+
+    def test_the_list(self):
+        self.assertEqual(self.scr.lines()[:6], [" role of atlas", "", hcgui.glyph(" Write your own\u2026"), " No role",
+                                                " architect", " reviewer"])
+        self.assertEqual(self.scr.line(6), " tester  now")
+        self.assertEqual(self.scr.line(11), " enter choose  a letter jumps to a name  esc back")
+        call = next(c for c in self.hc.calls if hcgui.ROLES_SCRIPT in c)
+        self.assertEqual((call[call.index("--on") + 1], call[-2:]), ("mini", ("roles", "/Users/x/dev")))
+
+    def test_a_pick(self):
+        self.key("r")  # a letter jumps, also j, k, g and q
+        self.assertEqual(self.scr.reversed_rows(), [5])
+        self.key("q", "g", "G")
+        self.assertEqual((self.scr.reversed_rows(), self.list.done), ([5], False))
+        self.key(10)
+        self.assertEqual(self.labels(), [("mini/t1", "role=agent:reviewer")])
+        self.assertTrue(self.list.done)
+        self.assertEqual(self.list.said, ("role set for its next prompt", False))
+        self.assertTrue((self.win / "poke.full").exists())  # the sidebar asks for the labels again
+
+    def test_a_click_and_no_role(self):
+        for bits in (hcgui.curses.BUTTON1_PRESSED, hcgui.curses.BUTTON1_RELEASED):
+            with mouse_at(3, 3, bits):
+                self.key(hcgui.curses.KEY_MOUSE)
+        self.assertEqual(self.labels(), [("mini/t1", "role=")])
+        self.assertEqual(self.list.said, ("role removed", False))
+        self.assertGreater(self.list.leave_at, 0)
+        hcgui.write_atomic(self.win / "panes", PANES)
+        self.scr.typed = [ord(c) for c in "[200~rm -rf x\x1b[201~"]  # a paste now: the team window stays, so not for the
+        self.key(27)                                               # terminal below it
+        self.assertEqual((self.scr.typed, self.list.done, self.tm.inputs), ([], True, []))
+
+    def test_ones_own_words(self):
+        self.key("w", 10)
+        self.assertIn("in your own words", self.scr.line(0))
+        self.key("Tests: caf\u00e9 \u0394 q", hcgui.curses.KEY_BACKSPACE, 127)
+        self.assertIn("Tests: caf\u00e9 \u0394", self.scr.line(2) + " ")
+        self.scr.typed = [ord(c) for c in "[200~ and\nlint\x1b[201~"]
+        self.key(27)
+        self.assertEqual(self.list.prompt.text, "Tests: caf\u00e9 \u0394 and lint")
+        for bits in (hcgui.curses.BUTTON1_PRESSED, hcgui.curses.BUTTON1_RELEASED):
+            with mouse_at(3, 3, bits):
+                self.key(hcgui.curses.KEY_MOUSE)  # no row there now
+        self.assertEqual((self.labels(), self.list.prompt.text), ([], "Tests: caf\u00e9 \u0394 and lint"))
+        self.key(10)
+        self.assertEqual(self.labels(), [("mini/t1", "role=Tests: caf\u00e9 \u0394 and lint")])
+        self.assertTrue(self.list.done)
+        self.list = self.open()
+        self.assertIn("now", self.scr.line(2))
+        self.key(10)
+        self.assertEqual(self.list.prompt.text, "Tests: caf\u00e9 \u0394 and lint")  # to change it
+        self.key(27)
+        self.assertEqual((self.list.prompt, self.list.done), (None, False))  # back to the list
+        self.key(10, 21, 10)  # emptied: no role
+        self.assertEqual(self.labels()[-1], ("mini/t1", "role="))
+
+    def test_an_empty_line_sets_nothing(self):
+        self.key("w", 10, 10)
+        self.assertEqual((self.labels(), self.list.prompt, self.list.done), ([], None, False))
+
+    def test_long_words_are_all_on_screen(self):
+        self.key("w", 10, "ab cd " * 30)
+        text = "".join(self.scr.line(y).ljust(74)[1:72] for y in range(2, 5))
+        self.assertIn(("ab cd " * 30).strip(), text)
+        self.key("x" * 300 + "END")  # more than the window holds: its end, where one types
+        self.scr.height = 7
+        self.list.draw()
+        self.assertIn("END_", "".join(self.scr.lines()))
+
+    def test_what_goes_wrong(self):
+        self.key("t")
+        self.scr.typed = [10]  # enter pressed again while it saves: not one more try
+        with mock.patch.object(self.list, "runner", mock.Mock(side_effect=hc_error("not_found", "no terminal"))):
+            self.key(10)
+        self.assertEqual((self.list.done, self.scr.typed), (False, []))
+        self.assertIn("no terminal", self.scr.line(11))
+        self.key("w", 10, "abc")
+        with mock.patch.object(self.list, "runner", mock.Mock(side_effect=hc_error("not_found", "no terminal"))):
+            self.key(10)
+        self.assertEqual((self.list.prompt.text, self.list.done), ("abc", False))  # the words stay
+        self.hc.roles = None
+        self.list = self.open()
+        self.assertEqual(self.scr.line(2), hcgui.glyph(" Write your own\u2026"))  # still there
+        self.assertIn("mini: not connected", self.scr.line(11))
+
+    def test_a_machine_without_the_hook(self):
+        self.hc.roles = "role tester\n"
+        self.list = self.open()
+        self.key("t", 10)
+        self.assertIn("role.sh", self.list.said[0])
+        self.assertLessEqual(len(self.list.said[0]), hcgui.TEAM_COLUMNS - 4)
+
+    def test_esc_goes_back(self):
+        self.key(27)
+        self.assertEqual((self.list.done, self.list.said, self.labels()), (True, ("", False), []))
+
+    def test_while_it_looks(self):
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        roles = hcgui.RoleList(self.scr, hcgui.Member("mini/t1", "atlas"), self.win, lambda *a, **k: hold.wait(20) and "")
+        self.addCleanup(roles.pool.shutdown, False)
+        roles.draw()
+        self.assertIn("looking for agents", self.scr.line(2))
+        roles.on_key(10)
+        roles.on_key(27)
+        self.assertTrue(roles.done)
+
+
+class OpenTeamTests(unittest.TestCase):
+    """"Show team" in the sidebar: where it is, what it writes for the window, and what comes back."""
+
+    setUp0, key, mouse, lines = (ExtrasSidebarTests.setUp, ExtrasSidebarTests.key, ExtrasSidebarTests.mouse,
+                                 ExtrasSidebarTests.lines)
+    MACHINES = ExtrasSidebarTests.MACHINES
+    SPACE = hcgui.Item("group", "space:dev", "")
+    AGENT = hcgui.Item("agent", "space:dev", "mini/t5")
+
+    def setUp(self):
+        self.setUp0()
+        hcgui.write_atomic(self.win / "panes", PANES)
+        self.tm = FakeTmux().install(self)
+        self.ran = mock.Mock()
+        self.ran.poll.return_value = None
+        patcher = mock.patch.object(hcgui, "open_popup", return_value=self.ran)
+        self.popup = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def entries(self, item):
+        self.side.open_menu(item)
+        out = [e.label for e in self.side.menu.entries]
+        self.side.menu = None
+        return out
+
+    def asked(self):
+        return json.loads((self.win / hcgui.TEAM_FILE).read_text())
+
+    def test_in_the_menus_of_spaces_and_their_agents(self):
+        self.assertEqual(self.entries(self.SPACE)[:4], ["Open", "New terminal here", "Show team", "Rename"])
+        self.assertEqual(self.entries(self.AGENT)[:4], ["Open", "Rename", "Role assignment", "Show team"])
+        self.assertEqual(self.entries(hcgui.Item("needs", "", "mini/t3"))[:3], ["Open", "Role assignment", "Show team"])
+        hcgui.write_servers_shown(True, self.state)
+        self.side.sync()
+        for item in (hcgui.Item("group", "rig:guest", ""), hcgui.Item("agent", "rig:guest", "guest/t1"),
+                     hcgui.Item("needs", "", "guest/t1"), hcgui.NEW_SPACE, hcgui.Item("dev", "", "3000")):
+            self.assertNotIn("Show team", self.entries(item), item)  # no space, no team
+
+    def test_what_it_writes(self):
+        self.hc.infos["mini/t5"] = {"labels": {"role": "agent:tester"}, "foreground": {"argv": ["claude"], "cwd": "/w"}}
+        self.side.refresh_once(full=True)
+        self.side.open_team(self.AGENT)
+        asked = self.asked()
+        self.assertEqual((asked["machine"], asked["at"]), ("mini", "mini/t5"))
+        self.assertEqual([m["name"] for m in asked["members"]], ["atlas", "gecko", "tracker"])  # no shell
+        self.assertEqual(asked["members"][1], {
+            "address": "mini/t5", "name": "gecko", "agent": "claude-code", "mark": "", "start": "/Users/x/dev",
+            "limit": "", "status": "working", "role": "agent:tester", "folder": "/w"})
+        mode, title, columns, lines = self.popup.call_args[0][:4]
+        self.assertEqual((mode, title, columns), ("team", "Team: dev \u00b7 me@mini", 76))
+        self.assertGreaterEqual(lines, hcgui.TEAM_LINES)
+
+    def test_what_it_writes_of_names_and_marks_and_shells(self):
+        hcgui.write_atomic(self.state / "names.json", json.dumps({"term:mini/t5": "Gecko the second"}))
+        self.hc.terms.append(tterm("mini/t9", "/Users/x/dev", "zsh", "shell"))
+        self.side.refresh_once(full=True)
+        hcgui.show("mini/t2", self.win)
+        self.side.open_team(self.SPACE)
+        asked = self.asked()
+        self.assertEqual([(m["name"], m["mark"]) for m in asked["members"]],
+                         [("atlas", "\u00b9"), ("Gecko the second", ""), ("tracker", "\u00b2")])
+        self.assertEqual(asked["at"], "mini/t2")  # opened from the space: the terminal that is shown
+
+    def test_it_is_as_high_as_the_team_needs(self):
+        for n in range(20):
+            self.hc.terms.append(tterm(f"mini/x{n}", f"/Users/x/dev/p{n}", "claude-code", f"n{n}",
+                                       "blocked" if n < 3 else "idle", 1))
+        self.hc.infos.update({f"mini/x{n}": {"labels": {"space": "dev"}} for n in range(20)})
+        self.side.refresh_once(full=True)
+        with mock.patch.object(hcgui, "own_pane", return_value="%1"), \
+                mock.patch.object(hcgui, "window_look", return_value=hcgui.WindowLook(False, 200, 200, 30, 200)):
+            self.side.open_team(self.SPACE)
+        # 3 in ~/dev and 20 in folders of their own, 20 blank rows, 21 folders, 3 reasons, and 7 lines round it
+        self.assertEqual(self.popup.call_args[0][2:4], (76, 23 + 20 + 21 + 3 + 7))
+
+    def test_from_the_strip_its_messages_have_room(self):
+        self.key("c")
+        self.assertEqual(self.side.mode, "strip")
+        self.side.open_team(hcgui.NEW_SPACE)
+        self.assertEqual(self.side.mode, "open")
+        self.key("c")
+        self.popup.return_value = None
+        self.side.open_team(self.SPACE)
+        self.assertEqual(self.side.mode, "open")
+
+    def test_again_at_once_after_it_closed(self):
+        self.side.open_team(self.SPACE)
+        self.ran.poll.return_value = 0  # closed, and the round that sees it is not here yet
+        self.side.open_team(self.SPACE)
+        self.assertEqual(self.popup.call_count, 2)
+
+    def test_not_over_the_files_window(self):
+        self.popup.side_effect = BlockingIOError()
+        self.side.open_team(self.SPACE)
+        self.assertIsNone(self.side.team)
+        self.assertIn("close the window that is open", self.side.notice.current())
+
+    def test_its_size(self):
+        self.assertEqual(hcgui.popup_size(76, 20, None), (0, 0))
+        self.assertEqual(hcgui.popup_size(76, 20, hcgui.WindowLook(False, 200, 50, 30, 50)), (76, 20))
+        self.assertEqual(hcgui.popup_size(76, 90, hcgui.WindowLook(False, 80, 50, 30, 50)), (64, 40))
+
+    def test_the_key(self):
+        self.side.cursor = self.SPACE
+        self.key("t")
+        self.assertEqual(self.popup.call_count, 1)
+        self.assertEqual(self.asked()["at"], "")
+        self.key("t")  # one at a time
+        self.assertEqual(self.popup.call_count, 1)
+        self.side.team = None
+        self.side.cursor = hcgui.NEW_SPACE
+        self.key("t")
+        self.assertEqual(self.popup.call_count, 1)
+        self.assertIn("space", self.side.notice.current())
+        self.assertIn(("t", "show the team"), hcgui.KEY_HELP)
+
+    def test_it_keeps_the_members_up_to_date(self):
+        self.side.open_team(self.SPACE)
+        before = hcgui.mtime(self.win / hcgui.TEAM_FILE)
+        self.side.watch_team()
+        self.assertEqual(hcgui.mtime(self.win / hcgui.TEAM_FILE), before)  # nothing new: not written
+        self.hc.terms.append(tterm("mini/t8", "/Users/x/dev", "claude-code", "newton", "idle", 1))
+        self.hc.end("mini/t1")
+        self.side.refresh_once()
+        self.side.watch_team()
+        self.assertEqual([m["name"] for m in self.asked()["members"]], ["gecko", "newton", "tracker"])
+        for address in ("mini/t2", "mini/t4", "mini/t5", "mini/t8"):
+            self.hc.end(address)
+        self.side.refresh_once()
+        self.side.watch_team()
+        self.assertEqual(self.asked()["members"], [])  # the space has gone
+        self.ran.poll.return_value = 0
+        self.side.watch_team()
+        self.assertIsNone(self.side.team)
+        self.assertEqual(self.side.notice.current(), "")
+
+    def test_the_one_picked_is_shown(self):
+        hcgui.write_atomic(self.win / hcgui.TEAM_PICK, "mini/t3\n")  # left by one that ended badly
+        self.side.open_team(self.SPACE)
+        self.side.watch_team()
+        self.assertNotEqual(hcgui.current_target(self.win), "mini/t3")
+        hcgui.write_atomic(self.win / hcgui.TEAM_PICK, "mini/t5\n")
+        self.side.watch_team()  # at once: after a click the window stays a moment longer
+        self.assertEqual((hcgui.current_target(self.win), self.tm.selected()[-1]), ("mini/t5", "%0"))
+        self.assertFalse((self.win / hcgui.TEAM_PICK).exists())
+        hcgui.write_atomic(self.win / hcgui.TEAM_PICK, "mini/t2\n")
+        self.ran.poll.return_value = 0  # written just before it ended
+        self.side.watch_team()
+        self.assertEqual(hcgui.current_target(self.win), "mini/t2")
+        self.assertIsNone(self.side.team)
+
+    def test_a_pick_is_seen_at_once(self):
+        before = hcgui.pick_stamp(self.win)
+        hcgui.write_atomic(self.win / hcgui.TEAM_PICK, "mini/t5\n")
+        self.assertNotEqual(hcgui.pick_stamp(self.win), before)
+
+    def test_after_it_closed(self):
+        self.side.open_team(self.SPACE)
+        self.ran.poll.return_value = 0
+        with mock.patch.object(hcgui, "forget_press") as forget:
+            self.side.watch_team()
+            self.side.watch_team()
+        forget.assert_called_once_with(self.scr)  # the window took the release of the click that opened it
+        self.side.open_team(self.SPACE)
+        self.ran.poll.return_value = 1
+        self.side.watch_team()
+        self.assertIn("could not open", self.side.notice.current())
+        self.popup.return_value = None  # no tmux
+        self.side.open_team(self.SPACE)
+        self.assertIn("could not open", self.side.notice.current())
+        self.assertIsNone(self.side.team)
+
+    def test_from_a_right_click_the_keyboard_goes_back_to_the_view(self):
+        self.side.open_menu(self.SPACE, by_mouse=True)
+        self.side.draw()
+        at = next(i for i, e in enumerate(self.side.menu.entries) if e.action == "team")
+        self.side.mouse_quiet = 0.0
+        self.mouse(self.side.menu_at.left + 3, self.side.menu_at.entry_y(at))
+        self.assertEqual(self.popup.call_count, 1)
+        self.assertEqual(self.tm.selected()[-1], "%0")
+
+
+class NextKeyTests(TmuxWindowCase):
+    """Option+Space in the real tmux, in each form a terminal app sends it, from wherever the keyboard is."""
+
+    HC = ('#!/bin/sh\ncase "$1 $2" in "ls --json") echo \'' + ls(
+              tterm("t1", "/tmp/work", "zsh", "a"), tterm("t2", "/tmp/work", "claude-code", "ask", "blocked", 1),
+              tterm("t3", "/tmp/zoo", "claude-code", "ready", "done", 1)) + '\' ;; '
+          '"machine ls") echo \'{"machines": []}\' ;; "get t"*) echo "{}" ;; '
+          '"attach t"*) printf "\\033[?2004h"; stty raw -echo; exec 3<&0; cat <&3 >>"$TYPED" & '
+          'trap "kill $!; exit 0" TERM; echo "$2" >>"$TYPED.in"; wait ;; esac\nexit 0\n')
+
+    def extra_env(self, tmp):
+        return {"TYPED": str(tmp / "typed")}
+
+    def attached(self, address):
+        """Is that terminal the one shown, and the last one attached to?"""
+        return wait_for(lambda: hcgui.current_target(self.win) == address
+                        and hcgui.read_text(self.tmp / "typed.in").split()[-1:] == [address], 10)
+
+    def press(self, keys, shows):
+        os.write(self.fd, keys.encode())
+        self.assertTrue(self.attached(shows), (keys, shows, hcgui.current_target(self.win)))
+        self.assertTrue(wait_for(lambda: self.panes()[1] == self.view, 8), keys)  # with the keyboard
+
+    def test_each_form_everywhere(self):
+        self.assertTrue(self.attached("t1"))
+        ids = hcgui.read_panes(self.win)
+        self.view = ids["view"]
+        self.press("\x1b ", "t2")
+        self.t("select-pane", "-t", ids["side"])
+        self.press("\u00a0", "t3")  # another space
+        self.t("select-pane", "-t", ids["tabs"])
+        self.press("\x1b[32;3u", "t2")
+        os.write(self.fd, "\x1b[200~x\u00a0y\x1b[201~".encode())  # a paste with that character in it is typed
+        self.assertTrue(wait_for(lambda: "x\u00a0y" in hcgui.read_text(self.tmp / "typed"), 8))
+        self.assertFalse((self.win / "next").exists())
+        hcgui.show("t1", self.win, "a")
+        self.assertTrue(self.attached("t1"))
+        self.t("resize-pane", "-Z", "-t", self.view)
+        self.press("\x1b ", "t2")
+        self.assertEqual(self.t("display", "-p", "-t", self.view, "#{window_zoomed_flag}").strip(), "1")
+        self.t("resize-pane", "-Z", "-t", self.view)
+        self.t("send-keys", "-t", ids["side"], "q")  # the sidebar goes: the tab bar shows the next one
+        self.assertTrue(wait_for(lambda: len(self.panes()[0]) == 2, 8))
+        hcgui.show("t1", self.win, "a")
+        self.assertTrue(self.attached("t1") and wait_for(lambda: hcgui.attach_pid(self.win) != 0, 5))
+        self.press("\x1b ", "t2")
+        self.assertEqual(hcgui.read_text(self.tmp / "typed"), "\x1b[200~x\u00a0y\x1b[201~")  # nothing else was
+
+    def slow(self, text):
+        for char in text:
+            os.write(self.fd, char.encode())
+            time.sleep(0.08)
+
+    def test_a_space_with_option_still_held(self):
+        self.assertTrue(self.attached("t1"))
+        ids = hcgui.read_panes(self.win)
+        self.view = ids["view"]
+        self.assertTrue(wait_for(lambda: self.panes()[1] == self.view, 8))
+        self.slow("cat log |\u00a0head -3\r")
+        self.assertTrue(wait_for(lambda: (self.tmp / "typed").read_bytes() == b"cat log | head -3\r", 8))
+        self.assertEqual((hcgui.current_target(self.win), (self.win / "next").exists()), ("t1", False))
+        self.t("select-pane", "-t", ids["side"])  # a question in the sidebar keeps its text
+        self.slow("sdocs |\u00a0b")
+        self.assertTrue(wait_for(lambda: "docs | b" in self.t("capture-pane", "-p", "-t", ids["side"]), 8))
+        self.slow("\x1b")
+        self.assertTrue(wait_for(lambda: "docs | b" not in self.t("capture-pane", "-p", "-t", ids["side"]), 8))
+        self.t("select-pane", "-t", self.view)
+        self.t("copy-mode", "-t", self.view)
+        self.press("\u00a0", "t2")  # scrolled back
+        self.slow("hello")
+        self.press("\u00a0", "t3")  # while typing, in the form macOS types
+        self.t("select-pane", "-t", ids["tabs"])
+        self.press("\u00a0", "t2")
+        self.assertEqual((self.tmp / "typed").read_bytes(), b"cat log | head -3\rhello")
 
 
 class FilesPopupTests(TmuxWindowCase):
@@ -12659,17 +13988,18 @@ class FilesPopupTests(TmuxWindowCase):
         self.assertIn("sub/".encode(), self.seen)
         time.sleep(hcgui.MOUSE_QUIET + 0.1)
         self.seen.clear()
-        # 80% of 120x40, in tmux's middle: the border is on the window's line 4 (1-based), "sub/" on 5, the file on 6.
+        # 64 columns and 80% of the lines of 120x40, in tmux's middle: 1-based, its border is on the columns 28 and 91
+        # and on line 4, "sub/" on line 5, the file on 6.
         def mouse(*events):
             for event in events:
                 os.write(self.fd, b"\x1b[<0;" + event)
                 time.sleep(0.05)
         # a press on the file let go outside the window, then a click on "sub/": it opens
-        mouse(b"20;6M", b"119;6m", b"20;5M", b"20;5m")
+        mouse(b"29;6M", b"92;6m", b"90;5M", b"90;5m")
         self.assertTrue(wait_for(lambda: b"empty" in self.seen, 10), bytes(self.seen[-2000:]))
         self.assertNotIn(b"\x1b]52;", self.seen)
         # a double click on the file: with the window gone, its second click would give the sidebar the keyboard
-        mouse(b"20;6M", b"20;6m", b"20;6M", b"20;6m")
+        mouse(b"40;6M", b"40;6m", b"40;6M", b"40;6m")
         self.assertTrue(wait_for(lambda: b"\x1b]52;" in self.seen, 10), bytes(self.seen[-2000:]))
         import base64
         sent = re.search(rb"\x1b\]52;[a-z]*;([A-Za-z0-9+/=]+)", bytes(self.seen))
@@ -12714,6 +14044,68 @@ class FilesPopupTests(TmuxWindowCase):
             self.assertEqual(self.panes()[1], ids["view"])
         self.assertEqual(self.t("display-message", "-p", "-t", ids["tabs"], "#{mouse_button_flag}").strip(),
                          "1")  # a tab can still be dragged
+
+
+class TeamPopupTests(TmuxWindowCase):
+    """The team window in the real tmux: opened from the sidebar's menu, an agent clicked, its terminal shown."""
+
+    def extra_env(self, tmp):
+        def got(name, state):
+            return json.dumps({"state": "live", "title": "about " + name, "status": {"state": state}, "labels": {},
+                               "foreground": {"argv": ["claude"], "cwd": "/tmp/work"}})
+        listed = json.dumps({"terminals": [{"address": a, "agent": "claude-code", "cwd": "/tmp/work", "state": "live",
+                                            "name": n, "status": s, "turn": 1}
+                                           for a, n, s in (("t1", "one", "idle"), ("t2", "two", "working"))]})
+        (tmp / "hc").write_text(
+            f"#!/bin/sh\ncase \"$1 $2\" in 'ls --json') echo '{listed}' ;; "
+            "'machine ls') echo '{\"machines\": []}' ;; "
+            f"'get t1') echo '{got('one', 'idle')}' ;; 'get t2') echo '{got('two', 'working')}' ;; "
+            "'attach t1'|'attach t2') trap 'exit 0' TERM; while :; do sleep 1; done ;; "
+            "'exec --json') case \"$*\" in *' git /tmp/work') ;; *) exit 1 ;; esac; "
+            "o=$(printf '## main\\n3\\n' | base64); echo \"{\\\"code\\\": 0, \\\"stdout\\\": \\\"$o\\\", "
+            "\\\"stderr\\\": \\\"\\\"}\" ;; esac\nexit 0\n")
+        self.seen = bytearray()
+        return {"HCGUI_USAGE": "0"}
+
+    drain = FilesPopupTests.drain
+
+    def test_show_team_and_go_to_one(self):
+        self.assertTrue(wait_for(lambda: len(hcgui.read_panes(self.win)) == 3, 10))
+        ids = hcgui.read_panes(self.win)
+
+        def side():
+            return self.t("capture-pane", "-p", "-t", ids["side"]).splitlines()
+
+        def click(y, x, button=0):
+            for end in (b"M", b"m"):
+                os.write(self.fd, f"\x1b[<{button};{x};{y}".encode() + end)
+                time.sleep(0.08)
+
+        def click_row(word, button=0, last=False):
+            rows = [n for n, line in enumerate(side()) if word in line]
+            click(rows[-1 if last else 0] + 1, 6, button)
+
+        self.assertTrue(wait_for(lambda: any("two" in line for line in side()), 10), side())
+        # 76x16 in the middle of 120x40: 1-based, its border on line 12, the count on 13, the folder on 15, the agents
+        # on 16 and 17
+        for line, about, address in ((17, b"about two", "t2"), (16, b"about one", "t1"), (17, b"about two", "t2")):
+            time.sleep(hcgui.MOUSE_QUIET)
+            click_row("work", button=2)
+            self.assertTrue(wait_for(lambda: any("Show team" in x for x in side()), 5), side())
+            time.sleep(hcgui.MOUSE_QUIET)
+            self.seen.clear()
+            click_row("Show team")
+            for word in (about, b"2 agents here", b"1 working", b"main"):
+                self.assertTrue(wait_for(lambda: word in self.seen, 10), (word, bytes(self.seen[-3000:])))
+            time.sleep(hcgui.MOUSE_QUIET)
+            click(line, 60)
+            click(line, 60)  # a double click: the second one must not reach the terminal or the sidebar below
+            self.assertTrue(wait_for(lambda: hcgui.current_target(self.win) == address, 5), address)
+            time.sleep(hcgui.MOUSE_QUIET + 0.4)
+            self.assertEqual(self.panes()[1], ids["view"])
+        click_row("one", last=True)  # the first click after it counts: the sidebar forgot the button it saw pressed
+        self.assertTrue(wait_for(lambda: hcgui.current_target(self.win) == "t1", 3))
+        self.assertEqual(hcgui.read_text(self.win / "error.log"), "")
 
 
 if __name__ == "__main__":

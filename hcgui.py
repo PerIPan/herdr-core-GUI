@@ -4,10 +4,10 @@
 herdr-core draws nothing itself, so the window runs a tmux of its own (start.sh, hcgui.tmux.conf) with three panes:
 this file draws two of them ("python3 hcgui.py sidebar" on the left, "python3 hcgui.py tabs" on top), the third is
 the view: "python3 hcgui.py view" (relay_view), a relay around view.sh, which runs `hc attach` on the terminal the
-other two picked. The relay passes every byte on unchanged, except a file dropped (a bracketed paste of paths of this
-Mac) while a terminal of another machine is shown: it sends the files there (`hc put`) and pastes their paths there
-(ViewRelay). tmux passes a click to the pane under the pointer at once, so no click is spent on moving the keyboard
-first; after a pick the keyboard goes to the view (focus_view).
+other two picked. The relay passes every byte on unchanged, except Option+Space and a file dropped (a bracketed paste
+of paths of this Mac) while a terminal of another machine is shown: it sends the files there (`hc put`) and pastes
+their paths there (ViewRelay). tmux passes a click to the pane under the pointer at once, so no click is spent on
+moving the keyboard first; after a pick the keyboard goes to the view (focus_view).
 
 The sidebar lists, top to bottom, "spaces" (projects on the home machine), "servers" (every machine
 `hc machine ls` knows, the home machine included, plus "this Mac" while it runs terminals; each drawn as user@host of
@@ -70,7 +70,7 @@ v show or hide the servers, g the agents, w the dev servers, u the usage lines (
 menu, Rename, Refresh, Hide usage), c one step smaller (open, strip, hidden; also a click on "‹" on its last line), o open
 the strip again (also a click on "›" on the line above), q hide (the same as hidden: the program ends), z zoom,
 [ ] (also - =) the separator up or down, r refresh (also the keychain, the dev servers and the usage), ? the list
-of keys, then the account marks and what the status dots' colours mean (also a click on the "?" at the end of the
+of keys, then the account marks and what the status dots' colours mean (also a click on the "(i)" at the end of the
 last line; any key or click closes it). Tab bar:
 left/right (h/l), enter, z zoom, ? its keys, a left click on the bar off the tabs the key hints and the shown
 terminal's hc id for NOTICE_SECONDS (show_hints; also each time a terminal is newly shown, note_shown), a right
@@ -139,7 +139,7 @@ import tty
 import unicodedata
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 
 def env_int(name: str, default: int, low: int, high: int) -> int:
@@ -193,24 +193,42 @@ HEAD_LOOK_MS = 150  # how often the header looks at HEAD_FILE and its "ask" agai
 HEAD_MAX_ROWS = 8  # the header's rows at most while it asks Close's question
 HEAD_ASK_LINE = "close"  # a right click in the right pane (hcgui.tmux.conf): the header asks Close's question
 # The files window (owner, 25 Dec: "the folders tree from that active folder ... in a modal window and copy on the
-# clipboard the path of a file"): a tmux popup, FILES_SHARE of the window, that lists the folder the file FILES_FILE of
-# the window names (the tab bar writes it: {"machine", "folder"}).
+# clipboard the path of a file"): a tmux popup that lists the folder the file FILES_FILE of the window names (the tab
+# bar writes it: {"machine", "folder"}). POPUP_SHARE of the window's lines high; FILES_COLUMNS wide with its border, as
+# in a wide window that share was "very wide" (owner, 25 Dec), and POPUP_SHARE of a window narrower than that needs.
 FILES_FILE = "files.json"
-FILES_SHARE = "80%"
+FILES_COLUMNS = 64
+POPUP_SHARE = 80  # percent of the window a popup takes at most
+POPUP_LOCK = "popup.lock"  # held while one is open (open_popup)
+POPUP_BUSY = "close the window that is open first"
 FILES_SLOW = 0.3  # seconds a folder may take before its line says "reading…"
 FILES_ASKS = 4  # folders read at the same time
 FOLDER_WAIT = 1.0  # seconds the tab bar waits for the folder a terminal is in now (folder_now)
 FILES_WHEEL = 3  # lines a turn of the wheel scrolls
-FILES_HINTS = ("enter opens a folder, copies a file's path  c copies any path  . hidden files  r read again  "
-               "esc closes", "enter open or copy path  c copy path  . hidden  esc close",
+FILES_HINTS = ("enter open or copy path  c copy path  . hidden  esc close",
                "enter open/copy  c copy  . hidden",
                "enter open/copy  c copy", "c copy")  # the longest that fits is drawn on its last line
+# The team window (owner, 25 Dec: "right-click on a 'space' or 'agent' and do 'Show Team(s)', then I see a basic pop-up
+# window with info of the folder, and the members of the team"): the agents of one space (TeamWindow). The sidebar writes
+# who they are to TEAM_FILE; the window writes the address of the one to show to TEAM_PICK.
+TEAM_FILE = "team.json"
+TEAM_PICK = "team.pick"
+NEXT_FILE = "next"  # Option+Space was pressed (hcgui.tmux.conf or ask_next writes it, Engine.check_next takes it)
+LOOK_AFTER = 0.6  # s a terminal is shown before its finished turn counts as read (Option+Space held passes many)
+TEAM_COLUMNS = 76
+TEAM_LINES = 16  # its lines at least, with the border: the roles have room too
+TEAM_GIT_SECONDS = 15.0  # how often it asks for a folder's branch and changes
+TEAM_ASKS = 8  # questions at the same time
+TEAM_HINTS = ("enter go to it  r role  esc close", "enter go to it  r role", "enter go")
+TEAM_PROBLEMS = ("blocked", "error")  # listed first, with the reason
 HC_CLAUDE = "claude"  # hc's word for a Claude Code it started (`hc run claude`) before its first status report
-STATUS_ORDER = ("blocked", "error", "working", "done", "idle")
-# status -> colour pair (1 red, 2 green, 3 yellow, 4 blue); anything else is dim.
-STATUS_COLOR = {"blocked": 1, "error": 1, "working": 3, "done": 2, "idle": 4}
+# hcGUI's own word: Claude Code says "working" while it waits for its subscription's limit to reset (at_limit)
+AT_LIMIT = "at limit"
+STATUS_ORDER = ("blocked", "error", AT_LIMIT, "working", "done", "idle")
+# status -> colour pair (1 red, 2 green, 3 yellow, 4 blue, 5 orange: ASK_PAIR); anything else is dim.
+STATUS_COLOR = {"blocked": 1, "error": 1, AT_LIMIT: 5, "working": 3, "done": 2, "idle": 4}
 ASCII_GLYPHS = {"›": ">", "‹": "<", "●": "*", "○": "o", "│": "|", "·": ".", "←": "<", "→": ">", "↑": "^", "↓": "v",
-                "…": "~", "─": "-", "▸": ">", "▾": "v", "⌘": "cmd+", "⇧": "shift+", "↵": "enter", "┌": "+", "┐": "+",
+                "…": "~", "─": "-", "▸": ">", "▾": "v", "⌘": "cmd+", "⇧": "shift+", "⌥": "opt+", "↵": "enter", "┌": "+", "┐": "+",
                 "└": "+", "┘": "+", "¹": "1", "²": "2", "³": "3"}
 HOME_ROOTS = ("Users", "home")
 SIDEBAR_STATES = ("open", "strip", "hidden")  # c steps through them in this order
@@ -691,7 +709,7 @@ def title_escape(title: str) -> bytes:
 
 
 def summary_status(terms: Sequence[Term]) -> str:
-    """The most urgent status in a group: blocked/error, working, done, idle; "" when none has one."""
+    """The most urgent status in a group: blocked/error, at limit, working, done, idle; "" when none has one."""
     present = {t.status for t in terms}
     return next((s for s in STATUS_ORDER if s in present), "")
 
@@ -853,6 +871,13 @@ def account_marks(terms: Sequence[Term], infos: Mapping[str, Info], machines: Se
     return out
 
 
+def at_limit(terms: Sequence[Term], infos: Mapping[str, Info], used_up: Collection[str]) -> List[Term]:
+    """The terminals, with AT_LIMIT as the status of each Claude Code that calls itself working on a subscription
+    (its label "account") in `used_up`: it waits for the reset, and says so only on its screen (seen with 2.1.358)."""
+    return [replace(t, status=AT_LIMIT) if t.status == "working" and t.agent == CLAUDE_AGENT
+            and infos.get(t.address, Info()).account in used_up else t for t in terms]
+
+
 def with_mark(name: str, mark: str, room: int) -> str:
     """`name` and its mark in `room` screen columns: the name is cut (marked "…"), never the mark, unless the room
     is too small for anything but the mark's own column."""
@@ -886,7 +911,22 @@ def needs_you(terms: Sequence[Term], seen: Mapping[str, int], shown: str = "") -
     first, then done, each by name."""
     out = [t for t in terms if t.address != shown and t.is_agent
            and (t.status in NEEDS_ALWAYS or (t.status == "done" and seen.get(t.address) != t.turn))]
-    return sorted(out, key=lambda t: (t.status == "done", natural(t.shown), t.address))
+    return sorted(out, key=needs_place)
+
+
+def needs_place(term: Term) -> Tuple[bool, object, str]:
+    """Where a terminal stands in "needs you"."""
+    return term.status == "done", natural(term.shown), term.address
+
+
+def next_needed(terms: Sequence[Term], seen: Mapping[str, int], shown: str = "") -> str:
+    """The address Option+Space shows: the one below the shown terminal in "needs you", then from the top again, so
+    pressing it again and again passes all of them; the top one when the shown terminal needs nothing (any more).
+    "" when nobody else needs you."""
+    rows = needs_you(terms, seen, shown)
+    here = next((t for t in terms if t.address == shown and t.status in (*NEEDS_ALWAYS, "done")), None)
+    below = [t for t in rows if needs_place(t) > needs_place(here)] if here is not None else []
+    return (below or rows)[0].address if rows else ""
 
 
 def mark_seen(seen: Mapping[str, int], terms: Sequence[Term], shown: str) -> Dict[str, int]:
@@ -1160,6 +1200,156 @@ def menu_page(entries: Sequence[Entry], at: int, room: int) -> List[Entry]:
     return [*entries[at:at + max(1, room - 1)], Entry("role more", "More…", "")]
 
 
+# The branch and the changes of the repository the folder $1 is in, for the team window: git's first line
+# ("## main...origin/main"), then how many lines it has with that one. It reads only: no index written while an agent works there (--no-optional-locks). And
+# it runs no program that the repository's own settings name: core.fsmonitor off, nothing asked inside a submodule
+# (dirty), nothing fetched (a clone without the files' contents; no renames, which need them). A filter cannot be
+# switched off (filter.<name>.clean, .process): with one of the repository's own only the first line, without a number.
+# Those of the person's own settings (Git LFS) run as with their git. 129: a git before 2.26 does not tell whose it is.
+# Exit 3: no such folder; 5: no git (on a Mac without Apple's command line tools /usr/bin/git only opens a window that
+# offers them); 128, in English: git's own.
+GIT_SCRIPT = ('g=$(command -v git) || exit 5; '
+              '[ "$g" != /usr/bin/git ] || [ "$(uname)" != Darwin ] || xcode-select -p >/dev/null 2>&1 || exit 5; '
+              'cd -- "$1" 2>/dev/null || exit 3; '
+              'export LC_ALL=C GIT_NO_LAZY_FETCH=1; '
+              'f=$(git config --show-scope --name-only --get-regexp "^filter[.].*[.](clean|process)\\$" 2>/dev/null); '
+              'if [ $? = 129 ] || printf "%s\\n" "$f" | grep -Eq "^(local|worktree)"; then '
+              'printf "## %s\\n" "$(git symbolic-ref --short -q HEAD || echo "HEAD (no branch)")"; exit 0; fi; '
+              's=$(git --no-optional-locks -c core.fsmonitor=false status --porcelain --branch '
+              '--untracked-files=normal --no-renames --ignore-submodules=dirty) || exit; '
+              'printf "%s\\n" "$s" | sed -n 1p; printf "%s\\n" "$s" | wc -l')
+
+
+def git_args(machine: str, folder: str) -> List[str]:
+    """`hc exec` arguments of GIT_SCRIPT; the folder is an argument of the script, never part of it."""
+    return [*exec_args(machine, GIT_SCRIPT), "git", folder]
+
+
+def parse_git(raw: str) -> str:
+    """"main · 3 changes" from GIT_SCRIPT's answer (`hc exec --json`), or "main" when the changes are not counted; why
+    there is none, where that is known, else "". A change is a line of `git status`: a file, or a new folder as a whole.
+    ValueError when git was too slow: nothing new is known."""
+    code, out, err, timed_out = exec_result(raw)
+    if timed_out:
+        raise ValueError("git took too long")
+    if code == 3:
+        return FILES_ERRORS[3]
+    if code != 0:
+        return "not a git folder" if "not a git repository" in err else ""
+    head, _, count = out.strip().partition("\n")
+    if not head.startswith("## ") or count.strip() and not count.strip().isdecimal():
+        return ""
+    branch = head[3:]
+    for start in ("No commits yet on ", "Initial commit on "):
+        branch = branch[len(start):] if branch.startswith(start) else branch
+    branch = "no branch" if branch == "HEAD (no branch)" else printable(branch.split("...", 1)[0])
+    if not count.strip():
+        return branch
+    changes = int(count) - 1
+    return f"{branch} · " + ("no changes" if changes < 1 else "1 change" if changes == 1 else f"{changes} changes")
+
+
+@dataclass(frozen=True)
+class Member:
+    """An agent of a team: what the sidebar writes (its address, its name and mark as drawn there, hc's word for the
+    program, the folder it was started in), then what `hc get` tells (member_facts)."""
+
+    address: str
+    name: str
+    agent: str = ""
+    mark: str = ""
+    start: str = ""
+    status: str = ""
+    message: str = ""  # what it said with that status ("You've hit your 5-hour limit")
+    since: int = 0  # when hc got that status and message (ms; 0: not known)
+    title: str = ""  # what its session is about, as the program tells its terminal
+    role: str = ""
+    folder: str = ""  # where it runs now ("": not known)
+    limit: str = ""  # not "": the sidebar says it waits for its subscription's limit (at_limit)
+
+    @property
+    def state(self) -> str:
+        """The status to draw: hc's, but for one that waits for its limit while it says it works."""
+        return AT_LIMIT if self.limit and self.status == "working" else self.status
+
+    @property
+    def place(self) -> str:
+        return self.folder or self.start
+
+    @property
+    def problem(self) -> bool:
+        return self.status in TEAM_PROBLEMS
+
+
+def member_facts(raw: str) -> Dict[str, Any]:
+    """The Member fields `hc get <address> --json` tells; no "folder" while hc tells none (the last one stays). Junk
+    raises ValueError; junk fields count as absent."""
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("unexpected hc get output")
+    status, labels, since = data.get("status"), data.get("labels"), data.get("status_ms")
+    status, labels = status if isinstance(status, dict) else {}, labels if isinstance(labels, dict) else {}
+
+    def text(value: object) -> str:
+        return printable(value).strip() if isinstance(value, str) else ""
+
+    facts: Dict[str, Any] = {
+        "status": text(status.get("state")), "message": text(status.get("msg")), "title": text(data.get("title")),
+        "role": text(labels.get("role")),
+        "since": since if isinstance(since, int) and not isinstance(since, bool) and since > 0 else 0}
+    folder = front_folder(data.get("foreground"))
+    return {**facts, "folder": folder} if folder else facts
+
+
+def status_words(member: Member, now: float) -> str:
+    """"done 5 min": the status, and for how long. hc's time starts again with each message, so an agent that says what
+    it is doing while it works gets no time: it would not be how long it has worked. Nor does one at its limit: hc's
+    time is that of the work before."""
+    status = member.state or "no status"
+    if not member.since or not member.status or status == AT_LIMIT or status == "working" and member.message:
+        return status
+    minutes = int(now - member.since / 1000) // 60
+    if minutes < 1:
+        return status + " just now"
+    hours = minutes // 60
+    return f"{status} " + (f"{minutes} min" if not hours else f"{hours} h" if hours < 48 else f"{hours // 24} days")
+
+
+def team_count(members: Sequence[Member]) -> str:
+    """"4 agents · 1 working · 2 done", the most urgent first; those without a status only in the whole."""
+    if not members:
+        return "no agents in this space"
+    counts = [(sum(m.state == s for m in members), s) for s in STATUS_ORDER]
+    return " · ".join([f"{len(members)} agent" + ("s" if len(members) > 1 else "")] + [f"{n} {s}" for n, s in counts if n])
+
+
+@dataclass(frozen=True)
+class TeamRow:
+    """A line of the team window: a "folder" (with how many agents run in it), a "member", "why" (the reason of the
+    blocked or failed one above it) or "blank"."""
+
+    kind: str
+    folder: str = ""
+    count: int = 0
+    member: Optional[Member] = None
+
+
+def team_rows(members: Sequence[Member]) -> List[TeamRow]:
+    """The team by folder, so two agents that could write over each other's work stand together. Folders and agents
+    with a problem come first, then agents with a role, then by name."""
+    folders: Dict[str, List[Member]] = {}
+    for m in members:
+        folders.setdefault(m.place, []).append(m)
+    out: List[TeamRow] = []
+    for folder in sorted(folders, key=lambda f: (not any(m.problem for m in folders[f]), not f, natural(f), f)):
+        out += ([TeamRow("blank")] if out else []) + [TeamRow("folder", folder, len(folders[folder]))]
+        for m in sorted(folders[folder], key=lambda m: (not m.problem, not m.role, natural(m.name), m.address)):
+            out.append(TeamRow("member", member=m))
+            if m.problem and m.message:
+                out.append(TeamRow("why", member=m))
+    return out
+
+
 def keychain_due(last: Optional[float], state: str, now: float, fails: int = 1) -> bool:
     """Is a keychain check due? At the start (`last` None), then KEYCHAIN_SECONDS after the last one; sooner while it
     is locked (KEYCHAIN_LOCKED_SECONDS), and after a failed check (`fails` in a row) KEYCHAIN_FAILED_SECONDS,
@@ -1213,11 +1403,18 @@ USAGE_LIST_MIN = 5
 @dataclass(frozen=True)
 class Usage:
     """One subscription's 5-hour window, as usage.sh saved it: its name (the `sh usage.sh <name>` argument, the
-    account label), the share used (0-100, may be fractional) and when the window resets (Unix epoch seconds)."""
+    account label), the share used (0-100, may be fractional) and when the window resets (Unix epoch seconds). The
+    same of its week: not drawn, only for used_up."""
 
     name: str
     used: float
     resets_at: int
+    week: float = 0.0
+    week_resets_at: int = 0
+
+    def used_up(self, now: float) -> bool:
+        """Is one of its two limits reached, and not reset yet?"""
+        return self.used >= 100 and self.resets_at > now or self.week >= 100 and self.week_resets_at > now
 
     def percent(self, now: float) -> int:
         """The share to draw, a whole number (half up), 0-100. A window whose resets_at has passed: 0 (the next
@@ -1258,15 +1455,22 @@ def usage_entry(data: object) -> Optional[Usage]:
     float() of an int too large raises OverflowError, which parse_usage catches."""
     if not isinstance(data, dict):
         return None
-    name, five = data.get("name"), data.get("five_hour")
-    if not isinstance(name, str) or not USAGE_NAME.fullmatch(name) or not isinstance(five, dict):
+    name, five, week = data.get("name"), usage_window(data.get("five_hour")), usage_window(data.get("seven_day"))
+    if not isinstance(name, str) or not USAGE_NAME.fullmatch(name) or five is None:
         return None
-    used, resets = five.get("used_percentage"), five.get("resets_at")
+    return Usage(name, *five, *(week or ()))
+
+
+def usage_window(data: object) -> Optional[Tuple[float, int]]:
+    """(share used, when it resets) of one window, None when that is not what it holds."""
+    if not isinstance(data, dict):
+        return None
+    used, resets = data.get("used_percentage"), data.get("resets_at")
     if not isinstance(used, (int, float)) or isinstance(used, bool) or not math.isfinite(float(used)):
         return None
     if not isinstance(resets, int) or isinstance(resets, bool) or not 0 <= resets <= USAGE_RESETS_MAX:
         return None
-    return Usage(name, float(used), resets)
+    return float(used), resets
 
 
 def usage_due(last: Optional[float], now: float, fails: int = 0) -> bool:
@@ -1724,6 +1928,9 @@ RENAME = Entry("rename", "Rename", "e")
 ROLE = Entry("role", "Role assignment", "")  # Claude Code only: role.sh is a hook of Claude Code
 
 
+TEAM = Entry("team", "Show team", "t")  # a space, or an agent of one (Sidebar.team_of)
+
+
 SERVERS_KEY = "v"  # shows or hides the servers section
 AGENTS_KEY = "g"  # shows or hides the agents section ("a" is the menu)
 DEVS_KEY = "w"  # shows or hides the dev servers (web pages)
@@ -1765,7 +1972,8 @@ def usage_switch(shown: bool) -> Entry:
 
 
 def menu_entries(item: Item, group: Optional[Group], first: str = FIRST, servers: bool = False,
-                 agents: bool = True, devs: bool = True, usage: bool = True, claude: bool = False) -> List[Entry]:
+                 agents: bool = True, devs: bool = True, usage: bool = True, claude: bool = False,
+                 team: bool = False) -> List[Entry]:
     """The menu of a row: its own entries (menu_actions), then the switch of its own section while that section is
     shown ("Hide servers" on a server row or "+ add server", "Hide agents" on an agent, "Hide dev servers" on a dev
     server), then "Show …" for every section hidden now (`servers`, `agents`, `devs`, `usage`: shown now): a hidden
@@ -1773,7 +1981,7 @@ def menu_entries(item: Item, group: Optional[Group], first: str = FIRST, servers
 
     A usage line's own menu (usage_item, a right click on one) has only "Rename" (that subscription's display name),
     "Refresh" (the same as r) and "Hide usage". HCGUI_USAGE=0: the caller passes `usage` True (no entry). `claude`:
-    the row's terminal runs Claude Code (ROLE)."""
+    the row's terminal runs Claude Code (ROLE). `team`: the row is a space or an agent of one (TEAM)."""
     if item.kind == USAGE_KIND:
         return [USAGE_RENAME, USAGE_REFRESH, usage_switch(True)]
     section = menu_section(item, group)
@@ -1781,7 +1989,7 @@ def menu_entries(item: Item, group: Optional[Group], first: str = FIRST, servers
                                     ("devs", devs_entry(True), devs)) if name == section and shown]
     hidden = [e for e, shown in ((servers_entry(False), servers), (agents_entry(False), agents),
                                  (devs_entry(False), devs), (usage_switch(False), usage)) if not shown]
-    return menu_actions(item, group, first, claude) + own + hidden
+    return menu_actions(item, group, first, claude, team) + own + hidden
 
 
 def menu_section(item: Item, group: Optional[Group]) -> str:
@@ -1796,10 +2004,12 @@ def menu_section(item: Item, group: Optional[Group]) -> str:
     return ""
 
 
-def menu_actions(item: Item, group: Optional[Group], first: str = FIRST, claude: bool = False) -> List[Entry]:
+def menu_actions(item: Item, group: Optional[Group], first: str = FIRST, claude: bool = False,
+                 team: bool = False) -> List[Entry]:
     """The entries of a row's menu that act on that row (see menu_entries; the usage lines' menu is built there)."""
+    show_team = [TEAM] if team else []
     if item.kind == "needs":
-        return [OPEN] + ([ROLE] if claude else [])
+        return [OPEN] + ([ROLE] if claude else []) + show_team
     if item.kind == "dev":
         return [Entry("browse", "Open in browser", "↵")]
     if item.kind == "new_space":
@@ -1807,12 +2017,12 @@ def menu_actions(item: Item, group: Optional[Group], first: str = FIRST, claude:
     if item.kind == "add_rig":
         return [Entry("add_rig", "Add server", "↵")]
     if item.kind == "agent":
-        entries = [OPEN, RENAME] + ([ROLE] if claude else [])
+        entries = [OPEN, RENAME] + ([ROLE] if claude else []) + show_team
         if item.group.startswith("space:"):
             entries.append(Entry("move", "Move to space", "m"))
         return entries + [Entry("end", "End terminal", "d")]
     if group is not None and group.kind == "space":
-        return [OPEN, NEW_HERE, RENAME, Entry("delete", "Delete space", "d")]
+        return [OPEN, NEW_HERE, *show_team, RENAME, Entry("delete", "Delete space", "d")]
     entries = [OPEN, NEW_HERE, RENAME]
     if group is not None and group.machine not in (LOCAL, first) and not group.home:
         entries.append(Entry("forget", "Forget server", "d"))
@@ -2037,23 +2247,28 @@ MENU_ANYWHERE = "⇧F10"
 # Shift+F10 reaches the sidebar and the tab bar as F12 (hcgui.tmux.conf): their menu key, which a name being typed
 # never takes as a letter (python-pro review, 26 Nov: "a" went into it)
 MENU_FKEY = curses.KEY_F12
-HELP_KEY = "?"  # the list of keys (KEY_HELP), drawn over the sidebar until the next key or click
+# The list of keys (KEY_HELP), drawn over the sidebar until the next key or click: i, or a click on the sign at the end
+# of the last line (owner, 25 Dec: "maybe instead of a ?, we use a (i)?"); ? opens it too, as before
+HELP_SIGN = "(i)"
+HELP_KEYS = (ord("i"), ord("I"), ord("?"))
 # The sidebar's keys, for "?": (key, what it does). Every line fits 29 columns (a 30-column sidebar keeps its last
 # column empty). The way back from a zoom has a line of its own: while zoomed nothing of hcGUI can be seen.
 KEY_HELP = (("↑↓ j k", "move"), ("enter", "show it"), (MENU_KEY, "menu (right click)"),
-            (MENU_ANYWHERE, "menu anywhere"), ("e", "rename"),
+            (MENU_ANYWHERE, "menu anywhere"), ("⌥space", "next that needs you"), ("e", "rename"),
             ("d", "delete, forget, end"), ("n", "new terminal here"), ("s", "new space"), ("m", "move to a space"),
+            ("t", "show the team"),
             (SERVERS_KEY, "show/hide servers"), (AGENTS_KEY, "show/hide agents"), (DEVS_KEY, "dev servers on/off"),
             (USAGE_KEY, "show/hide usage"), ("", "(or right click it)"),
             ("c", "fold, then hide"), ("o", "open the strip"), ("q", "hide"),
             ("z", "zoom the view"), ("‹ back", "click: zoom ends"), ("[ ] - =", "separator up/down"), ("r", "refresh"),
-            (HELP_KEY, "this list"))
+            ("i ?", "this list"), ("", "more: GUIDE.md"))
 HELP_TITLE = "keys · any key closes"
 HELP_TEXT_X = 9  # the column a "?" line's text starts at: a space, the 7-column key, a space
 # The status dots, last in the "?" list, as dot_attr draws them (STATUS_COLOR; summary_status for a space or server
 # row): (a status of that colour, the dot, its colour word, what it means). Cut to the 20 columns of text a
 # 30-column sidebar has; README's "Status dots" says the same in full. "" is no status: the hollow dot, dim (grey).
-DOT_HELP = (("blocked", "●", "red", "blocked, error"), ("working", "●", "yellow", "working"),
+DOT_HELP = (("blocked", "●", "red", "blocked, error"), (AT_LIMIT, "●", "orange", "at limit"),
+            ("working", "●", "yellow", "working"),
             ("done", "●", "green", "done, to read"), ("idle", "●", "blue", "idle, no news"),
             ("", "○", "grey", "no status"))
 DOT_TITLE = "status dots"
@@ -2243,16 +2458,16 @@ def open_label(room: int) -> str:
 
 
 def help_column(label: str, width: int) -> int:
-    """The column of the dim "?" at the end of the "‹" line (a click on it opens the list of keys), or -1 when the
-    line has no room for it beside its label: the last column stays empty, one space keeps them apart."""
-    x = width - 2
+    """The column of the dim HELP_SIGN at the end of the "‹" line (a click on it opens the list of keys), or -1 when
+    the line has no room for it beside its label: the last column stays empty, one space keeps them apart."""
+    x = width - 1 - len(HELP_SIGN)
     return x if x > len(label) else -1
 
 
 def sidebar_hit(y: int, arrow_y: int, open_y: int, rows: Mapping[int, Item], x: int = -1,
                 help_x: int = -1, rule_y: int = -1, keychain_y: int = -1,
                 usage_ys: Sequence[int] = ()) -> Tuple[str, Optional[Item]]:
-    """What a click at column x of line y of the sidebar hits: ("help", None) on the "?" at the end of the "‹" line
+    """What a click at column x of line y of the sidebar hits: ("help", None) on HELP_SIGN at the end of the "‹" line
     (help_x), ("step", None) anywhere else on the "‹" line (what c does), ("open", None) anywhere on the "›" line,
     ("rule", None) anywhere on the separator's line (rule_y: a drag starts there; never a row, never a menu),
     ("keychain", None) anywhere on the keychain warning (keychain_y), ("usage", None) anywhere on a usage line
@@ -2263,7 +2478,7 @@ def sidebar_hit(y: int, arrow_y: int, open_y: int, rows: Mapping[int, Item], x: 
     if y in usage_ys:
         return ("usage", None)
     if arrow_y >= 0 and y == arrow_y:
-        return ("help", None) if help_x >= 0 and x == help_x else ("step", None)
+        return ("help", None) if 0 <= help_x <= x < help_x + len(HELP_SIGN) else ("step", None)
     if open_y >= 0 and y == open_y:
         return ("open", None)
     if rule_y >= 0 and y == rule_y:
@@ -2517,6 +2732,15 @@ def clip(text: str, n: int) -> str:
     return fit_columns(text, n - 1) + "…" if n > 1 else fit_columns(text, max(0, n))
 
 
+def clip_start(text: str, n: int) -> str:
+    """`text` in at most n screen columns (n >= 1), the cut at its start marked with "…"."""
+    if text_width(text) <= n:
+        return text
+    while text and text_width(text) > n - 1:
+        text = text[1:]
+    return "…" + text
+
+
 def flow_tabs(labels: Sequence[str], width: int) -> Tuple[List[Seg], int, int]:
     """Tabs " ● name " with "│" between them, wrapped onto as many rows as it takes. Returns the pieces and where
     the next piece would go (row, column). A label too long for a whole row is shortened (an account mark at its
@@ -2600,7 +2824,8 @@ def tab_hint(room: int, alone: bool = False) -> str:
 
 def tab_keys(alone: bool = False) -> str:
     """The tab bar's "?": all of its keys in one notice line (its hint line drops some when the pane is narrow)."""
-    keys = ("←→ h l switch · enter ↓ focus · a, ⇧F10 or right click: menu (←→ enter) · f files · z zoom (a click on "
+    keys = ("←→ h l switch · enter ↓ focus · a, ⇧F10 or right click: menu (←→ enter) · f files · "
+            "⌥space next that needs you · z zoom (a click on "
             "the top line ends it)")
     return "keys: " + ("c o sidebar · " if alone else "") + keys
 
@@ -2640,9 +2865,7 @@ def tab_info(tab: Mapping[str, object], room: int = 200, with_id: bool = False) 
     folder = short_folder(str(tab.get("cwd") or ""))
     left = room - len(" · ".join(p for p in (program, status, address) if p)) - 3
     if text_width(folder) > left:
-        while folder and text_width(folder) > left - 1:
-            folder = folder[1:]
-        folder = "…" + folder if left >= 8 else ""
+        folder = clip_start(folder, left) if left >= 8 else ""
     line = " · ".join(p for p in (program, folder, status, address) if p)
     if address and text_width(line) > room:
         head = " · ".join(p for p in (program, folder, status) if p)
@@ -3004,11 +3227,11 @@ def current_target(win: Path = WINDOW) -> str:
     return read_text(win / "target")
 
 
-def pick_stamp(win: Path = WINDOW) -> Tuple[int, int, int]:
-    """What a pane's loop watches between two rounds: the times gen (each pick), tabs.json (the tabs) and ask (a
-    right click in the view, written by hcgui.tmux.conf) last changed. Three stats, no read: cheap enough for every
-    LOOP_WAIT_MS."""
-    return mtime(win / "gen"), mtime(win / "tabs.json"), mtime(win / "ask")
+def pick_stamp(win: Path = WINDOW) -> Tuple[int, ...]:
+    """What a pane's loop watches between two rounds: the times gen (each pick), tabs.json (the tabs), ask (a right
+    click in the view, written by hcgui.tmux.conf), team.pick (the agent picked in the team window) and next
+    (Option+Space) last changed. Five stats, no read: cheap enough for every LOOP_WAIT_MS."""
+    return tuple(mtime(win / name) for name in ("gen", "tabs.json", "ask", TEAM_PICK, NEXT_FILE))
 
 
 def round_due(stamp: Tuple[int, ...], seen: Tuple[int, ...], now: float, last_round: float,
@@ -3600,6 +3823,22 @@ def ask_terminal(term: Term, runner: Runner = None) -> Tuple[Optional[bool], Ter
         return None, term
 
 
+def ask_roles(address: str, machine: str, start: str, runner: Runner = None) -> Tuple[List[str], bool, Optional[str], str]:
+    """For "Role assignment" of the terminal at `address`: (the names of the agent files, does Claude Code there run
+    role.sh?, its role now or None, why there is no list or ""). The agents are those of its machine and of the folder
+    its program runs in (`hc ls` has the one it was started in, `start`; a `cd` before `claude` is usual), so asked
+    each time (ROLES_SCRIPT)."""
+    runner = runner or run_hc
+    role: Optional[str] = None
+    try:
+        raw = runner("get", address, "--json", timeout=5.0)
+        folder, role = parse_folder(raw) or start, parse_info(raw, address).role
+        roles, hook = parse_roles(runner(*exec_args(machine, ROLES_SCRIPT), "roles", folder, timeout=ROLES_TIMEOUT))
+        return roles, hook, role, ""
+    except Exception as exc:  # noqa: BLE001 - one's own words are still there
+        return [], True, role, describe_error(exc)
+
+
 def probe_folder(machine: str, folder: str, runner: Runner = None) -> Tuple[str, bool]:
     """(home folder of `machine`, does `folder` exist there), asked with `hc exec`. The folder is absolute or
     relative to that home folder; nothing is expanded by a shell on this Mac."""
@@ -3826,6 +4065,65 @@ PASTE_START = [ord(c) for c in "[200~"]  # after the esc that bracketed paste st
 PASTE_END = b"\x1b[201~"
 
 
+# Option+Space where option does not count as alt: macOS types a non-breaking space. The same character comes from a
+# plain space typed with option still held after a sign that needs option ("|", "[", "{" and others on many keyboard
+# layouts), and must stay a space then: what is typed on would go to another terminal, enter included. So
+# hcgui.tmux.conf passes it on to the pane that has the keyboard, where what was typed before it is known: as it is to
+# the sidebar and the tab bar (option_space), to a view as OPTION_SPACE (ViewRelay): a paste a program did not ask to
+# have marked may hold the character itself.
+NBSP = "\u00a0".encode()
+OPTION_SPACE = b"\x1b[9160~"  # no key sends it
+SLIP = 0.5  # s after such a sign
+OPTION_SIGNS = "{}[]|\\~`@#$^&*<>;'"  # need option on one of macOS's layouts for a Latin, Greek or Cyrillic keyboard
+KEY_SEQUENCE = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|O.|(?=\x1b|$)|[^\[O])", re.S)
+
+
+class Typed:
+    """The last character typed into a pane, and when: was a non-breaking space Option+Space, or a slip?"""
+
+    def __init__(self) -> None:
+        self.tail = b""  # its bytes, with some before them
+        self.at = 0.0
+
+    def add(self, data: bytes, now: float) -> None:
+        """Typed bytes, one or more. A key that is no character (an arrow, a paste's end marker) counts as an esc."""
+        if data:
+            self.tail = (self.tail + KEY_SEQUENCE.sub(b"\x1b", data[-64:]))[-4:]
+            self.at = now
+
+    def slip(self, now: float) -> bool:
+        """Is a non-breaking space typed `now` a plain space, option still held after a sign that needed it? Outside
+        ASCII any sign may (– … € «), a letter not (most have a key of their own)."""
+        char = self.tail.decode("utf-8", "ignore")[-1:]
+        return now - self.at < SLIP and bool(char) and (
+            char in OPTION_SIGNS if char.isascii() else not char.isalnum() and char != NBSP.decode())
+
+
+def option_space(scr: "curses.window", key: int, typed: Typed, win: Path = WINDOW) -> Optional[int]:
+    """`key`, read in the sidebar or the tab bar, as they go on with it. A non-breaking space (two bytes) is
+    Option+Space: the next agent that needs you is asked for (NEXT_FILE), and None comes back; or a slip
+    (Typed.slip): a plain space."""
+    now = time.monotonic()
+    if key == NBSP[0]:
+        scr.nodelay(True)
+        try:
+            second = scr.getch()
+        finally:
+            scr.nodelay(False)
+            scr.timeout(LOOP_WAIT_MS)
+        if second == NBSP[1]:
+            slip = typed.slip(now)
+            typed.add(b" ", now)
+            if slip:
+                return ord(" ")
+            ask_next(win)
+            return None
+        if second != -1:
+            (getattr(scr, "unget", None) or curses.ungetch)(second)  # the tests' screen keeps its own queue
+    typed.add(bytes([key]) if 0 <= key < 256 else b"\x1b", now)
+    return key
+
+
 def read_paste(scr: "curses.window", wait: float = 1.0, limit: int = 64 * 1024 * 1024) -> Optional[str]:
     """After an esc: the text of a bracketed paste (mode 2004, which the sidebar and the tab bar ask for), or None
     when the esc was a key of its own (the keys read to tell are given back). A dropped file arrives as such a
@@ -4047,20 +4345,50 @@ def open_head_pane(right: str, win: Path, base: Path, env: Sequence[Tuple[str, s
     return new
 
 
-def files_popup(title: str, win: Path, base: Path,
-                env: Sequence[Tuple[str, str]]) -> Optional["subprocess.Popen[bytes]"]:
-    """The files window: a tmux popup over the middle of the window, running `hcgui.py files` (run_files), with `title`
-    on its border. tmux's command runs until the popup closes, so it is started and not waited for (TabBar.watch_files);
-    its exit code is the program's. None when tmux is off or cannot run."""
+def share_of(size: int, most: int) -> int:
+    """How much of `size` columns or lines a popup gets that needs `most`: at most POPUP_SHARE of them."""
+    return min(most, size * POPUP_SHARE // 100)
+
+
+def popup_size(columns: int, lines: int, look: Optional[WindowLook]) -> Tuple[int, int]:
+    """(columns, lines) of a popup that needs that many, in the window as it is now; (0, 0) when that is not known."""
+    return (share_of(look.width, columns), share_of(look.height, lines)) if look is not None else (0, 0)
+
+
+def files_title(folder: str, server: str, width: int) -> str:
+    """The files window's title: the folder, then the server's name ("": this Mac). tmux gives it `width` less 4
+    columns, a space at both ends included, and would cut its end: the folder loses its start instead."""
+    tail = f" · {server}" if server else ""
+    return (clip_start(folder, max(8, width - 6 - text_width(tail))) if width else folder) + tail
+
+
+def open_popup(mode: str, title: str, columns: int, lines: int, win: Path, base: Path,
+               env: Sequence[Tuple[str, str]]) -> Optional["subprocess.Popen[bytes]"]:
+    """The files window or a team's: a tmux popup over the middle of the window, `columns` wide and `lines` high (0:
+    POPUP_SHARE of the window), running `hcgui.py files` or `team`, with `title` on its border. tmux's command runs
+    until the popup closes, so it is started and not waited for (TabBar.watch_files, Sidebar.watch_team); its exit code
+    is the program's. None when tmux is off or cannot run. BlockingIOError while the other pane's popup is open: tmux
+    would only give that one the new title and say that all went well. tmux's command holds a lock on POPUP_LOCK for as
+    long as it runs, so however it ends the lock is free."""
     if not tmux_enabled():
         return None
+    share = f"{POPUP_SHARE}%"
     try:
-        return subprocess.Popen(
-            [tmux_program(), "display-popup", "-E", "-w", FILES_SHARE, "-h", FILES_SHARE,
-             "-T", f" {tmux_text(title)} ", pane_command("files", win, base, env)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        lock = os.open(win / POPUP_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError:
         return None
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return subprocess.Popen(
+            [tmux_program(), "display-popup", "-E", "-w", str(columns or share), "-h", str(lines or share),
+             "-T", f" {tmux_text(title)} ", pane_command(mode, win, base, env)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(lock,))
+    except BlockingIOError:
+        raise
+    except OSError:
+        return None
+    finally:
+        os.close(lock)
 
 
 def autosize_enabled() -> bool:
@@ -4198,16 +4526,18 @@ def report_drags(scr: "curses.window", on: bool, fd: int = 1) -> None:
         pass
 
 
-def wait_key(scr: "curses.window", win: Path, seen: Tuple[int, ...], last_round: float) -> Optional[int]:
+def wait_key(scr: "curses.window", win: Path, seen: Tuple[int, ...], last_round: float,
+             popup: Optional["subprocess.Popen[bytes]"] = None) -> Optional[int]:
     """The next key or click; -1 as soon as a round is due without one (round_due: a pick or the tabs changed, or
-    ROUND_SECONDS went by since `last_round`); None when the pane was closed (terminal_gone)."""
+    ROUND_SECONDS went by since `last_round`; or the pane's own popup has closed: until the round that sees it, a click
+    is lost, forget_press); None when the pane was closed (terminal_gone)."""
     while True:
         key = scr.getch()  # at most LOOP_WAIT_MS
         if key != -1:
             return key
         if terminal_gone():
             return None
-        if round_due(pick_stamp(win), seen, time.monotonic(), last_round):
+        if round_due(pick_stamp(win), seen, time.monotonic(), last_round) or popup is not None and popup.poll() is not None:
             return -1
 
 
@@ -4457,6 +4787,7 @@ class Engine:
         self.rigs_all: List[Group] = []  # every server, also while the section is hidden ("needs you" lists them)
         self.seen_turns: Dict[str, int] = {}  # seen.json (needs_you), read again when the file changed
         self.seen_stamp = -1
+        self.shown_since: Tuple[Optional[str], float] = (None, 0.0)  # the shown terminal, since when (look)
         # The extras (the sidebar only, extras_forever): the keychain check, the dev servers and the 5-hour usage,
         # with when they were last asked (None: not yet), and r asking for all of them at once.
         # They belong to one home machine (extras_home): when another machine becomes home, all start over. Not run
@@ -4597,14 +4928,16 @@ class Engine:
         window). While the servers section is hidden there are no servers: no row, no tab bar and no current group
         of one, and no agent of one in the list; a current group that was a server falls back (sync). Here what `hc
         get` knows meets what `hc ls` lists: a shell with Claude Code in front counts as Claude Code from here on
-        (with_foreground), in every group, the snapshot and "needs you"."""
+        (with_foreground), in every group, the snapshot and "needs you"; and one that waits for its subscription's
+        limit gets that status (at_limit)."""
         with self.lock:
             version, terms, infos, machines = self.version, self.terms, self.infos, self.machines
+            used_up = frozenset(u.name for u in self.usage if u.used_up(time.time()))
         shown = self.servers_shown()
-        stamp = (version, mtime(self.state / "names.json"), mtime(self.state / "order.json"), shown)
+        stamp = (version, mtime(self.state / "names.json"), mtime(self.state / "order.json"), shown, used_up)
         if self.cache[0] != stamp:
             self.names = read_names(self.state)
-            terms = with_foreground(terms, infos)
+            terms = at_limit(with_foreground(terms, infos), infos, used_up)
             marks = account_marks(terms, infos, machines)
             spaces, rigs = build_groups(terms, first_machine(machines), infos, machines, self.names, marks,
                                         read_order(self.state))
@@ -4725,7 +5058,14 @@ class Engine:
         return self.seen_turns
 
     def look(self, shown: str) -> None:
-        """The shown terminal counts as looked at (mark_seen); seen.json is written only when that changed it."""
+        """The shown terminal counts as looked at (mark_seen) once it was shown for LOOK_AFTER: Option+Space held
+        down, or an arrow key in the tab bar, passes agents nobody can read. seen.json is written only when that
+        changed it."""
+        now = time.monotonic()
+        if shown != self.shown_since[0]:
+            self.shown_since = (shown, now)
+        if now - self.shown_since[1] < LOOK_AFTER:
+            return
         with self.lock:
             terms = self.terms
         seen = self.seen_now()
@@ -4740,9 +5080,12 @@ class Engine:
     def needs(self, shown: str) -> List[Term]:
         """The "needs you" rows (needs_you) from every terminal, also of a hidden server, as the groups draw them
         (display name, account mark)."""
+        return needs_you(self.known_terms(), self.seen_now(), shown)
+
+    def known_terms(self) -> List[Term]:
+        """Every terminal once, also of a hidden server, as the groups draw them."""
         self.groups()
-        terms = {t.address: t for g in self.cache[1] + self.rigs_all for t in g.terms}
-        return needs_you(list(terms.values()), self.seen_now(), shown)
+        return list({t.address: t for g in self.cache[1] + self.rigs_all for t in g.terms}.values())
 
     def first(self, machines: Optional[Sequence[Machine]] = None) -> str:
         """The home machine's hc name (first_machine) from `machines`, else the last machine list."""
@@ -4825,6 +5168,51 @@ class Engine:
         self.sync()
         return True
 
+    def show_needed(self, address: str) -> bool:
+        """Show an agent in its group, or alone when no drawn group holds it (a server of a hidden section), and give
+        it the keyboard. False when it has ended."""
+        holder = self.group_of(address)
+        if holder is not None:
+            self.open_group(holder.key, address)
+        elif any(t.address == address for g in self.rigs_all for t in g.terms):
+            self.show_alone(address)
+        else:
+            return False
+        return True
+
+    def open_group(self, key: str, address: str = "", focus: bool = True) -> None:
+        """show_group, then the keyboard to the view."""
+        if self.show_group(key, address) and focus:
+            focus_view(self.win)
+
+    def show_alone(self, address: str) -> None:
+        """Show a terminal that no drawn group holds (a server of a hidden section): the view shows it, the tab bar
+        keeps its group."""
+        show(address, self.win, self.title_for(address))
+        self.sync()
+        focus_view(self.win)
+
+    def check_next(self) -> None:
+        """Option+Space was pressed (the window's file "next", hcgui.tmux.conf): show the next agent that needs you
+        (next_needed); when there is none, the tab bar says so, and tmux's line on top while the view is zoomed. The
+        shown agent may be the only one that waits for an answer: it gets the keyboard."""
+        try:
+            (self.win / NEXT_FILE).unlink()
+        except OSError:
+            return
+        with self.lock:
+            listed = self.listed
+        address = next_needed(self.known_terms(), self.seen_now(), current_target(self.win))
+        if address and self.show_needed(address):
+            return
+        text = "no agent needs you" if listed else "the agents are not listed yet"
+        shown = current_target(self.win)
+        if any(t.address == shown and t.is_agent and t.status in NEEDS_ALWAYS for t in self.known_terms()):
+            text = "no other agent needs you"
+            focus_view(self.win)
+        ask_notice(text, self.win, bad=False)
+        tmux("if-shell", "-F", "#{window_zoomed_flag}", f"display-message -d 2000 '{text}'")
+
     def begin(self, autoopen: bool) -> None:
         """A start, once the first listing is in (at most 8 s): pick the current group and show its terminal. A view
         that already shows a terminal (the sidebar came back, the tab bar took over) keeps it, and that terminal's
@@ -4862,6 +5250,7 @@ class Engine:
             log_error("tab engine", self.win)
         while not self.stopped.is_set():
             try:
+                self.check_next()
                 self.sync()
             except Exception:  # noqa: BLE001
                 log_error("tab engine", self.win)
@@ -4930,8 +5319,9 @@ class Sidebar(Engine):
         # under a menu that the first one closed.
         self.mouse_quiet = 0.0
         self.forward_until = 0.0  # until then keys go on to the view (FORWARD_GRACE after a key closed a menu)
+        self.typed = Typed()  # for Option+Space (option_space)
         self.help = False  # the list of keys ("?") is drawn over the sidebar
-        self.help_x = -1  # the column of the dim "?" on the "‹" line, for clicks (-1: not drawn)
+        self.help_x = -1  # the column of the dim HELP_SIGN on the "‹" line, for clicks (-1: not drawn)
         # The separator between the upper part and the agents: where it was drawn (-1: not drawn), the line asked of
         # plan_sidebar at the last draw (None: automatic), and the moved one from the shared file "split" (read
         # again only when the file changed).
@@ -4952,6 +5342,9 @@ class Sidebar(Engine):
         # a right click on one opens that subscription's menu (usage_item), a left click does nothing
         self.usage_ys: List[int] = []
         self.usage_names: List[str] = []
+        self.team: Optional["subprocess.Popen[bytes]"] = None  # the team window while it is open (open_popup)
+        self.team_key, self.team_at = "", ""  # its space (group key), and the agent selected when it opened
+        self.team_written: Dict[str, Any] = {}  # what TEAM_FILE holds
 
     # cursor ----------------------------------------------------------------------------------------------------
     def sections(self) -> Sections:
@@ -4996,21 +5389,11 @@ class Sidebar(Engine):
         return items[self.cursor_index(items)] if items else None
 
     # actions ---------------------------------------------------------------------------------------------------
-    def open_group(self, key: str, address: str = "", focus: bool = True) -> None:
-        """show_group, then the keyboard to the view."""
-        if self.show_group(key, address) and focus:
-            focus_view(self.win)
-
     def activate(self, item: Item) -> None:
         """Enter or a click on a row. An agent is looked up again: it may have changed space or ended meanwhile. A
         "+" row asks its question; a server without terminals only says so."""
         if item.kind in ("agent", "needs"):
-            holder = self.group_of(item.address)
-            if holder:
-                self.open_group(holder.key, item.address)
-            elif item.kind == "needs" and any(t.address == item.address for g in self.rigs_all for t in g.terms):
-                self.show_alone(item.address)  # on a server whose section is hidden: no group to show it in
-            else:
+            if not self.show_needed(item.address):
                 self.notice.say("that terminal has ended")
         elif item.kind == "dev":
             self.browse(item.address)
@@ -5024,13 +5407,6 @@ class Sidebar(Engine):
                 self.notice.say(f"no terminals on {group.shown}: n starts one", bad=False)
                 return
             self.open_group(item.group)
-
-    def show_alone(self, address: str) -> None:
-        """Show a terminal that no drawn group holds (a server of a hidden section): the view shows it, the tab bar
-        keeps its group."""
-        show(address, self.win, self.title_for(address))
-        self.sync()
-        focus_view(self.win)
 
     def browse(self, port: str) -> None:
         """Enter or a click on a dev server: open it in this Mac's browser, at the home machine's host. When that is
@@ -5401,27 +5777,21 @@ class Sidebar(Engine):
             self.notice.say("move: " + describe_error(exc))
 
     def ask_role(self, item: Item, back: bool = False) -> None:
-        """"Role assignment": the list to pick from (role_entries). The agents are those of the terminal's own
-        machine and of the folder its program runs in (`hc ls` has the one it was started in; a `cd` before `claude`
-        is usual), so asked each time (ROLES_SCRIPT), and its role as it is now. Without an answer one's own words
-        are still there."""
+        """"Role assignment": the list to pick from (role_entries), and its role as it is now (ask_roles). Without an
+        answer one's own words are still there."""
         term = self.term_of(item.address)
         if term is None:
             self.notice.say("that terminal has ended")
             return
         self.busy("looking for agents…")
-        roles: List[str] = []
-        self.role_hook = True
         with self.lock:
-            role = self.infos.get(item.address, Info()).role
-        try:
-            raw = run_hc("get", item.address, "--json", timeout=5.0)
-            folder, role = parse_folder(raw) or term.cwd, parse_info(raw, item.address).role
-            roles, self.role_hook = parse_roles(run_hc(*exec_args(term.machine, ROLES_SCRIPT), "roles", folder,
-                                                      timeout=ROLES_TIMEOUT))
+            known = self.infos.get(item.address, Info()).role
+        roles, self.role_hook, now, error = ask_roles(item.address, term.machine, term.cwd)
+        role = known if now is None else now
+        if error:
+            self.notice.say("agents: " + error)
+        else:
             self.notice.clear()
-        except Exception as exc:  # noqa: BLE001
-            self.notice.say("agents: " + describe_error(exc))
         every = role_entries(roles, role)
         self.menu = Menu(item, "role of " + term.shown, every, every=every, back=back, role=role)
 
@@ -5453,6 +5823,98 @@ class Sidebar(Engine):
         else:
             self.notice.say("role set for its next prompt" if role else "role removed", bad=False)
         return ""
+
+    # the team window -------------------------------------------------------------------------------------------
+    def team_of(self, item: Optional[Item]) -> Optional[Group]:
+        """The space whose team a row's menu shows: a space itself, or the one an agent is in. None for any other row:
+        a server has no team."""
+        if item is None or item.kind not in ("group", "agent", "needs"):
+            return None
+        group = self.group_of(item.address) if item.address else self.find_group(item.group)
+        return group if group is not None and group.kind == "space" else None
+
+    def open_team(self, item: Optional[Item]) -> None:
+        """t, or "Show team" in the menu of a space or of an agent in one: its agents in a window over hcGUI
+        (TeamWindow), the agent selected. One at a time."""
+        self.watch_team()  # one that closed just now
+        group = self.team_of(item)
+        if item is None or group is None:
+            self.expand()
+            self.notice.say("t: cursor on a space first")
+            return
+        if self.team is not None:
+            return
+        self.team_key, self.team_at = group.key, item.address or current_target(self.win)
+        self.take_team_pick()  # left by a window that ended badly
+        try:
+            self.write_team()
+        except OSError as exc:
+            self.notice.say("team: " + describe_error(exc))
+            return
+        members = [Member(m["address"], m["name"], start=m["start"], folder=m["folder"], status=m["status"])
+                   for m in self.team_written["members"]]
+        # the border, the count and the keys, a reason under each problem, and two lines for an agent that comes
+        lines = 7 + len(team_rows(members)) + sum(m.problem for m in members)
+        pane = own_pane()
+        columns, lines = popup_size(TEAM_COLUMNS, max(TEAM_LINES, lines), window_look(pane) if pane else None)
+        server = self.server_names(group).get(group.machine, group.machine) if group.machine != LOCAL else ""
+        error = "could not open the window"
+        try:
+            self.team = open_popup("team", f"Team: {group.shown}" + (f" · {server}" if server else ""), columns, lines,
+                                   self.win, BASE, hcgui_env(os.environ))
+        except BlockingIOError:
+            error = POPUP_BUSY
+        if self.team is None:
+            self.expand()
+            self.notice.say("team: " + error, lines=2)
+
+    def write_team(self) -> None:
+        """Who is in the space the team window shows, to TEAM_FILE; written only when that changed."""
+        group = self.find_group(self.team_key)
+        with self.lock:
+            infos = self.infos
+        members = []
+        for t in group.terms if group is not None else []:
+            if t.is_agent:
+                info = infos.get(t.address, Info())
+                members.append({"address": t.address, "name": t.shown, "agent": t.agent, "mark": t.mark, "start": t.cwd,
+                                "status": t.status, "role": info.role, "folder": info.folder,
+                                "limit": "yes" if t.status == AT_LIMIT else ""})
+        team = {"machine": group.machine if group is not None else LOCAL, "at": self.team_at, "members": members}
+        if team != self.team_written:
+            write_atomic(self.win / TEAM_FILE, json.dumps(team) + "\n")
+            self.team_written = team
+
+    def take_team_pick(self) -> str:
+        """The address the team window wrote for the sidebar to show, "" for none; taken once."""
+        address = read_text(self.win / TEAM_PICK)
+        if address:
+            try:
+                (self.win / TEAM_PICK).unlink()
+            except OSError:
+                pass
+        return address
+
+    def watch_team(self) -> None:
+        """While the team window is open: its members kept up to date, and the agent picked there shown at once (after
+        a click the window itself stays MOUSE_QUIET longer). Once it has closed another may open."""
+        if self.team is None:
+            return
+        code = self.team.poll()  # before the pick is read: one written just before the end is not missed
+        picked = self.take_team_pick()
+        if picked:
+            self.activate(Item("agent", self.team_key, picked))
+        if code is None:
+            try:
+                self.write_team()
+            except OSError:
+                pass  # tried again in the next round
+            return
+        self.team = None
+        forget_press(self.s.scr)  # the click that opened it was let go over it
+        if code != 0:
+            self.expand()
+            self.notice.say("team: could not open the window")
 
     def submit(self, prompt: Prompt) -> None:
         if prompt.kind == "space":
@@ -5509,7 +5971,8 @@ class Sidebar(Engine):
         usage = read_usage_shown(self.state) or not usage_enabled()
         self.menu = Menu(item, title, menu_entries(item, group, self.first(), self.servers_shown(),
                                                    read_agents_shown(self.state), read_devs_shown(self.state), usage,
-                                                   term is not None and term.agent == CLAUDE_AGENT),
+                                                   term is not None and term.agent == CLAUDE_AGENT,
+                                                   self.team_of(item) is not None),
                          by_mouse=by_mouse)
 
     def run_entry(self, entry: Entry, item: Item) -> None:
@@ -5541,6 +6004,8 @@ class Sidebar(Engine):
             self.toggle_usage()
         elif entry.action == "refresh":
             self.refresh_now()
+        elif entry.action == "team":
+            self.open_team(item)
         elif entry.action == "role":
             self.ask_role(item, back=menu is not None and menu.by_mouse)
         elif entry.action.startswith("role ") and menu is not None:
@@ -5902,13 +6367,13 @@ class Sidebar(Engine):
                 at = len(label) - len(label.lstrip())  # the arrow itself, bold; the word dim
                 s.put(y, 0, label, curses.A_DIM)
                 s.put(y, at, label[at], curses.A_BOLD)
-        # a dim "?" at the end of the "‹" line of the open sidebar: the only sign of the list of keys on screen (the
-        # strip has no room for it; "?" works there too)
+        # a dim HELP_SIGN at the end of the "‹" line of the open sidebar: the only sign of the list of keys on screen
+        # (the strip has no room for it; its keys work there too)
         self.help_x = -1
         if self.arrow_y >= 0 and not compact:
             self.help_x = help_column(fold_label(self.mode, width - 1), width)
         if self.help_x >= 0:
-            s.put(self.arrow_y, self.help_x, HELP_KEY, curses.A_DIM)
+            s.put(self.arrow_y, self.help_x, HELP_SIGN, curses.A_DIM)
         self.draw_menu(height, width, items)
         if self.help:
             self.draw_help(height, width)
@@ -6147,12 +6612,11 @@ class Sidebar(Engine):
             self.sized_at, self.window_width = look.pane_width, look.width
 
     def watch_menu(self) -> None:
-        """A menu opened with a right click, and any question, go once another pane has the keyboard (a click
-        there): they would stay on screen, with no key to reach them. One tmux call a round, only while such a menu
-        or a question is open."""
-        mouse_menu = self.menu is not None and (self.menu.by_mouse or self.menu.back)
+        """The key list, a menu and a question go once another pane has the keyboard (a click there, Option+Space):
+        they would stay over the rows, with no key to reach them. One tmux call a round, only while one is open."""
         pane = own_pane()
-        if (mouse_menu or self.prompt is not None) and pane and pane_active(pane) is False:
+        if (self.help or self.menu is not None or self.prompt is not None) and pane and pane_active(pane) is False:
+            self.help = False
             self.menu = None  # a question too: with the keyboard elsewhere it can no longer be answered
             self.cancel_prompt()
 
@@ -6212,6 +6676,8 @@ class Sidebar(Engine):
         elif key in (ord("m"), ord("M")):
             self.expand()
             self.ask_move()
+        elif key in (ord("t"), ord("T")):
+            self.open_team(self.cursor_item())
         elif key in (ord("c"), ord("C")):
             return self.step()
         elif key in (ord("o"), ord("O")):
@@ -6228,7 +6694,7 @@ class Sidebar(Engine):
             self.toggle_devs()
         elif key in (ord(USAGE_KEY), ord(USAGE_KEY.upper())):
             self.toggle_usage()
-        elif key == ord(HELP_KEY):
+        elif key in HELP_KEYS:
             self.open_help()
         elif key in RULE_KEYS:
             self.nudge_rule(RULE_KEYS[key])
@@ -6287,7 +6753,10 @@ class Sidebar(Engine):
         unlike a key or a click, does not show that the pane can be seen again after a zoom."""
         if key == curses.KEY_RESIZE:
             return True  # the next round's refit looks at the new size
-        click = None
+        plain = option_space(self.s.scr, key, self.typed, self.win)
+        if plain is None:
+            return True
+        key, click = plain, None
         if key == curses.KEY_MOUSE:
             event = read_mouse_event()
             quiet = time.monotonic() - self.drag_seen >= DRAG_IDLE
@@ -6368,12 +6837,14 @@ class Sidebar(Engine):
             self.begin(autoopen_enabled())
             while True:
                 seen, last_round = pick_stamp(self.win), time.monotonic()  # before: a pick meanwhile is not missed
+                self.check_next()
                 self.sync()
                 self.draw()
                 self.pane_title.send(self.title)  # after the refresh: curses has written all it holds
                 self.refit()
                 self.watch_menu()
-                key = wait_key(self.s.scr, self.win, seen, last_round)
+                self.watch_team()
+                key = wait_key(self.s.scr, self.win, seen, last_round, self.team)
                 if key is None:
                     return
                 if key != -1 and not self.on_key(key):
@@ -6436,6 +6907,7 @@ class TabBar:
         self.menu_segs: List[Seg] = []  # the menu's pieces as last drawn (for a click on an entry)
         self.close_cut = False  # Close's question did not fit when last drawn: y does nothing then
         self.forward_until = 0.0  # until then keys go on to the view (FORWARD_GRACE after a key closed a menu)
+        self.typed = Typed()  # for Option+Space (option_space)
         self.mouse_quiet = 0.0  # presses until then are a double click's second, dropped while a question opens
         self.asked_again = float("-inf")  # when Close last asked again (CLOSE_AGAIN); not 0: see last_plus
         self.hints_until = 0.0  # until then the key hints and the hc id show (show_hints: a click on the bar)
@@ -6449,7 +6921,7 @@ class TabBar:
         self.right_since = 0.0  # when right_focus was set (it is given up after RIGHT_WAIT)
         self.right_width = 0  # the right pane's width when it last closed (a drag is kept), 0: RIGHT_SHARE
         self.right_head: Optional[str] = None  # the text last written to HEAD_FILE
-        self.files: Optional["subprocess.Popen[bytes]"] = None  # the files window while it is open (files_popup)
+        self.files: Optional["subprocess.Popen[bytes]"] = None  # the files window while it is open (open_popup)
         self.folder_at: Optional[Tuple[int, int, int]] = None  # the folder as last drawn: row, first column, end
 
     def draw(self, snap: Optional[dict], shown: str) -> None:
@@ -6885,7 +7357,7 @@ class TabBar:
             return known
 
     def open_files(self, tab: Mapping[str, object]) -> None:
-        """The files window (files_popup) for the folder the terminal of `tab` is active in, on its machine: a click on
+        """The files window (open_popup) for the folder the terminal of `tab` is active in, on its machine: a click on
         the folder below the tabs, "Files" in a tab's menu, or f. One at a time. The view gets the keyboard first, so
         it has it once the window closes."""
         focus_view(self.win)
@@ -6895,13 +7367,20 @@ class TabBar:
         if not folder.startswith("/"):
             self.notice.say("files: the folder of this terminal is not known")
             return
-        title = short_folder(folder) + (f" · {tab.get('server') or machine}" if machine != LOCAL else "")
+        pane = own_pane()
+        look = window_look(pane) if pane else None
+        width = share_of(look.width, FILES_COLUMNS) if look else 0
+        title = files_title(short_folder(folder), str(tab.get("server") or machine) if machine != LOCAL else "", width)
         try:
             write_atomic(self.win / FILES_FILE, json.dumps({"machine": machine, "folder": folder}) + "\n")
         except OSError as exc:
             self.notice.say("files: " + describe_error(exc))
             return
-        self.files = files_popup(title, self.win, BASE, hcgui_env(os.environ))
+        try:
+            self.files = open_popup("files", title, width, 0, self.win, BASE, hcgui_env(os.environ))
+        except BlockingIOError:
+            self.notice.say("files: " + POPUP_BUSY)
+            return
         if self.files is None:
             self.notice.say("files: could not open the window")
 
@@ -7019,7 +7498,7 @@ class TabBar:
         elif key in (ord("c"), ord("C"), ord("o"), ord("O")):
             if self.alone:  # with a sidebar in the window these keys belong to it
                 self.open_sidebar(time.monotonic())
-        elif key == ord(HELP_KEY):
+        elif key in HELP_KEYS:
             self.notice.say(tab_keys(self.alone), bad=False)
         elif key in (ord("f"), ord("F")):
             tab = tab_of(snap, shown)
@@ -7212,6 +7691,10 @@ class TabBar:
         if key == curses.KEY_RESIZE:
             self.notice.clear()
             return
+        plain = option_space(self.s.scr, key, self.typed, self.win)
+        if plain is None:
+            return
+        key = plain
         if key == 27:
             pasted = read_paste(self.s.scr)
             if pasted is not None:
@@ -7270,7 +7753,7 @@ class TabBar:
                 self.pane_title.send(tabs_title(snap, shown))  # after the refresh: curses has written all it holds
                 self.refit()
                 self.watch_menu()
-                key = wait_key(self.s.scr, self.win, seen, now)
+                key = wait_key(self.s.scr, self.win, seen, now, self.files)
                 if key is None:
                     return
                 if key != -1:
@@ -7336,9 +7819,9 @@ def claim_pane(fd: int = 1) -> None:
 # program asked for it, and tmux passes it on to the pane with the keyboard, usually the view (a drop on the sidebar
 # or the tab bar is passed on there too: paste_to_view). A terminal on another machine cannot open that path. tmux
 # cannot filter what a pane reads, so the view pane runs `hcgui.py view` (relay_view): view.sh in a pseudo terminal
-# of the relay's own, every byte passed on unchanged both ways, except such a paste while a terminal of another
-# machine is shown: each file is sent there with `hc put`, and the paths there are pasted instead. One relay per
-# window, around view.sh, never one per attach: view.sh's switch path (18 ms from a pick to the new attach's first
+# of the relay's own, every byte passed on unchanged both ways, except Option+Space and such a paste while a terminal
+# of another machine is shown: each file is sent there with `hc put`, and the paths there are pasted instead. One
+# relay per window, around view.sh, never one per attach: view.sh's switch path (18 ms from a pick to the new attach's first
 # byte) gains no process.
 PASTE_OPEN = b"\x1b[200~"
 PASTE_CLOSE = b"\x1b[201~"
@@ -7656,10 +8139,18 @@ def ask_notice(text: str, win: Path = WINDOW, bad: bool = True) -> None:
     append_ask((ASK_NOTICE if bad else ASK_INFO) + notice_line(text), win)
 
 
-def append_ask(line: str, win: Path = WINDOW) -> None:
-    """One line at the end of the window's request file "ask" (ask_notice)."""
+def ask_next(win: Path = WINDOW) -> None:
+    """Have the next agent that needs you shown (Engine.check_next), as hcgui.tmux.conf does for alt+space."""
+    try:
+        append_ask("next", win, NEXT_FILE)
+    except OSError:  # the window is closing: nothing to show it in
+        pass
+
+
+def append_ask(line: str, win: Path = WINDOW, name: str = "ask") -> None:
+    """One line at the end of the window's request file "ask" (ask_notice), or of `name`."""
     line += "\n"
-    fd = os.open(win / "ask", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    fd = os.open(win / name, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         os.write(fd, line.encode("utf-8", "replace"))
     finally:
@@ -7721,6 +8212,8 @@ class ViewRelay:
     goes on as it came, and the tab bar says why (ask_notice). The paste goes only into the terminal it was dropped
     on: when another one is shown by then (a pick meanwhile), nothing is pasted, and the tab bar says so.
 
+    Option+Space comes as OPTION_SPACE (hcgui.tmux.conf) and is taken out (option_space).
+
     Never changed: view.sh, its traps, files and title escapes; view.pid stays a child of view.loop (hcgui.py checks
     that before it ends an attach). The relay holds a key back only when it may start a paste marker, for at most
     MARKER_HOLD."""
@@ -7733,6 +8226,7 @@ class ViewRelay:
         self.fd_in, self.fd_out = fd_in, fd_out
         self.runner, self.shrink = runner, shrink
         self.parser = PasteParser()
+        self.typed = Typed()
         self.to_child = bytearray()  # typed bytes view.sh's terminal has not taken yet
         self.held = bytearray()  # typed while a drop is being sent: they follow it, in order
         self.drop: Optional[Drop] = None  # the drop being sent
@@ -7941,12 +8435,29 @@ class ViewRelay:
             return False
         if not data:
             return False
+        data = self.option_space(data)
         if self.busy:
             self.held += data
-        else:
+        elif data:
             self.take(self.parser.feed(data, time.monotonic()))
             self.flush_child()
         return True
+
+    def option_space(self, data: bytes) -> bytes:
+        """What was typed, with each OPTION_SPACE taken out: the next agent that needs you is asked for, at once, also
+        while a drop is sent. After a sign that needs option it is a plain space (Typed.slip)."""
+        now = time.monotonic()
+        first, *rest = data.split(OPTION_SPACE)
+        self.typed.add(first, now)
+        out = [first]
+        for part in rest:
+            if self.typed.slip(now):
+                out.append(b" ")
+            else:
+                ask_next(self.asks)
+            self.typed.add(b" " + part, now)
+            out.append(part)
+        return b"".join(out)
 
     def take(self, events: Sequence[Tuple[str, bytes]]) -> None:
         """Events of the parser: plain bytes go on; a paste goes on as it came, unless it is a drop to send. Then
@@ -8300,34 +8811,255 @@ def run_head() -> int:
     return 0
 
 
-class FilesWindow:
-    """The files window: the tree of `folder` on `machine`, one folder read at a time (files_args) when it is opened,
-    each in a thread, so a machine that does not answer never holds the keys. Enter or a click opens and closes a
-    folder; on a file it copies the full path and closes the window (`done`); c copies any path. The path goes to
-    tmux and, with load-buffer -w, from there to the terminal app's clipboard (OSC 52), so also to a laptop's when the
-    window runs elsewhere. A click acts when the button is let go on the row it was pressed on: the window would be
-    gone before the release, which then went to the pane below. For the same reason a click that copies closes the
-    window only MOUSE_QUIET later (`leave_at`): a double click's second click would show another terminal."""
+class ListWindow:
+    """A window over hcGUI (a tmux popup, open_popup) with a list in it: the files (FilesWindow), a team (TeamWindow),
+    the roles (RoleList). One row is selected; enter or a click acts on it (`enter`), which may set `done`: the window
+    closes. A click acts when the button is let go on the row it was pressed on: the window would be gone before the
+    release, which then went to the pane below. For the same reason a click that closes the window does so only
+    MOUSE_QUIET later (`leave_at`): a double click's second click would show another terminal."""
 
-    def __init__(self, scr: "curses.window", machine: str, folder: str, win: Path = WINDOW,
-                 runner: Runner = None) -> None:
+    HINTS: Tuple[str, ...] = ()  # the keys: the longest that fits is drawn on the last line
+    HEAD = 0  # the lines above the list
+    LETTERS = True  # do j, k, g, G and q move and close? Not in a list where a letter jumps
+    CLOSES = True  # is hcGUI below it once it is done? Not below the roles: they go back to the team
+
+    def __init__(self, scr: "curses.window", win: Path = WINDOW) -> None:
         self.s = Screen(scr)
-        self.machine, self.win, self.runner = machine, win, runner
-        self.tree = FileTree(folder)
-        self.at = ""  # the selected row's path
-        self.index = 0  # and where it was, for when that path has gone
+        self.win = win
+        self.at = ""  # the selected row's key (key_of)
+        self.index = 0  # and where it was, for when that row has gone
         self.top = 0  # the first row drawn
         self.notice = Notice()
         self.done = False
-        self.leave_at = 0.0  # after a click that copied: when the window closes
-        self.held: Optional[str] = ""  # the path the left button was pressed on; None: a row curses did not tell
+        self.leave_at = 0.0  # after a click that closes it: when
+        self.held: Optional[str] = ""  # the row the left button was pressed on; None: one curses did not tell
         self.down = False  # a button was pressed and its release not seen
         self.clicked = (-1, 0.0)  # the screen row just clicked: a double click's second click does nothing, until then
         self.quiet = time.monotonic() + MOUSE_QUIET  # the second press of the double click that opened the window
+
+    # what a list is ----------------------------------------------------------------------------------------------
+    def listed(self) -> List[Any]:
+        """The rows, top to bottom."""
+        raise NotImplementedError
+
+    def key_of(self, row: Any) -> str:
+        """What tells a row from the others; "" for a line that cannot be selected (a heading)."""
+        raise NotImplementedError
+
+    def enter(self, row: Any) -> None:
+        """Enter or a click on a row."""
+        raise NotImplementedError
+
+    def other_key(self, key: int, rows: List[Any]) -> None:
+        """A key that neither moves nor closes."""
+
+    def take(self) -> bool:
+        """Between two keys: what came in meanwhile; is there something new to draw?"""
+        return False
+
+    def draw(self) -> None:
+        raise NotImplementedError
+
+    # rows ------------------------------------------------------------------------------------------------------
+    def room(self) -> int:
+        """The lines the list has: all but those above it (HEAD) and the last, which has the keys."""
+        height = self.s.size()[0]
+        return max(0, height - self.HEAD - 1) if height > 1 else height
+
+    def picks(self, rows: Sequence[Any]) -> List[int]:
+        return [i for i, row in enumerate(rows) if self.key_of(row)]
+
+    def rows(self) -> List[Any]:
+        """The rows, with the selected one still among them. Two files whose names are no text can read the same: the
+        one at the selected place counts, not the first."""
+        rows = self.listed()
+        if not (self.at and self.index < len(rows) and self.key_of(rows[self.index]) == self.at):
+            self.select(rows, next((i for i, r in enumerate(rows) if self.at and self.key_of(r) == self.at), self.index))
+        return rows
+
+    def select(self, rows: Sequence[Any], index: int) -> None:
+        """Select the row at `index`, or the nearest that can be."""
+        self.index = min(self.picks(rows), key=lambda i: abs(i - index), default=0)
+        self.at = self.key_of(rows[self.index]) if rows else ""
+
+    def move(self, rows: Sequence[Any], step: int) -> None:
+        """`step` rows on, headings not counted."""
+        picks = self.picks(rows)
+        if picks:
+            at = picks.index(self.index) if self.index in picks else 0
+            self.select(rows, picks[max(0, min(len(picks) - 1, at + step))])
+
+    def page(self, rows: Sequence[Any], lines: int) -> None:
+        """A page of `lines` on (or back): as far as every row between is on one of the two screens; one row at least."""
+        picks = self.picks(rows)
+        if lines > 0:
+            after = [i for i in picks if i > self.index]
+            to = [i for i in after if self.last_line(rows, i) <= self.index + lines][-1:] or after[:1]
+        else:
+            before = [i for i in picks if i < self.index]
+            to = [i for i in before if i >= self.index + lines][:1] or before[-1:]
+        if to:
+            self.select(rows, to[0])
+
+    def last_line(self, rows: Sequence[Any], index: int) -> int:
+        """The last row that belongs to the one at `index`."""
+        return index
+
+    def scroll(self, rows: Sequence[Any]) -> None:
+        """Set `top`, so the selected row is on screen, with the headings above the first one."""
+        room = self.room()
+        first = self.index if any(i < self.index for i in self.picks(rows[:self.index])) else 0
+        top = max(self.last_line(rows, self.index) - room + 1, min(self.top, first, max(0, len(rows) - room)))
+        self.top = max(0, min(top, self.index))
+
+    def wheel(self, lines: int) -> None:
+        """Scroll; the selected row stays on screen."""
+        rows, room = self.rows(), max(1, self.room())
+        self.top = max(0, min(self.top + lines, len(rows) - room))
+        inside = [i for i in self.picks(rows) if self.top <= i < self.top + room]
+        inside = [i for i in inside if self.last_line(rows, i) < self.top + room] or inside
+        if inside and self.index not in inside:
+            self.select(rows, inside[0] if self.index < self.top else inside[-1])
+
+    def draw_keys(self) -> None:
+        """The last line: the notice, else the keys."""
+        height, width = self.s.size()
+        if height > 1:
+            notice = self.notice.current()
+            hint = next((h for h in self.HINTS if len(h) <= width - 2), "")
+            self.s.put(height - 1, 1, clip(notice, max(1, width - 2)) if notice else hint,
+                       curses.A_BOLD if notice and self.notice.bad else curses.A_DIM)
+
+    # keys and clicks -------------------------------------------------------------------------------------------
+    def on_key(self, key: int) -> None:
+        """One key or mouse event. A paste (a dropped file) is no key: its letters would act. Nor is a key curses has
+        no name for (shift+enter, option+↓): an esc with more behind it, dropped whole; esc alone closes."""
+        if key == curses.KEY_RESIZE:
+            return
+        if key == curses.KEY_MOUSE:
+            if self.leave_at:
+                read_mouse_event()
+            else:
+                self.mouse()
+            return
+        if self.leave_at:  # pasted at once: the terminal's (a key is not: enter would send a draft there)
+            pasted = read_paste(self.s.scr) if key == 27 else None
+            if pasted is not None and self.CLOSES:
+                paste_to_view(pasted, self.win)
+            self.done = True
+            return
+        if key == 27:
+            self.done = read_paste(self.s.scr) is None and not [k for k in drain_keys(self.s.scr) if k != 27]
+            return
+        self.notice.clear()
+        rows = self.rows()
+        page = max(1, self.room() - 1)
+        moves = {curses.KEY_DOWN: 1, curses.KEY_UP: -1, curses.KEY_HOME: -len(rows), curses.KEY_END: len(rows)}
+        if self.LETTERS:
+            moves.update({ord("j"): 1, ord("k"): -1, ord("g"): -len(rows), ord("G"): len(rows)})
+        if self.LETTERS and key == ord("q"):
+            self.done = True
+        elif key in moves:
+            self.move(rows, moves[key])
+        elif key in (curses.KEY_NPAGE, curses.KEY_PPAGE):
+            self.page(rows, page if key == curses.KEY_NPAGE else -page)
+        elif key in (curses.KEY_ENTER, 10, 13):
+            if rows and self.key_of(rows[self.index]):
+                self.enter(rows[self.index])
+        else:
+            self.other_key(key, rows)
+
+    def mouse(self) -> None:
+        """One mouse event. macOS's curses has no name for the wheel turned down: an event it cannot give. Nor for a
+        press after one that was let go outside the window: it never saw that release and takes the press for a move.
+        So the first such event after a press without a release (`down`) may be a press, on a row it does not tell
+        (`held` None): it scrolls nothing, and a release right after it is a click where it happens."""
+        try:
+            _, _, y, _, buttons = curses.getmouse()
+        except curses.error:
+            if self.down:
+                self.down, self.held = False, None
+            else:
+                self.held = ""
+                self.wheel(FILES_WHEEL)
+            return
+        if buttons & (curses.BUTTON1_PRESSED | curses.BUTTON2_PRESSED | curses.BUTTON3_PRESSED):
+            self.down = True
+        elif buttons & (curses.BUTTON1_RELEASED | curses.BUTTON2_RELEASED | curses.BUTTON3_RELEASED):
+            self.down = False
+        if buttons & curses.BUTTON4_PRESSED:
+            self.wheel(-FILES_WHEEL)
+        elif buttons & getattr(curses, "BUTTON5_PRESSED", 0):
+            self.wheel(FILES_WHEEL)
+        elif buttons & (curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED):
+            rows, now, line = self.rows(), time.monotonic(), y - self.HEAD
+            row = rows[self.top + line] if 0 <= line < self.room() and self.top + line < len(rows) else None
+            at = self.key_of(row) if row is not None else ""
+            if buttons & curses.BUTTON1_PRESSED:
+                again = y == self.clicked[0] and now < self.clicked[1]
+                self.held = at if now >= self.quiet and not again else ""
+                if self.held:
+                    self.select(rows, self.top + line)
+                return
+            held, self.held = self.held, ""
+            if at and held in (at, None):
+                self.select(rows, self.top + line)
+                self.notice.clear()
+                self.clicked = (y, now + MOUSE_QUIET)
+                self.enter(row)
+                if self.done:
+                    self.done, self.leave_at = False, now + MOUSE_QUIET
+
+    def run(self) -> None:
+        setup_curses(self.s.scr)
+        # every button and the wheel: only the wheel turned down may be an event without a name (mouse)
+        curses.mousemask(mouse_buttons(True) | curses.BUTTON2_PRESSED | curses.BUTTON2_RELEASED | curses.BUTTON4_PRESSED
+                         | getattr(curses, "BUTTON5_PRESSED", 0))
+        self.s.scr.refresh()
+        bracketed_paste(True)
+        try:
+            self.loop()
+        finally:
+            bracketed_paste(False)
+
+    def loop(self) -> bool:
+        """Until the window is done; False when its pane has gone."""
+        self.draw()
+        while not self.done and not (self.leave_at and time.monotonic() >= self.leave_at):
+            key = self.s.scr.getch()  # at most LOOP_WAIT_MS
+            if key == -1 and terminal_gone():
+                return False
+            if key != -1:
+                self.on_key(key)
+            if self.take() or key != -1 or self.notice.text:
+                self.draw()
+        return True
+
+
+class FilesWindow(ListWindow):
+    """The files window: the tree of `folder` on `machine`, one folder read at a time (files_args) when it is opened,
+    each in a thread, so a machine that does not answer never holds the keys. Enter or a click opens and closes a
+    folder; on a file it copies the full path and closes the window; c copies any path. The path goes to tmux and,
+    with load-buffer -w, from there to the terminal app's clipboard (OSC 52), so also to a laptop's when the window
+    runs elsewhere."""
+
+    HINTS = FILES_HINTS
+
+    def __init__(self, scr: "curses.window", machine: str, folder: str, win: Path = WINDOW,
+                 runner: Runner = None) -> None:
+        super().__init__(scr, win)
+        self.machine, self.runner = machine, runner
+        self.tree = FileTree(folder)
         self.asked: Dict[str, float] = {}  # folders being read: since when
         self.answers: "queue.SimpleQueue[Tuple[str, List[Tuple[str, bool]], bool, str]]" = queue.SimpleQueue()
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=FILES_ASKS)
         self.ask(self.tree.root)
+
+    def listed(self) -> List[FileRow]:
+        return self.tree.rows()
+
+    def key_of(self, row: FileRow) -> str:
+        return row.path
 
     # reading ---------------------------------------------------------------------------------------------------
     def ask(self, folder: str) -> None:
@@ -8346,14 +9078,13 @@ class FilesWindow:
             self.answers.put((folder, [], False, "its name cannot be read as text" if "\ufffd" in folder else why))
 
     def take(self) -> bool:
-        """The answers that came in, into the tree; was there one?"""
-        came = False
+        """The answers that came in, into the tree; was there one, or is one awaited ("reading…")?"""
+        came = bool(self.asked)
         while True:
             try:
                 folder, entries, more, error = self.answers.get_nowait()
             except queue.Empty:
                 return came
-            came = True
             self.asked.pop(folder, None)
             if error:
                 self.tree.failed(folder, error)
@@ -8363,23 +9094,6 @@ class FilesWindow:
                     self.notice.say(self.tree.note(folder), bad=False)
 
     # drawing ---------------------------------------------------------------------------------------------------
-    def room(self) -> int:
-        """The rows the tree has: all but the last, which has the keys."""
-        height = self.s.size()[0]
-        return height - 1 if height > 1 else height
-
-    def rows(self) -> List[FileRow]:
-        """The tree's lines, with the selected one still among them. Two names that are no text can read the same: the
-        one at the selected place counts, not the first."""
-        rows = self.tree.rows()
-        if not (self.index < len(rows) and rows[self.index].path == self.at):
-            self.select(rows, next((i for i, r in enumerate(rows) if r.path == self.at), self.index))
-        return rows
-
-    def select(self, rows: Sequence[FileRow], index: int) -> None:
-        self.index = max(0, min(len(rows) - 1, index))
-        self.at = rows[self.index].path if rows else ""
-
     def slow(self, folder: str) -> bool:
         """Is `folder` being read, for long enough to say so?"""
         since = self.asked.get(folder)
@@ -8388,8 +9102,8 @@ class FilesWindow:
     def draw(self) -> None:
         s, rows, room = self.s, self.rows(), self.room()
         s.scr.erase()
-        height, width = s.size()
-        self.top = max(self.index - room + 1, min(self.top, self.index, max(0, len(rows) - room)), 0)
+        width = s.size()[1]
+        self.scroll(rows)
         for y, row in enumerate(rows[self.top:self.top + room]):
             attr = curses.A_REVERSE if self.top + y == self.index else 0
             note = "reading…" if row.open and self.slow(row.path) else row.note
@@ -8400,14 +9114,10 @@ class FilesWindow:
             s.put(y, text_width(text) + 2, note, attr | curses.A_DIM)
         if room > 0 and not rows:
             s.put(0, 1, "reading…" if self.slow(self.tree.root) else self.tree.note(self.tree.root), curses.A_DIM)
-        if height > 1:
-            notice = self.notice.current()
-            hint = next((h for h in FILES_HINTS if len(h) <= width - 2), "")
-            s.put(height - 1, 1, clip(notice, max(1, width - 2)) if notice else hint,
-                  curses.color_pair(1) if notice and self.notice.bad else curses.A_DIM)
+        self.draw_keys()
         s.scr.refresh()
 
-    # keys and clicks -------------------------------------------------------------------------------------------
+    # keys ------------------------------------------------------------------------------------------------------
     def toggle(self, row: FileRow) -> None:
         """Open or close a folder; opened, it is read (again)."""
         if row.open:
@@ -8433,51 +9143,18 @@ class FilesWindow:
         else:
             self.copy(row)
 
-    def on_key(self, key: int) -> None:
-        """One key or mouse event. A paste (a dropped file) is no key: its letters would copy or close. Nor is a key
-        curses has no name for (shift+enter, option+↓): an esc with more behind it, dropped whole; esc alone closes."""
-        if key == curses.KEY_RESIZE:
-            return
-        if key == curses.KEY_MOUSE:
-            if self.leave_at:
-                read_mouse_event()
-            else:
-                self.mouse()
-            return
-        if self.leave_at:  # pasted at once: the terminal's (a key is not: enter would send a draft there)
-            pasted = read_paste(self.s.scr) if key == 27 else None
-            if pasted is not None:
-                paste_to_view(pasted, self.win)
-            self.done = True
-            return
-        if key == 27:
-            self.done = read_paste(self.s.scr) is None and not [k for k in drain_keys(self.s.scr) if k != 27]
-            return
-        self.notice.clear()
-        rows = self.rows()
-        page = max(1, self.room() - 1)
-        moves = {curses.KEY_DOWN: 1, ord("j"): 1, curses.KEY_UP: -1, ord("k"): -1, curses.KEY_NPAGE: page,
-                 curses.KEY_PPAGE: -page, curses.KEY_HOME: -len(rows), ord("g"): -len(rows),
-                 curses.KEY_END: len(rows), ord("G"): len(rows)}
-        if key == ord("q"):
-            self.done = True
-        elif key == ord("."):
+    def other_key(self, key: int, rows: List[FileRow]) -> None:
+        """. shows or hides hidden files, r reads the open folders again. For the selected row: c, → (l) opens a
+        folder and then goes into it, ← (h) closes it, or goes to the folder a row is in."""
+        if key == ord("."):
             self.tree.hidden = not self.tree.hidden
         elif key == ord("r"):
             for folder in [self.tree.root] + [r.path for r in rows if r.open]:
                 self.ask(folder)
-        elif key in moves:
-            self.select(rows, self.index + moves[key])
-        elif rows:
-            self.row_key(key, rows)
-
-    def row_key(self, key: int, rows: Sequence[FileRow]) -> None:
-        """A key for the selected row: enter, c, → (l) opens a folder and then goes into it, ← (h) closes it, or
-        goes to the folder a row is in."""
+        if not rows:
+            return
         row = rows[self.index]
-        if key in (curses.KEY_ENTER, 10, 13):
-            self.enter(row)
-        elif key == ord("c"):
+        if key == ord("c"):
             self.copy(row)
         elif key in (curses.KEY_RIGHT, ord("l")) and row.folder:
             if not row.open:
@@ -8490,73 +9167,6 @@ class FilesWindow:
             else:
                 above = [i for i in range(self.index) if rows[i].depth < row.depth]
                 self.select(rows, above[-1] if above else self.index)
-
-    def mouse(self) -> None:
-        """One mouse event. macOS's curses has no name for the wheel turned down: an event it cannot give. Nor for a
-        press after one that was let go outside the window: it never saw that release and takes the press for a move.
-        So the first such event after a press without a release (`down`) may be a press, on a row it does not tell
-        (`held` None): it scrolls nothing, and a release right after it is a click where it happens."""
-        try:
-            _, _, y, _, buttons = curses.getmouse()
-        except curses.error:
-            if self.down:
-                self.down, self.held = False, None
-            else:
-                self.held = ""
-                self.wheel(FILES_WHEEL)
-            return
-        if buttons & (curses.BUTTON1_PRESSED | curses.BUTTON2_PRESSED | curses.BUTTON3_PRESSED):
-            self.down = True
-        elif buttons & (curses.BUTTON1_RELEASED | curses.BUTTON2_RELEASED | curses.BUTTON3_RELEASED):
-            self.down = False
-        if buttons & curses.BUTTON4_PRESSED:
-            self.wheel(-FILES_WHEEL)
-        elif buttons & getattr(curses, "BUTTON5_PRESSED", 0):
-            self.wheel(FILES_WHEEL)
-        elif buttons & (curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED):
-            rows, now = self.rows(), time.monotonic()
-            row = rows[self.top + y] if 0 <= y < self.room() and self.top + y < len(rows) else None
-            path = row.path if row is not None else ""
-            if buttons & curses.BUTTON1_PRESSED:
-                again = y == self.clicked[0] and now < self.clicked[1]
-                self.held = path if now >= self.quiet and not again else ""
-                if self.held:
-                    self.select(rows, self.top + y)
-                return
-            held, self.held = self.held, ""
-            if row is not None and held in (path, None):
-                self.select(rows, self.top + y)
-                self.notice.clear()
-                self.clicked = (y, now + MOUSE_QUIET)
-                self.enter(row)
-                if self.done:
-                    self.done, self.leave_at = False, now + MOUSE_QUIET
-
-    def wheel(self, lines: int) -> None:
-        """Scroll; the selected row stays on screen."""
-        rows, room = self.rows(), max(1, self.room())
-        self.top = max(0, min(self.top + lines, len(rows) - room))
-        self.select(rows, max(self.top, min(self.index, self.top + room - 1)))
-
-    def run(self) -> None:
-        setup_curses(self.s.scr)
-        # every button and the wheel: only the wheel turned down may be an event without a name (mouse)
-        curses.mousemask(mouse_buttons(True) | curses.BUTTON2_PRESSED | curses.BUTTON2_RELEASED | curses.BUTTON4_PRESSED
-                         | getattr(curses, "BUTTON5_PRESSED", 0))
-        self.s.scr.refresh()
-        bracketed_paste(True)
-        try:
-            self.draw()
-            while not self.done and not (self.leave_at and time.monotonic() >= self.leave_at):
-                key = self.s.scr.getch()  # at most LOOP_WAIT_MS
-                if key == -1 and terminal_gone():
-                    return
-                if key != -1:
-                    self.on_key(key)
-                if self.take() or key != -1 or self.asked or self.notice.text:
-                    self.draw()
-        finally:
-            bracketed_paste(False)
 
 
 def run_files() -> int:
@@ -8571,6 +9181,354 @@ def run_files() -> int:
         pass
     except Exception:
         log_error("files")
+        raise
+    return 0
+
+
+class RoleList(ListWindow):
+    """"Role assignment" in the team window, over its list: the entries the sidebar's list has (role_entries), a
+    letter goes to the next name that starts with it; "Write your own…" opens a line to type in (`prompt`). `said`:
+    what the team window says once this is gone, and is it bad."""
+
+    HINTS = ("enter choose  a letter jumps to a name  esc back", "enter choose  esc back", "esc back")
+    TYPING = "enter save  ctrl+U clear  esc back"
+    HEAD = 2
+    LETTERS = False
+    CLOSES = False
+
+    def __init__(self, scr: "curses.window", member: Member, win: Path = WINDOW, runner: Runner = None) -> None:
+        super().__init__(scr, win)
+        self.member, self.runner = member, runner or run_hc
+        self.role, self.hook = member.role, True
+        self.entries: List[Entry] = []
+        self.prompt: Optional[Prompt] = None
+        self.said = ("", False)
+        self.waiting = True
+        self.answers: "queue.SimpleQueue[Tuple[List[str], bool, Optional[str], str]]" = queue.SimpleQueue()
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self.pool.submit(lambda: self.answers.put(ask_roles(member.address, machine_of(member.address), member.start,
+                                                            self.runner)))
+
+    def listed(self) -> List[Entry]:
+        return self.entries
+
+    def key_of(self, row: Entry) -> str:
+        return row.action
+
+    def take(self) -> bool:
+        try:
+            roles, self.hook, role, error = self.answers.get_nowait()
+        except queue.Empty:
+            return False
+        self.waiting = False
+        self.role = self.role if role is None else role
+        self.entries = role_entries(roles, self.role)
+        if error:
+            self.notice.say("agents: " + error)
+        return True
+
+    def draw(self) -> None:
+        s, rows, room = self.s, self.rows(), self.room()
+        s.scr.erase()
+        width = max(1, s.size()[1] - 2)
+        if self.prompt is not None:
+            s.put(0, 1, clip(f"role of {self.member.name}, in your own words:", width))
+            text, lines = self.prompt.text + "_", []
+            while text and width > 2:
+                lines.append(fit_columns(text, width - 1))
+                text = text[len(lines[-1]):]
+            for y, line in enumerate(lines[-room:] if room else [], self.HEAD):  # its end, where one types
+                s.put(y, 1, line, ask_attr())
+        else:
+            s.put(0, 1, clip("role of " + self.member.name, width), curses.A_BOLD)
+            self.scroll(rows)
+            for y, row in enumerate(rows[self.top:self.top + room], self.HEAD):
+                attr = curses.A_REVERSE if self.top + y - self.HEAD == self.index else 0
+                if attr:
+                    s.fill(y, attr)
+                s.put(y, 1, clip(row.label, width), attr)
+                s.put(y, text_width(row.label) + 3, row.key, attr | curses.A_DIM)
+            if self.waiting:
+                s.put(self.HEAD, 1, "looking for agents…", curses.A_DIM)
+        self.draw_keys()
+        if self.prompt is not None and not self.notice.current() and s.size()[0] > 1:
+            s.fill(s.size()[0] - 1, 0)
+            s.put(s.size()[0] - 1, 1, self.TYPING, curses.A_DIM)
+        s.scr.refresh()
+
+    def enter(self, row: Entry) -> None:
+        what = row.action[len("role "):]
+        if what == "write":
+            own = "" if role_agent(self.role) else self.role
+            self.prompt = Prompt("role", "", own, address=self.member.address, own=own)
+        else:
+            self.save("" if what == "none" else what)
+
+    def other_key(self, key: int, rows: List[Entry]) -> None:
+        """A letter: the next name that starts with it, after the selected one."""
+        if not 32 <= key < 127:
+            return
+        order = [*range(self.index + 1, len(rows)), *range(0, min(self.index + 1, len(rows)))]
+        hit = next((i for i in order if rows[i].label.lower().startswith(chr(key).lower())), None)
+        if hit is not None:
+            self.select(rows, hit)
+
+    def on_key(self, key: int) -> None:
+        """While one's own words are typed every key is text, but enter, esc (back to the list), backspace and
+        ctrl+U; a paste is text too."""
+        prompt = self.prompt
+        if prompt is None or self.leave_at or key == curses.KEY_RESIZE:
+            super().on_key(key)
+        elif key == curses.KEY_MOUSE:
+            read_mouse_event()
+        elif key == 27:
+            pasted = read_paste(self.s.scr)
+            if pasted is not None:
+                prompt.text = role_text(prompt.text + pasted, len(prompt.text))
+            elif not [k for k in drain_keys(self.s.scr) if k != 27]:
+                self.prompt = None
+        elif key in (curses.KEY_ENTER, 10, 13):
+            self.notice.clear()
+            if not prompt.text.strip() and not prompt.own:  # nothing typed: nothing to save
+                self.prompt = None
+            elif self.save(prompt.text):
+                self.prompt = None
+        elif key in (curses.KEY_BACKSPACE, 127, 8):
+            prompt.text = prompt.text[:-1]
+        elif key == 21:
+            prompt.text = ""
+        elif 32 <= key < 256:
+            prompt.type_role(key)
+
+    def save(self, role: str) -> bool:
+        """Set the label "role" ("" removes it), as the sidebar does; the engine then asks for the labels again."""
+        role = role.strip()
+        self.notice.say("saving…", bad=False)
+        self.draw()
+        try:
+            self.runner("label", self.member.address, "role=" + role)
+        except Exception as exc:  # noqa: BLE001
+            self.notice.say("not saved: " + describe_error(exc))
+            return False
+        finally:
+            drain_keys(self.s.scr)  # enter pressed again meanwhile
+        poke_engine(self.win, full=True)
+        self.said = ("saved, but Claude Code there runs no role.sh (README: Role assignment)", True) if not self.hook \
+            else ("role set for its next prompt" if role else "role removed", False)
+        self.notice.clear()
+        self.done = True
+        return True
+
+
+class TeamWindow(ListWindow):
+    """The team window: the agents of one space, by folder (team_rows). Who they are comes from TEAM_FILE, which the
+    sidebar keeps up to date while the window is open (Sidebar.watch_team); the rest is asked here, in threads: `hc get`
+    of each agent every REFRESH_SECONDS, git in each folder every TEAM_GIT_SECONDS. Enter or a click writes the agent's
+    address to TEAM_PICK and closes the window: the sidebar shows it. r opens the list of roles (RoleList). Nothing is
+    typed into a terminal, and no file of a folder is opened or changed."""
+
+    HINTS = TEAM_HINTS
+    HEAD = 2
+
+    def __init__(self, scr: "curses.window", win: Path = WINDOW, runner: Runner = None) -> None:
+        super().__init__(scr, win)
+        self.runner = runner or run_hc
+        self.machine = LOCAL
+        self.members: Dict[str, Member] = {}
+        self.stamp = -1  # TEAM_FILE's time when it was read
+        self.git: Dict[str, str] = {}  # folder -> parse_git's words
+        self.git_at: Dict[str, float] = {}  # folder -> when it was asked
+        self.member_due = 0.0  # when the agents are asked again
+        self.ignore_enter = 0.0  # until then: one meant for the list of roles
+        self.asked: Set[Tuple[str, str]] = set()  # the questions without an answer: ("get", address), ("git", folder)
+        self.answers: "queue.SimpleQueue[Tuple[str, str, Any, str]]" = queue.SimpleQueue()
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=TEAM_ASKS)
+        self.git_pool = concurrent.futures.ThreadPoolExecutor(max_workers=TEAM_ASKS)  # a slow folder holds up no agent
+        self.load()
+
+    def listed(self) -> List[TeamRow]:
+        return team_rows(list(self.members.values()))
+
+    def key_of(self, row: TeamRow) -> str:
+        return row.member.address if row.kind == "member" and row.member else ""
+
+    def last_line(self, rows: Sequence[TeamRow], index: int) -> int:
+        """With the reason of a problem below it."""
+        return index + 1 if index + 1 < len(rows) and rows[index + 1].kind == "why" else index
+
+    # what is known -----------------------------------------------------------------------------------------------
+    def load(self) -> bool:
+        """TEAM_FILE, when it changed: who is in the team. What hc told about those already there is kept."""
+        stamp = mtime(self.win / TEAM_FILE)
+        if stamp == self.stamp:
+            return False
+        data = read_json(self.win / TEAM_FILE)
+        if self.stamp == -1:
+            self.at = str(data.get("at") or "")
+        self.stamp, self.machine = stamp, str(data.get("machine") or LOCAL)
+        known, self.members = self.members, {}
+        listed = data.get("members")
+        for m in listed if isinstance(listed, list) else []:
+            if isinstance(m, dict) and m.get("address"):
+                address = str(m["address"])
+                given: Dict[str, Any] = {k: str(m.get(k) or "") for k in ("name", "agent", "mark", "start", "limit")}
+                if address in known:
+                    self.members[address] = replace(known[address], **given)
+                else:
+                    first: Dict[str, Any] = {k: str(m.get(k) or "") for k in ("status", "role", "folder")}
+                    self.members[address] = Member(address, **given, **first)
+                    self.member_due = 0.0
+        return True
+
+    def take(self) -> bool:
+        changed = self.load()
+        while True:
+            try:
+                what, key, answer, error = self.answers.get_nowait()
+            except queue.Empty:
+                break
+            changed = True
+            self.asked.discard((what, key))
+            if what == "git":
+                self.git_at[key] = time.monotonic()  # a slow one gets its pause too
+            if error:
+                self.notice.say(error)
+            elif what == "git" and answer is not None:
+                self.git[key] = answer
+            elif what == "get" and key in self.members:
+                self.members[key] = replace(self.members[key], **answer)
+        self.ask()
+        return changed
+
+    def ask(self) -> None:
+        """The questions that are due, each in a thread; the agents again only once all have answered."""
+        now = time.monotonic()
+        if now >= self.member_due and not any(what == "get" for what, _ in self.asked):
+            self.member_due = now + REFRESH_SECONDS
+            for address in self.members:
+                self.asked.add(("get", address))
+                self.pool.submit(self.ask_member, address)
+        for folder in {m.place for m in self.members.values()}:
+            if folder.startswith("/") and ("git", folder) not in self.asked \
+                    and now - self.git_at.get(folder, float("-inf")) >= TEAM_GIT_SECONDS:
+                self.git_at[folder] = now
+                self.asked.add(("git", folder))
+                self.git_pool.submit(self.ask_git, folder)
+
+    def ask_member(self, address: str) -> None:
+        try:
+            self.answers.put(("get", address, member_facts(self.runner("get", address, "--json", timeout=5.0)), ""))
+        except Exception as exc:  # noqa: BLE001 - said on the last line; what is known stays
+            self.answers.put(("get", address, {}, describe_error(exc)))
+
+    def ask_git(self, folder: str) -> None:
+        try:
+            self.answers.put(("git", folder, parse_git(self.runner(*git_args(self.machine, folder),
+                                                                   timeout=EXEC_TIMEOUT + 10.0)), ""))
+        except Exception:  # noqa: BLE001 - the folder's line then says what it said before
+            self.answers.put(("git", folder, None, ""))
+
+    # drawing ---------------------------------------------------------------------------------------------------
+    def draw(self) -> None:
+        s, rows, room, now = self.s, self.rows(), self.room(), time.time()
+        s.scr.erase()
+        width = s.size()[1]
+        members = list(self.members.values())
+        if s.size()[0] > 1:
+            s.put(0, 1, clip(team_count(members), max(1, width - 2)))
+        names = min(max(6, width // 5), max((text_width(m.name + m.mark) for m in members), default=0))
+        roles = min(max(6, width // 4), max((text_width(self.role_of(m)) for m in members), default=0))
+        words = max((text_width(status_words(m, now)) for m in members), default=0)
+        self.scroll(rows)
+        for y, row in enumerate(rows[self.top:self.top + room], self.HEAD):
+            m = row.member
+            if row.kind == "folder":
+                self.draw_folder(y, row, width)
+            elif row.kind == "why" and m is not None:
+                s.put(y, 4, clip(m.message, max(1, width - 5)))  # not red: tmux's popup is grey in a light theme
+            elif row.kind == "member" and m is not None:
+                attr = curses.A_REVERSE if self.top + y - self.HEAD == self.index else 0
+                dim = attr or curses.A_DIM  # dim on the selected row's light ground can hardly be read
+                if attr:
+                    s.fill(y, attr)
+                s.put(y, 2, "●" if m.status else "○", attr | dot_attr(m.state))
+                x = 4
+                s.put(y, x, with_mark(m.name, m.mark, names), attr)
+                x += names + 2
+                s.put(y, x, clip(self.role_of(m), roles), attr if m.role else dim)
+                x += roles + 2
+                s.put(y, x, status_words(m, now), attr)
+                x += words + 2
+                s.put(y, x, clip(m.title, max(1, width - x - 1)), dim)
+        self.draw_keys()
+        s.scr.refresh()
+
+    def draw_folder(self, y: int, row: TeamRow, width: int) -> None:
+        """A folder's line: the path, the branch, how many changes, how many agents share it. Cut when it is long: the
+        path's start first, then the branch's end; never the numbers."""
+        branch, dot, changes = self.git.get(row.folder, "").partition(" · ")
+        shared = f" · {row.count} agents here" if row.count > 1 else ""
+        path = short_folder(row.folder) if row.folder else "folder not known"
+        left = width - 2 - min(8, text_width(path)) - text_width(dot + changes) - text_width(shared) - 3
+        tail = f" · {clip(branch, max(1, left))}{dot}{changes}" if branch else ""
+        room = max(8, width - 2 - text_width(tail) - text_width(shared))
+        path = clip_start(path, room) if row.folder else path
+        self.s.put(y, 1, path, curses.A_BOLD)
+        self.s.put(y, 1 + text_width(path), tail, curses.A_DIM)
+        self.s.put(y, 1 + text_width(path + tail), shared)
+
+    @staticmethod
+    def role_of(member: Member) -> str:
+        """The role column: roles are Claude Code's; another program shows its name there."""
+        return (role_name(member.role) or "no role") if member.agent == CLAUDE_AGENT else member.agent
+
+    # keys ------------------------------------------------------------------------------------------------------
+    def on_key(self, key: int) -> None:
+        if key not in (curses.KEY_ENTER, 10, 13) or time.monotonic() >= self.ignore_enter:
+            super().on_key(key)
+
+    def enter(self, row: TeamRow) -> None:
+        """Show that agent's terminal."""
+        try:
+            write_atomic(self.win / TEAM_PICK, self.key_of(row) + "\n")
+        except OSError as exc:
+            self.notice.say(describe_error(exc))
+            return
+        self.notice.say("opening…", bad=False)
+        self.done = True
+
+    def other_key(self, key: int, rows: List[TeamRow]) -> None:
+        member = rows[self.index].member if rows and self.key_of(rows[self.index]) else None
+        if key == ord("r") and member is not None:
+            self.set_role(member)
+
+    def set_role(self, member: Member) -> None:
+        if member.agent != CLAUDE_AGENT:
+            self.notice.say("a role is for Claude Code only")
+            return
+        roles = RoleList(self.s.scr, member, self.win, self.runner)
+        if not roles.loop():
+            self.done = True
+        roles.pool.shutdown(wait=False)
+        text, bad = roles.said
+        if text:
+            self.notice.say(text, bad=bad)
+        drain_keys(self.s.scr)  # typed while the role was saved, or just after: not for this list
+        self.held, self.down = "", False
+        self.quiet = self.ignore_enter = time.monotonic() + MOUSE_QUIET  # the second click of a double click there
+        self.member_due = 0.0
+
+
+def run_team() -> int:
+    """`hcgui.py team`: the team window (TeamWindow) for the space the sidebar wrote to TEAM_FILE."""
+    setup_locale()
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        curses.wrapper(lambda scr: TeamWindow(scr).run())
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        log_error("team")
         raise
     return 0
 
@@ -8603,8 +9561,10 @@ def main(argv: Sequence[str]) -> int:
         return run_head()
     if len(argv) == 2 and argv[1] == "files":
         return run_files()
+    if len(argv) == 2 and argv[1] == "team":
+        return run_team()
     if len(argv) != 2 or argv[1] not in ("sidebar", "tabs"):
-        print("usage: hcgui.py sidebar|tabs|view|head|files", file=sys.stderr)
+        print("usage: hcgui.py sidebar|tabs|view|head|files|team", file=sys.stderr)
         return 2
     if argv[1] == "sidebar" and read_sidebar_state() == "hidden":
         return start_hidden()
