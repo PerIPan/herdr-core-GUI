@@ -47,9 +47,16 @@ rights asked. Machines and agents in the images are made up.
   [setup below](#role-assignment).
 - **Menus.** A right click on a sidebar row opens its menu; a right click on another row opens that row's menu at
   once. A right click on a tab, or in the shown terminal, opens its menu at the pointer: New terminal, Split right,
-  Rename, Move to space, Close.
+  Files, Rename, Move to space, Close.
   `shift+F10` opens the menu of whatever has the keyboard, as a right click there. A row's menu hides only its own
   section (Hide agents on an agent); a hidden section's Show is in every menu.
+- **Active folder.** The line below the tabs names the folder the shown terminal's program runs in, not the one it
+  was started in, and follows a `cd` within a few seconds. Split right opens there too. A space does not change with
+  it.
+- **Files.** The tree of that folder, in a window over hcGUI: a click on the folder below the tabs, Files in a tab's
+  menu, or `f` in the tab bar. Also for a terminal on another machine. Enter or a click opens a folder; on a file it
+  copies the full path to the clipboard of the Mac the window is on, and closes. Only names are read, one folder at a
+  time; no file is opened or changed.
 - **Split right.** A shell in a pane right of the shown terminal, started as that terminal's child: the agent
   there finds it in `hc ls` (its `parent`), reads it (`hc read`), types into it (`hc send`, `hc keys`) and gets
   no notes from it. One per terminal: the oldest; a second one is a tab. Shown only beside its terminal, never as a
@@ -255,12 +262,16 @@ Sidebar (`?` shows the full list, then what the status dots mean):
 | z | The shown terminal gets the whole window; `‹ back` on top brings the panes back |
 | r | Refresh now |
 
-Tab bar: left/right or h/l between tabs, enter or down to the terminal, `a` the shown terminal's menu, `?` for its
-keys. A tab dragged left or
+Tab bar: left/right or h/l between tabs, enter or down to the terminal, `a` the shown terminal's menu, `f` its
+files, `?` for its keys. A tab dragged left or
 right keeps its new place, in every window, per space or server; the agents list follows. "Sort by name" in a tab's
 menu goes back to the names' order. The line below the tabs
 shows the space, the herdr-core id, the subscription and the key hints for a few seconds each time a terminal is
-shown, and again after a click on the bar anywhere but a tab.
+shown, and again after a click on the bar anywhere but a tab or the folder.
+
+Files: up/down or j/k, page up/down, home/end or g/G and the wheel move; enter or a click opens and closes a folder,
+or copies a file's path and closes the window; right/left or l/h into a folder and back out; `c` copies the selected
+path, a folder's too; `.` shows or hides hidden files; `r` reads the open folders again; esc or `q` closes.
 
 Shown terminal: no tmux keys, so ctrl+b and every other key reach it. A drag selects and copies; shift+drag is
 Ghostty's own selection; the wheel scrolls back (`q` or esc ends it). ctrl+\ detaches.
@@ -337,9 +348,15 @@ folder's name.
   and no tool is taken away. Every program that may use the account's herdr-core can read or set it. It belongs to
   the terminal and ends with it. A subagent that starts fresh and a `claude -p` started by the agent do not get it; a fork has it with the conversation.
   Tried with Claude Code 2.1.358.
+- Files: at most 5,000 entries of one folder are listed. A name with a line break or another control character in it is
+  listed but never copied: pasted into a shell, the rest of it would run as a command. The same for a path that is not
+  valid text (UTF-8). A folder the account cannot read says so. A swipe to the side on a trackpad can scroll the list
+  up or down: macOS's Python takes it for the wheel.
+- Active folder: while herdr-core does not tell it (a program with admin rights, such as `top`), the last one it told,
+  else the folder the terminal was started in.
 - tmux sits between Ghostty and the terminal: Ghostty's scrollback and search see what tmux draws.
-- Not tried in Ghostty itself: drops, and the keychain warning with a really locked keychain. The tests use a
-  stand-in `hc`.
+- Not tried in Ghostty itself: drops, the files window and its copy, and the keychain warning with a really locked
+  keychain. The tests use a stand-in `hc`.
 
 ## Tests
 
@@ -347,7 +364,7 @@ folder's name.
 /usr/bin/python3 -m unittest discover -s tests
 ```
 
-Standard library only, under a minute. The real `hc` and Ghostty are never called; two tests start the real tmux
+Standard library only, under a minute. The real `hc` and Ghostty are never called; four tests start the real tmux
 and are skipped without it.
 
 ## Licence

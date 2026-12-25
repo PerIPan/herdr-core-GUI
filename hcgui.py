@@ -121,6 +121,7 @@ import json
 import locale
 import math
 import os
+import queue
 import re
 import select
 import shlex
@@ -191,13 +192,26 @@ HEAD_CLOSE = "×"
 HEAD_LOOK_MS = 150  # how often the header looks at HEAD_FILE and its "ask" again
 HEAD_MAX_ROWS = 8  # the header's rows at most while it asks Close's question
 HEAD_ASK_LINE = "close"  # a right click in the right pane (hcgui.tmux.conf): the header asks Close's question
+# The files window (owner, 25 Dec: "the folders tree from that active folder ... in a modal window and copy on the
+# clipboard the path of a file"): a tmux popup, FILES_SHARE of the window, that lists the folder the file FILES_FILE of
+# the window names (the tab bar writes it: {"machine", "folder"}).
+FILES_FILE = "files.json"
+FILES_SHARE = "80%"
+FILES_SLOW = 0.3  # seconds a folder may take before its line says "reading…"
+FILES_ASKS = 4  # folders read at the same time
+FOLDER_WAIT = 1.0  # seconds the tab bar waits for the folder a terminal is in now (folder_now)
+FILES_WHEEL = 3  # lines a turn of the wheel scrolls
+FILES_HINTS = ("enter opens a folder, copies a file's path  c copies any path  . hidden files  r read again  "
+               "esc closes", "enter open or copy path  c copy path  . hidden  esc close",
+               "enter open/copy  c copy  . hidden",
+               "enter open/copy  c copy", "c copy")  # the longest that fits is drawn on its last line
 HC_CLAUDE = "claude"  # hc's word for a Claude Code it started (`hc run claude`) before its first status report
 STATUS_ORDER = ("blocked", "error", "working", "done", "idle")
 # status -> colour pair (1 red, 2 green, 3 yellow, 4 blue); anything else is dim.
 STATUS_COLOR = {"blocked": 1, "error": 1, "working": 3, "done": 2, "idle": 4}
 ASCII_GLYPHS = {"›": ">", "‹": "<", "●": "*", "○": "o", "│": "|", "·": ".", "←": "<", "→": ">", "↑": "^", "↓": "v",
-                "…": "~", "─": "-", "⌘": "cmd+", "⇧": "shift+", "↵": "enter", "┌": "+", "┐": "+", "└": "+", "┘": "+",
-                "¹": "1", "²": "2", "³": "3"}
+                "…": "~", "─": "-", "▸": ">", "▾": "v", "⌘": "cmd+", "⇧": "shift+", "↵": "enter", "┌": "+", "┐": "+",
+                "└": "+", "┘": "+", "¹": "1", "²": "2", "³": "3"}
 HOME_ROOTS = ("Users", "home")
 SIDEBAR_STATES = ("open", "strip", "hidden")  # c steps through them in this order
 # Seconds without a live sidebar before the tab bar runs the engine itself: at a normal start both panes start
@@ -266,6 +280,7 @@ class Info:
     pane: str = ""  # its label "pane": RIGHT_PANE for a shell shown in the pane right of its parent's view
     created: int = 0  # when it started (hc's created_ms; 0: not known)
     role: str = ""  # its label "role": "agent:<name>" or the role in words (role.sh hands it to Claude Code)
+    folder: str = ""  # the folder the program in front runs in ("": hc does not tell; active_folder)
 
 
 @dataclass
@@ -411,15 +426,28 @@ def parse_info(raw: str, address: str) -> Info:
                 printable(account.strip()) if isinstance(account, str) else "", parse_foreground(data.get("foreground")),
                 pane.strip() if isinstance(pane, str) and pane.strip() == RIGHT_PANE else "",
                 created if isinstance(created, int) and not isinstance(created, bool) and created > 0 else 0,
-                printable(role.strip()) if isinstance(role, str) else "")
+                printable(role.strip()) if isinstance(role, str) else "", front_folder(data.get("foreground")))
+
+
+def front_folder(value: object) -> str:
+    """The folder the program in front runs in, from the "foreground" of `hc get`; "" when hc does not tell."""
+    cwd = value.get("cwd") if isinstance(value, dict) else None
+    return cwd if isinstance(cwd, str) else ""
 
 
 def parse_folder(raw: str) -> str:
-    """The folder the program in front runs in, from `hc get --json`; "" when hc does not tell."""
+    """front_folder of `hc get --json`'s whole answer."""
     data = json.loads(raw)
-    front = data.get("foreground") if isinstance(data, dict) else None
-    cwd = front.get("cwd") if isinstance(front, dict) else None
-    return cwd if isinstance(cwd, str) else ""
+    return front_folder(data.get("foreground") if isinstance(data, dict) else None)
+
+
+def active_folder(term: Term, infos: Mapping[str, Info]) -> str:
+    """The folder a terminal is active in (owner, 25 Dec: "the folder the tab is active in"): where its program in
+    front runs (Info.folder), so it follows a `cd`; the last one hc told while it tells none (a program run as root, a
+    pipeline whose first program has ended); the one it was started in (`hc ls`) while it never told one. Only for
+    what a tab shows and opens: spaces go by the folder a terminal was started in (cwd_space)."""
+    info = infos.get(term.address)
+    return (info.folder if info is not None else "") or term.cwd
 
 
 def with_foreground(terms: Sequence[Term], infos: Mapping[str, Info]) -> List[Term]:
@@ -979,6 +1007,18 @@ ROLES_SCRIPT = ('[ -r "$HOME/.local/share/hcgui/role.sh" ] && '
                 'while case $at in /?*) [ "$at" != "$HOME" ];; *) false;; esac do list "$at/.claude"; '
                 'at=$(dirname "$at"); done; for c in "$HOME"/.claude "$HOME"/.claude-*; do list "$c"; done; exit 0')
 ROLES_TIMEOUT = 10.0  # seconds the sidebar waits for them
+# What is in one folder ($1), for the files window (FilesWindow): each entry as "d" (a folder, also behind a link) or
+# "f", its name as it is on disk, and a NUL (a name may hold anything else, a line break too); hidden ones too, never
+# "." and "..". One folder at a time: a project can hold 300,000 files. Past FILES_MAX entries: "m", and no more. Exit
+# 3: no such folder; 4: it cannot be read (ls: macOS can refuse a folder whose permissions look fine; -f, no sorting,
+# is not in BusyBox's ls).
+FILES_MAX = 5000
+FILES_SCRIPT = ('cd -- "$1" 2>/dev/null || { [ -d "$1" ] && exit 4; exit 3; }; '
+                'ls -f >/dev/null 2>&1 || ls >/dev/null 2>&1 || exit 4; '
+                'n=0; for f in * .[!.]* ..?*; do if [ -d "$f" ]; then k=d; elif [ -e "$f" ] || [ -L "$f" ]; then k=f; '
+                f'else continue; fi; n=$((n + 1)); [ "$n" -le {FILES_MAX} ] || {{ printf "m\\0"; break; }}; '
+                'printf "%s%s\\0" "$k" "$f"; done; exit 0')
+FILES_ERRORS = {3: "not there any more", 4: "cannot be read"}
 ROLE_AGENT = "agent:"  # a role that is the name of an agent file
 ROLE_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}")  # what role.sh takes as a name
 ROLE_MAX = 500  # characters of a role in one's own words
@@ -993,6 +1033,103 @@ def parse_roles(raw: str) -> Tuple[List[str], bool]:
     lines = out.splitlines()
     names = {line[5:] for line in lines if line.startswith("role ") and ROLE_NAME.fullmatch(line[5:])}
     return sorted(names, key=lambda n: (n.lower(), n)), "hook" in lines
+
+
+def files_args(machine: str, folder: str) -> List[str]:
+    """`hc exec` arguments that list `folder` on `machine` (FILES_SCRIPT); the folder is an argument of the script,
+    never part of it."""
+    return [*exec_args(machine, FILES_SCRIPT), "files", folder]
+
+
+def parse_files(raw: str) -> Tuple[List[Tuple[str, bool]], bool]:
+    """([(name, is it a folder)], were some left out?) from FILES_SCRIPT's answer (`hc exec --json`). A folder that
+    is not there or cannot be read, junk and a timeout raise ValueError with the words the files window shows."""
+    code, out, _, timed_out = exec_result(raw)
+    if timed_out or code != 0:
+        raise ValueError(FILES_ERRORS.get(code or 0, "could not be listed"))
+    *entries, rest = out.split("\0")  # `rest`: "", or the start of a name where hc cut the answer
+    return [(e[1:], e[0] == "d") for e in entries if len(e) > 1 and e[0] in "df"], bool(rest) or "m" in entries
+
+
+@dataclass(frozen=True)
+class FileRow:
+    """One line of the files window's tree. `note`: what is said after an open folder's name (FileTree.note)."""
+
+    path: str
+    name: str
+    depth: int
+    folder: bool
+    open: bool = False
+    note: str = ""
+
+    @property
+    def text(self) -> str:
+        """The line as drawn, without its note: folders with their arrow and a "/"."""
+        mark = ("▾ " if self.open else "▸ ") if self.folder else "  "
+        return "  " * self.depth + mark + printable(self.name) + ("/" if self.folder else "")
+
+
+class FileTree:
+    """The folders read so far below `root`, and which are open (pure: FilesWindow reads and draws them). `hidden`:
+    names that start with a dot are shown."""
+
+    def __init__(self, root: str) -> None:
+        self.root = root.rstrip("/") or "/"
+        self.open: Set[str] = set()
+        self.hidden = False
+        self.listed: Dict[str, Tuple[List[Tuple[str, bool]], bool]] = {}  # folder -> parse_files's answer, sorted
+        self.errors: Dict[str, str] = {}
+
+    def put(self, folder: str, entries: Sequence[Tuple[str, bool]], more: bool) -> None:
+        """What `folder` holds: folders first, then by name as the tabs are (natural)."""
+        self.listed[folder] = (sorted(entries, key=lambda e: (not e[1], natural(e[0]), e[0])), more)
+        self.errors.pop(folder, None)
+
+    def failed(self, folder: str, why: str) -> None:
+        self.listed.pop(folder, None)
+        self.errors[folder] = why
+
+    def shut(self, folder: str) -> None:
+        """Close a folder and those open below it."""
+        self.open = {f for f in self.open if f != folder and not f.startswith(folder + "/")}
+
+    def inside(self, folder: str) -> List[Tuple[str, bool]]:
+        """What is shown of `folder`; [] while it is not read."""
+        entries = self.listed.get(folder, ([], False))[0]
+        return [e for e in entries if self.hidden or not e[0].startswith(".")]
+
+    def note(self, folder: str) -> str:
+        """What an open folder's line says besides its entries: why there are none, or that some are left out."""
+        if folder in self.errors:
+            return self.errors[folder]
+        if folder not in self.listed:
+            return ""
+        entries, more = self.listed[folder]
+        if more:
+            return f"only the first {min(FILES_MAX, len(entries))} are listed"
+        return "" if self.inside(folder) else ("only hidden files" if entries else "empty")
+
+    def rows(self) -> List[FileRow]:
+        """The lines, top to bottom (the root itself has none: it is the window's title)."""
+        out: List[FileRow] = []
+
+        def add(folder: str, depth: int) -> None:
+            for name, is_folder in self.inside(folder):
+                path = folder.rstrip("/") + "/" + name
+                is_open = is_folder and path in self.open
+                out.append(FileRow(path, name, depth, is_folder, is_open, self.note(path) if is_open else ""))
+                if is_open:
+                    add(path, depth + 1)
+
+        add(self.root, 0)
+        return out
+
+
+def copyable(path: str) -> bool:
+    """May this path go to the clipboard? Not with a line break or another control character in it (pasted into a
+    shell, the rest of the name would run as a command), nor with one that could not be read (the copy would name no
+    file)."""
+    return not any(unicodedata.category(c) in ("Cc", "Zl", "Zp", "Cs") or c == "\ufffd" for c in path)
 
 
 def role_agent(role: str) -> str:
@@ -2463,8 +2600,8 @@ def tab_hint(room: int, alone: bool = False) -> str:
 
 def tab_keys(alone: bool = False) -> str:
     """The tab bar's "?": all of its keys in one notice line (its hint line drops some when the pane is narrow)."""
-    keys = ("←→ h l switch · enter ↓ focus · a, ⇧F10 or right click: menu (←→ enter) · z zoom (a click on the top "
-            "line ends it)")
+    keys = ("←→ h l switch · enter ↓ focus · a, ⇧F10 or right click: menu (←→ enter) · f files · z zoom (a click on "
+            "the top line ends it)")
     return "keys: " + ("c o sidebar · " if alone else "") + keys
 
 
@@ -2512,6 +2649,19 @@ def tab_info(tab: Mapping[str, object], room: int = 200, with_id: bool = False) 
         head_room = room - text_width(address) - 3
         return f"{clip(head, head_room)} · {address}" if head and head_room >= 2 else clip(address, room)
     return line
+
+
+def folder_span(line: str, tab: Mapping[str, object]) -> Optional[Tuple[int, int]]:
+    """Where the folder is in the line about the shown terminal (tab_info, info_row) as drawn: (its first screen
+    column, the one after its last), None when it is not in it. A click there opens the files window. tab_info may
+    have cut its start ("…")."""
+    folder = short_folder(str(tab.get("cwd") or ""))
+    for shown in [folder] + ["…" + folder[i:] for i in range(1, len(folder))]:
+        at = f" · {line} · ".find(f" · {shown} · ") if shown else -1
+        if at >= 0:
+            start = text_width(line[:at])
+            return (start, start + text_width(shown))
+    return None
 
 
 ROLE_BESIDE_HINTS = 40  # columns " · role: …" gets beside the folder and the key hints; more where there is room
@@ -2590,12 +2740,12 @@ DELETE_NO = "cancelled: nothing ended"  # d's question went unanswered (any othe
 
 def tab_menu_entries(kind: str, ordered: bool = False, right: bool = False) -> List[Entry]:
     """The menu of a tab (and of the shown terminal, a right click in the view): New terminal (in the tab bar's space
-    or server), "Split right" (`right`: the tab has no right pane yet, RIGHT_PANE), Rename, Move to space
-    (only in a space), Close, and "Sort by name" while the tabs were dragged into an order of their own
-    (`ordered`). Clicks pick; the keys are the sidebar's for the same actions, kept only to match its entries (the
-    tab menu takes no keys). The right pane's shell has no menu: its header asks Close (RightHead)."""
+    or server), "Split right" (`right`: the tab has no right pane yet, RIGHT_PANE), Files (the files window of its
+    folder), Rename, Move to space (only in a space), Close, and "Sort by name" while the tabs were dragged into an
+    order of their own (`ordered`). Clicks pick; the keys are the sidebar's for the same actions, kept only to match
+    its entries (the tab menu takes no keys). The right pane's shell has no menu: its header asks Close (RightHead)."""
     entries = [Entry("new", "New terminal", "n")] + ([Entry("right", "Split right", "")] if right else [])
-    entries.append(Entry("rename", "Rename", "e"))
+    entries += [Entry("files", "Files", "f"), Entry("rename", "Rename", "e")]
     if kind == "space":
         entries.append(Entry("move", "Move to space", "m"))
     return entries + [Entry("close", "Close", "d")] + ([Entry("sort", "Sort by name", "")] if ordered else [])
@@ -3106,6 +3256,7 @@ def make_snapshot(group: Group, now: float, servers: Optional[Mapping[str, str]]
     name), known also while the servers are hidden: the tab bar builds the window title from it. "shown" and
     "shown_title": the terminal shown when this was written and its window title (the engine's own).
 
+    A tab's "cwd" is the folder it is active in (active_folder); the group's own "cwd" is where a new shell starts.
     For the tab menu: a tab's "own" is its name without a rename (a rename to it removes the rename), its "ends"
     the child terminals that end with it ([address, shown name, program], from `everything` and `infos`, see
     ending); "names" is the shown name of every listed terminal (`everything`), so a rename can refuse a taken one."""
@@ -3138,7 +3289,8 @@ def make_snapshot(group: Group, now: float, servers: Optional[Mapping[str, str]]
         return usage_shown(label_of(t), names) if several and label_of(t) else ""
 
     def tab(t: Term) -> dict:
-        out = {"address": t.address, "label": t.shown, "status": t.status, "agent": t.agent, "cwd": t.cwd,
+        out = {"address": t.address, "label": t.shown, "status": t.status, "agent": t.agent,
+               "cwd": active_folder(t, infos), "start": t.cwd,
                "server": servers.get(t.machine, t.machine), "mark": t.mark, "own": t.label, "ends": ends(t),
                "account": account_of(t)}
         if t.agent == CLAUDE_AGENT and t.address in infos and infos[t.address].role:
@@ -3895,6 +4047,22 @@ def open_head_pane(right: str, win: Path, base: Path, env: Sequence[Tuple[str, s
     return new
 
 
+def files_popup(title: str, win: Path, base: Path,
+                env: Sequence[Tuple[str, str]]) -> Optional["subprocess.Popen[bytes]"]:
+    """The files window: a tmux popup over the middle of the window, running `hcgui.py files` (run_files), with `title`
+    on its border. tmux's command runs until the popup closes, so it is started and not waited for (TabBar.watch_files);
+    its exit code is the program's. None when tmux is off or cannot run."""
+    if not tmux_enabled():
+        return None
+    try:
+        return subprocess.Popen(
+            [tmux_program(), "display-popup", "-E", "-w", FILES_SHARE, "-h", FILES_SHARE,
+             "-T", f" {tmux_text(title)} ", pane_command("files", win, base, env)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+
+
 def autosize_enabled() -> bool:
     """Do the sidebar and the tab bar size their panes? In tmux, unless HCGUI_AUTOSIZE=0."""
     return os.environ.get("HCGUI_AUTOSIZE", "1") != "0" and tmux_enabled()
@@ -4004,6 +4172,17 @@ def mouse_buttons(right: bool) -> int:
 # REPORT_MOUSE_POSITION (tried in a pseudo terminal). Mode 1003 (every move, no button) is never asked for: ncurses 6.0 reads its SGR
 # code 35 as a release.
 DRAG_REPORTS_ON, DRAG_REPORTS_OFF = b"\x1b[?1002h", b"\x1b[?1002l"
+
+
+def forget_press(scr: "curses.window") -> None:
+    """For the tab bar, once a tmux popup or menu took the release of a press here: curses believes the button is still
+    held and takes the next press for a move, so the next click did nothing (review, 25 Dec). Setting the mask again
+    clears that; a release that does come then has no name (read_mouse_event: None)."""
+    try:
+        curses.mousemask(mouse_buttons(True) | curses.REPORT_MOUSE_POSITION)
+    except curses.error:
+        return
+    report_drags(scr, True)  # the mask turned the moves off
 
 
 def report_drags(scr: "curses.window", on: bool, fd: int = 1) -> None:
@@ -4300,10 +4479,10 @@ class Engine:
     def refresh_once(self, full: bool = False, also: Sequence[str] = ()) -> None:
         """`hc ls`, `hc machine ls`, then `hc get` for the home machine's terminals, and on other machines for the
         Claude Code terminals (their label "account") and the shells (Claude Code typed there: with_foreground),
-        that are new (all of them when `full` or every INFO_SECONDS, plus `also`). A failed get keeps what was
-        known; a new terminal then stays on
-        the folder rules until the next full round. A failed machine list keeps the last one, without a word: the
-        terminals are what matters."""
+        that are new (all of them when `full` or every INFO_SECONDS, plus `also`). The shown terminal, whatever runs
+        there, and the shell right of it are asked every time: the line below the tabs follows a `cd` there
+        (active_folder). A failed get keeps what was known; a new terminal then stays on the folder rules until the
+        next full round. A failed machine list keeps the last one, without a word: the terminals are what matters."""
         with self.refreshing:
             try:
                 terms: Optional[List[Term]] = parse(run_hc("ls", "--json"))
@@ -4322,19 +4501,24 @@ class Engine:
                 home = home_machine(terms, self.first(machines))
                 # the home machine's terminals (space, parent, account, the program in front), and anywhere else
                 # Claude Code (its account) and the shells (the program in front)
-                wanted = [t.address for t in terms
-                          if t.machine == home or t.agent == CLAUDE_AGENT or t.agent in PLAIN_PROGRAMS]
+                shown = current_target(self.win)
+                in_view = {shown} | {a for a, i in infos.items()
+                                     if shown and i.pane == RIGHT_PANE and i.parent == shown}
+                wanted = [t.address for t in terms if t.machine == home or t.agent == CLAUDE_AGENT
+                          or t.agent in PLAIN_PROGRAMS or t.address in in_view]
                 now = time.monotonic()
                 full = full or now - self.info_time >= INFO_SECONDS
-                fetch = [a for a in wanted if (full or a not in infos or a in also) and machine_of(a) not in silent]
+                fetch = [a for a in wanted if (full or a not in infos or a in also or a in in_view)
+                         and machine_of(a) not in silent]
                 for address, info in fetch_infos(fetch).items():
-                    info = info if info is not None else infos.get(address, Info())
-                    # off the home machine only the account, the role and the program in front count: no space, and
-                    # ending() keeps to known parents; a shell of the right pane keeps its parent (its tab)
+                    old = infos.get(address, Info())
+                    info = old if info is None else info if info.folder else replace(info, folder=old.folder)
+                    # off the home machine only the account, the role, the program in front and its folder count: no
+                    # space, and ending() keeps to known parents; a shell of the right pane keeps its parent (its tab)
                     infos[address] = info if machine_of(address) == home else Info(
                         account=info.account, foreground=info.foreground, pane=info.pane,
                         parent=info.parent if info.pane else "", dies=info.dies,
-                        created=info.created if info.pane else 0, role=info.role)
+                        created=info.created if info.pane else 0, role=info.role, folder=info.folder)
                 infos = {a: infos[a] for a in wanted if a in infos}
                 if full:
                     self.info_time = now
@@ -6265,6 +6449,8 @@ class TabBar:
         self.right_since = 0.0  # when right_focus was set (it is given up after RIGHT_WAIT)
         self.right_width = 0  # the right pane's width when it last closed (a drag is kept), 0: RIGHT_SHARE
         self.right_head: Optional[str] = None  # the text last written to HEAD_FILE
+        self.files: Optional["subprocess.Popen[bytes]"] = None  # the files window while it is open (files_popup)
+        self.folder_at: Optional[Tuple[int, int, int]] = None  # the folder as last drawn: row, first column, end
 
     def draw(self, snap: Optional[dict], shown: str) -> None:
         s = self.s
@@ -6272,7 +6458,7 @@ class TabBar:
         height, width = s.size()
         notice = self.notice.current()
         lead = 1 if self.alone else 0  # the column of "›"
-        self.layout = None
+        self.layout = self.folder_at = None
         if snap is None:
             if lead:
                 self.layout = TabLayout([Seg(0, 0, "›", "open")], 1)
@@ -6323,6 +6509,8 @@ class TabBar:
                 left, hint = info_row(str(snap.get("title") or snap.get("name") or ""),
                                       tabs[active] if active >= 0 else None, width - 3 - lead, hints, self.alone)
                 s.put(hint_row, 1 + lead, left, curses.A_DIM)
+                span = folder_span(left, tabs[active]) if active >= 0 else None
+                self.folder_at = (hint_row, 1 + lead + span[0], 1 + lead + span[1]) if span else None
                 if hint:
                     s.put(hint_row, width - 2 - len(glyph(hint)), hint, curses.A_DIM)
         s.scr.refresh()
@@ -6380,6 +6568,7 @@ class TabBar:
             args = menu_popup_args(self.menu, at[0], at[1])
             if args and tmux(*args) is not None:
                 self.menu = None  # a choice comes as a "pick" line (run_pick)
+                forget_press(self.s.scr)  # tmux's menu takes the release: every second right click did nothing
                 return True
         return False
 
@@ -6483,6 +6672,9 @@ class TabBar:
             return
         if entry.action == "right":
             self.open_right(snap, menu.address, tab)
+            return
+        if entry.action == "files":
+            self.open_files(tab)
             return
         if entry.action == "sort":  # the dragged order goes: by name again, in every window
             try:
@@ -6662,10 +6854,16 @@ class TabBar:
             self.notice.say("a right pane is there or starting", bad=False)  # a second pick before it is listed
             focus_view(self.win)
             return
+        folder, start = self.folder_now(tab), str(tab.get("start") or "")
         if address != current_target(self.win):
             show(address, self.win, tab_title(snap, address))
         try:
-            child = new_right_shell(address, str(tab.get("cwd") or ""), self.win)
+            try:
+                child = new_right_shell(address, folder, self.win)
+            except subprocess.CalledProcessError as exc:
+                if error_kind(exc) != "spawn_failed" or folder == start:
+                    raise
+                child = new_right_shell(address, start, self.win)  # that folder has been removed: where it started
         except Exception as exc:  # noqa: BLE001
             self.notice.say("new: " + describe_error(exc))
             focus_view(self.win)
@@ -6673,6 +6871,50 @@ class TabBar:
         self.right_focus, self.right_since = child, time.monotonic()
         self.right_look = 0.0
         focus_view(self.win)
+
+    def folder_now(self, tab: Mapping[str, object]) -> str:
+        """The folder the terminal of `tab` is active in, asked for now: the engine asks for a tab that is not shown
+        only every INFO_SECONDS, on another machine not for all of them, so one shown a moment ago may have an old
+        one too. The folder known when there is no answer within FOLDER_WAIT: nothing else happens here meanwhile."""
+        address, known = str(tab.get("address") or ""), str(tab.get("cwd") or "")
+        if not address:
+            return known
+        try:
+            return parse_folder(run_hc("get", address, "--json", timeout=FOLDER_WAIT)) or known
+        except Exception:  # noqa: BLE001 - no answer: the folder known
+            return known
+
+    def open_files(self, tab: Mapping[str, object]) -> None:
+        """The files window (files_popup) for the folder the terminal of `tab` is active in, on its machine: a click on
+        the folder below the tabs, "Files" in a tab's menu, or f. One at a time. The view gets the keyboard first, so
+        it has it once the window closes."""
+        focus_view(self.win)
+        if self.files is not None:
+            return
+        machine, folder = machine_of(str(tab.get("address") or "")), self.folder_now(tab)
+        if not folder.startswith("/"):
+            self.notice.say("files: the folder of this terminal is not known")
+            return
+        title = short_folder(folder) + (f" · {tab.get('server') or machine}" if machine != LOCAL else "")
+        try:
+            write_atomic(self.win / FILES_FILE, json.dumps({"machine": machine, "folder": folder}) + "\n")
+        except OSError as exc:
+            self.notice.say("files: " + describe_error(exc))
+            return
+        self.files = files_popup(title, self.win, BASE, hcgui_env(os.environ))
+        if self.files is None:
+            self.notice.say("files: could not open the window")
+
+    def watch_files(self) -> None:
+        """The files window has closed: another may open. Its program's failure (error.log), or a window too small for
+        tmux's popup, is said."""
+        code = self.files.poll() if self.files is not None else None
+        if code is None:
+            return
+        self.files = None
+        forget_press(self.s.scr)  # the click that opened it was let go over it
+        if code != 0:
+            self.notice.say("files: could not open the window")
 
     def sync_right(self, snap: Optional[dict], shown: str, now: float) -> None:
         """The right pane follows the shown tab: its shell (right_of) shown there, the pane made when missing, and
@@ -6779,6 +7021,12 @@ class TabBar:
                 self.open_sidebar(time.monotonic())
         elif key == ord(HELP_KEY):
             self.notice.say(tab_keys(self.alone), bad=False)
+        elif key in (ord("f"), ord("F")):
+            tab = tab_of(snap, shown)
+            if tab is not None:
+                self.open_files(tab)
+            else:
+                self.notice.say("nothing shown", bad=False)
         elif key in (ord(MENU_KEY), ord(MENU_KEY.upper()), MENU_FKEY):  # the shown tab's menu, picked with ←→
             if snap is not None and tab_of(snap, shown) is not None:
                 self.open_tab_menu(snap, shown, keys=True)
@@ -6801,10 +7049,15 @@ class TabBar:
             elif snap is not None and hit and hit[0] == "plus":
                 self.plus(snap)
                 focus_view(self.win)
+            elif self.folder_at is not None and click[1] == self.folder_at[0] \
+                    and self.folder_at[1] <= click[0] < self.folder_at[2] and tab_of(snap, shown) is not None:
+                if time.monotonic() >= self.mouse_quiet:
+                    self.open_files(tab_of(snap, shown) or {})
             elif click[2] == 1 and not hit and time.monotonic() >= self.mouse_quiet:
                 # a left click on the bar off the tabs: the key hints (not the second press of a double click whose
                 # first ran a menu entry, closed the menu or cancelled a question: tmux sends it here without
-                # taking the keyboard back from the view)
+                # taking the keyboard back from the view). The line moves: its own second press may be on the folder
+                self.mouse_quiet = time.monotonic() + MOUSE_QUIET
                 self.show_hints()
 
     def show_hints(self) -> None:
@@ -7011,6 +7264,7 @@ class TabBar:
                 shown = current_target(self.win)
                 self.check_ask(snap, shown)
                 self.sync_right(snap, shown, now)
+                self.watch_files()
                 self.note_shown(shown, now)
                 self.draw(snap, shown)
                 self.pane_title.send(tabs_title(snap, shown))  # after the refresh: curses has written all it holds
@@ -8046,6 +8300,281 @@ def run_head() -> int:
     return 0
 
 
+class FilesWindow:
+    """The files window: the tree of `folder` on `machine`, one folder read at a time (files_args) when it is opened,
+    each in a thread, so a machine that does not answer never holds the keys. Enter or a click opens and closes a
+    folder; on a file it copies the full path and closes the window (`done`); c copies any path. The path goes to
+    tmux and, with load-buffer -w, from there to the terminal app's clipboard (OSC 52), so also to a laptop's when the
+    window runs elsewhere. A click acts when the button is let go on the row it was pressed on: the window would be
+    gone before the release, which then went to the pane below. For the same reason a click that copies closes the
+    window only MOUSE_QUIET later (`leave_at`): a double click's second click would show another terminal."""
+
+    def __init__(self, scr: "curses.window", machine: str, folder: str, win: Path = WINDOW,
+                 runner: Runner = None) -> None:
+        self.s = Screen(scr)
+        self.machine, self.win, self.runner = machine, win, runner
+        self.tree = FileTree(folder)
+        self.at = ""  # the selected row's path
+        self.index = 0  # and where it was, for when that path has gone
+        self.top = 0  # the first row drawn
+        self.notice = Notice()
+        self.done = False
+        self.leave_at = 0.0  # after a click that copied: when the window closes
+        self.held: Optional[str] = ""  # the path the left button was pressed on; None: a row curses did not tell
+        self.down = False  # a button was pressed and its release not seen
+        self.clicked = (-1, 0.0)  # the screen row just clicked: a double click's second click does nothing, until then
+        self.quiet = time.monotonic() + MOUSE_QUIET  # the second press of the double click that opened the window
+        self.asked: Dict[str, float] = {}  # folders being read: since when
+        self.answers: "queue.SimpleQueue[Tuple[str, List[Tuple[str, bool]], bool, str]]" = queue.SimpleQueue()
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=FILES_ASKS)
+        self.ask(self.tree.root)
+
+    # reading ---------------------------------------------------------------------------------------------------
+    def ask(self, folder: str) -> None:
+        if folder not in self.asked:
+            self.asked[folder] = time.monotonic()
+            self.pool.submit(self.read, folder)
+
+    def read(self, folder: str) -> None:
+        """In a thread: what `folder` holds, or why it could not be read, to `answers`."""
+        try:
+            entries, more = parse_files((self.runner or run_hc)(*files_args(self.machine, folder),
+                                                                timeout=EXEC_TIMEOUT + 10.0))
+            self.answers.put((folder, entries, more, ""))
+        except Exception as exc:  # noqa: BLE001 - said on the folder's line
+            why = describe_error(exc) or "could not be listed"
+            self.answers.put((folder, [], False, "its name cannot be read as text" if "\ufffd" in folder else why))
+
+    def take(self) -> bool:
+        """The answers that came in, into the tree; was there one?"""
+        came = False
+        while True:
+            try:
+                folder, entries, more, error = self.answers.get_nowait()
+            except queue.Empty:
+                return came
+            came = True
+            self.asked.pop(folder, None)
+            if error:
+                self.tree.failed(folder, error)
+            else:
+                self.tree.put(folder, entries, more)
+                if more and folder == self.tree.root:  # it has no line of its own to say it on
+                    self.notice.say(self.tree.note(folder), bad=False)
+
+    # drawing ---------------------------------------------------------------------------------------------------
+    def room(self) -> int:
+        """The rows the tree has: all but the last, which has the keys."""
+        height = self.s.size()[0]
+        return height - 1 if height > 1 else height
+
+    def rows(self) -> List[FileRow]:
+        """The tree's lines, with the selected one still among them. Two names that are no text can read the same: the
+        one at the selected place counts, not the first."""
+        rows = self.tree.rows()
+        if not (self.index < len(rows) and rows[self.index].path == self.at):
+            self.select(rows, next((i for i, r in enumerate(rows) if r.path == self.at), self.index))
+        return rows
+
+    def select(self, rows: Sequence[FileRow], index: int) -> None:
+        self.index = max(0, min(len(rows) - 1, index))
+        self.at = rows[self.index].path if rows else ""
+
+    def slow(self, folder: str) -> bool:
+        """Is `folder` being read, for long enough to say so?"""
+        since = self.asked.get(folder)
+        return since is not None and folder not in self.tree.listed and time.monotonic() - since >= FILES_SLOW
+
+    def draw(self) -> None:
+        s, rows, room = self.s, self.rows(), self.room()
+        s.scr.erase()
+        height, width = s.size()
+        self.top = max(self.index - room + 1, min(self.top, self.index, max(0, len(rows) - room)), 0)
+        for y, row in enumerate(rows[self.top:self.top + room]):
+            attr = curses.A_REVERSE if self.top + y == self.index else 0
+            note = "reading…" if row.open and self.slow(row.path) else row.note
+            text = clip(row.text, max(1, width - 1 - (text_width(note) + 2 if note else 0)))
+            if attr:
+                s.fill(y, attr)
+            s.put(y, 0, text, attr)
+            s.put(y, text_width(text) + 2, note, attr | curses.A_DIM)
+        if room > 0 and not rows:
+            s.put(0, 1, "reading…" if self.slow(self.tree.root) else self.tree.note(self.tree.root), curses.A_DIM)
+        if height > 1:
+            notice = self.notice.current()
+            hint = next((h for h in FILES_HINTS if len(h) <= width - 2), "")
+            s.put(height - 1, 1, clip(notice, max(1, width - 2)) if notice else hint,
+                  curses.color_pair(1) if notice and self.notice.bad else curses.A_DIM)
+        s.scr.refresh()
+
+    # keys and clicks -------------------------------------------------------------------------------------------
+    def toggle(self, row: FileRow) -> None:
+        """Open or close a folder; opened, it is read (again)."""
+        if row.open:
+            self.tree.shut(row.path)
+        else:
+            self.tree.open.add(row.path)
+            self.ask(row.path)
+
+    def copy(self, row: FileRow) -> None:
+        """The row's full path to the clipboard, and the window closes; the tab bar says so."""
+        if not copyable(row.path):
+            self.notice.say("not copied: the name has a line break or another character that is no text")
+        elif tmux("load-buffer", "-w", "-", input=row.path) is None:
+            self.notice.say("could not copy the path")
+        else:
+            ask_notice("path copied: " + row.name, self.win, bad=False)
+            self.notice.say("path copied", bad=False)
+            self.done = True
+
+    def enter(self, row: FileRow) -> None:
+        if row.folder:
+            self.toggle(row)
+        else:
+            self.copy(row)
+
+    def on_key(self, key: int) -> None:
+        """One key or mouse event. A paste (a dropped file) is no key: its letters would copy or close. Nor is a key
+        curses has no name for (shift+enter, option+↓): an esc with more behind it, dropped whole; esc alone closes."""
+        if key == curses.KEY_RESIZE:
+            return
+        if key == curses.KEY_MOUSE:
+            if self.leave_at:
+                read_mouse_event()
+            else:
+                self.mouse()
+            return
+        if self.leave_at:  # pasted at once: the terminal's (a key is not: enter would send a draft there)
+            pasted = read_paste(self.s.scr) if key == 27 else None
+            if pasted is not None:
+                paste_to_view(pasted, self.win)
+            self.done = True
+            return
+        if key == 27:
+            self.done = read_paste(self.s.scr) is None and not [k for k in drain_keys(self.s.scr) if k != 27]
+            return
+        self.notice.clear()
+        rows = self.rows()
+        page = max(1, self.room() - 1)
+        moves = {curses.KEY_DOWN: 1, ord("j"): 1, curses.KEY_UP: -1, ord("k"): -1, curses.KEY_NPAGE: page,
+                 curses.KEY_PPAGE: -page, curses.KEY_HOME: -len(rows), ord("g"): -len(rows),
+                 curses.KEY_END: len(rows), ord("G"): len(rows)}
+        if key == ord("q"):
+            self.done = True
+        elif key == ord("."):
+            self.tree.hidden = not self.tree.hidden
+        elif key == ord("r"):
+            for folder in [self.tree.root] + [r.path for r in rows if r.open]:
+                self.ask(folder)
+        elif key in moves:
+            self.select(rows, self.index + moves[key])
+        elif rows:
+            self.row_key(key, rows)
+
+    def row_key(self, key: int, rows: Sequence[FileRow]) -> None:
+        """A key for the selected row: enter, c, → (l) opens a folder and then goes into it, ← (h) closes it, or
+        goes to the folder a row is in."""
+        row = rows[self.index]
+        if key in (curses.KEY_ENTER, 10, 13):
+            self.enter(row)
+        elif key == ord("c"):
+            self.copy(row)
+        elif key in (curses.KEY_RIGHT, ord("l")) and row.folder:
+            if not row.open:
+                self.toggle(row)
+            elif self.index + 1 < len(rows) and rows[self.index + 1].depth > row.depth:
+                self.select(rows, self.index + 1)
+        elif key in (curses.KEY_LEFT, ord("h")):
+            if row.open:
+                self.toggle(row)
+            else:
+                above = [i for i in range(self.index) if rows[i].depth < row.depth]
+                self.select(rows, above[-1] if above else self.index)
+
+    def mouse(self) -> None:
+        """One mouse event. macOS's curses has no name for the wheel turned down: an event it cannot give. Nor for a
+        press after one that was let go outside the window: it never saw that release and takes the press for a move.
+        So the first such event after a press without a release (`down`) may be a press, on a row it does not tell
+        (`held` None): it scrolls nothing, and a release right after it is a click where it happens."""
+        try:
+            _, _, y, _, buttons = curses.getmouse()
+        except curses.error:
+            if self.down:
+                self.down, self.held = False, None
+            else:
+                self.held = ""
+                self.wheel(FILES_WHEEL)
+            return
+        if buttons & (curses.BUTTON1_PRESSED | curses.BUTTON2_PRESSED | curses.BUTTON3_PRESSED):
+            self.down = True
+        elif buttons & (curses.BUTTON1_RELEASED | curses.BUTTON2_RELEASED | curses.BUTTON3_RELEASED):
+            self.down = False
+        if buttons & curses.BUTTON4_PRESSED:
+            self.wheel(-FILES_WHEEL)
+        elif buttons & getattr(curses, "BUTTON5_PRESSED", 0):
+            self.wheel(FILES_WHEEL)
+        elif buttons & (curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED):
+            rows, now = self.rows(), time.monotonic()
+            row = rows[self.top + y] if 0 <= y < self.room() and self.top + y < len(rows) else None
+            path = row.path if row is not None else ""
+            if buttons & curses.BUTTON1_PRESSED:
+                again = y == self.clicked[0] and now < self.clicked[1]
+                self.held = path if now >= self.quiet and not again else ""
+                if self.held:
+                    self.select(rows, self.top + y)
+                return
+            held, self.held = self.held, ""
+            if row is not None and held in (path, None):
+                self.select(rows, self.top + y)
+                self.notice.clear()
+                self.clicked = (y, now + MOUSE_QUIET)
+                self.enter(row)
+                if self.done:
+                    self.done, self.leave_at = False, now + MOUSE_QUIET
+
+    def wheel(self, lines: int) -> None:
+        """Scroll; the selected row stays on screen."""
+        rows, room = self.rows(), max(1, self.room())
+        self.top = max(0, min(self.top + lines, len(rows) - room))
+        self.select(rows, max(self.top, min(self.index, self.top + room - 1)))
+
+    def run(self) -> None:
+        setup_curses(self.s.scr)
+        # every button and the wheel: only the wheel turned down may be an event without a name (mouse)
+        curses.mousemask(mouse_buttons(True) | curses.BUTTON2_PRESSED | curses.BUTTON2_RELEASED | curses.BUTTON4_PRESSED
+                         | getattr(curses, "BUTTON5_PRESSED", 0))
+        self.s.scr.refresh()
+        bracketed_paste(True)
+        try:
+            self.draw()
+            while not self.done and not (self.leave_at and time.monotonic() >= self.leave_at):
+                key = self.s.scr.getch()  # at most LOOP_WAIT_MS
+                if key == -1 and terminal_gone():
+                    return
+                if key != -1:
+                    self.on_key(key)
+                if self.take() or key != -1 or self.asked or self.notice.text:
+                    self.draw()
+        finally:
+            bracketed_paste(False)
+
+
+def run_files() -> int:
+    """`hcgui.py files`: the files window (FilesWindow) for the folder the tab bar wrote to FILES_FILE."""
+    setup_locale()
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        asked = json.loads(read_text(WINDOW / FILES_FILE))
+        machine, folder = str(asked["machine"]), str(asked["folder"])
+        curses.wrapper(lambda scr: FilesWindow(scr, machine, folder).run())
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        log_error("files")
+        raise
+    return 0
+
+
 ERROR_LOG_MAX = 256 * 1024  # bytes of error.log kept: past that it starts again
 _last_error = [""]
 
@@ -8072,8 +8601,10 @@ def main(argv: Sequence[str]) -> int:
         return relay_view()
     if len(argv) == 2 and argv[1] == "head":
         return run_head()
+    if len(argv) == 2 and argv[1] == "files":
+        return run_files()
     if len(argv) != 2 or argv[1] not in ("sidebar", "tabs"):
-        print("usage: hcgui.py sidebar|tabs|view|head", file=sys.stderr)
+        print("usage: hcgui.py sidebar|tabs|view|head|files", file=sys.stderr)
         return 2
     if argv[1] == "sidebar" and read_sidebar_state() == "hidden":
         return start_hidden()

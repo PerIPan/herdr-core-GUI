@@ -388,7 +388,8 @@ class ForegroundTests(unittest.TestCase):
     def test_parse_info_reads_the_foreground(self):
         raw = json.dumps({"labels": {"account": "work"}, "parent": None, "reported": False,
                           "foreground": foreground("/Users/x/.local/bin/claude")})
-        self.assertEqual(hcgui.parse_info(raw, "mini/t3"), hcgui.Info(account="work", foreground="claude-code"))
+        self.assertEqual(hcgui.parse_info(raw, "mini/t3"),
+                         hcgui.Info(account="work", foreground="claude-code", folder="/Users/x/dev/app"))
         for junk in ('{"foreground": null}', '{"foreground": {"argv": "x"}}', '{"foreground": 1}', "{}"):
             self.assertEqual(hcgui.parse_info(junk, "t1").foreground, "", junk)
 
@@ -1211,7 +1212,8 @@ class StateTests(unittest.TestCase):
         self.assertEqual(snap["machine"], "mini")
         self.assertEqual(snap["cwd"], "/Users/x/dev/atlas")
         self.assertEqual(snap["tabs"][0], {"address": "mini/t5", "label": "atlas", "status": "idle",
-                                           "agent": "claude-code", "cwd": "/Users/x/dev/atlas", "server": "mini",
+                                           "agent": "claude-code", "cwd": "/Users/x/dev/atlas",
+                                           "start": "/Users/x/dev/atlas", "server": "mini",
                                            "mark": "", "own": "atlas", "ends": [], "account": ""})
         self.assertEqual(snap["names"], {})  # no terminal list given
         self.assertEqual([t["label"] for t in snap["tabs"]], ["atlas", "zz"])
@@ -2556,7 +2558,7 @@ class TabBarLogicTests(unittest.TestCase):
         self.assertEqual(lines[1], hcgui.glyph(" ○ omega │ +"))
         self.assertEqual(lines[2:4], ["", ""])
         self.assertEqual(lines[4], hcgui.glyph(" Claude Code · ~/dev/app · idle"))  # the last row: no space name
-        self.bar.handle_key(hcgui.curses.KEY_MOUSE, self.snap, "t1", click=(20, 4, 1))  # a click on the bar
+        self.bar.handle_key(hcgui.curses.KEY_MOUSE, self.snap, "t1", click=(5, 4, 1))  # a click on the bar
         self.bar.draw(self.snap, "t1")
         # the space's name first, the line with the hc id, and the longest hint that fits (the folder gave way for it)
         self.assertEqual(self.scr.line(4), hcgui.glyph(" app · Claude Code · idle · t1") + "  " + "z zoom")
@@ -3480,6 +3482,9 @@ class TabMenuTests(unittest.TestCase):
                           term("mini/t3", "/Users/x/dev/app", "zsh", "gamma"),
                           term("mini/t9", "/Users/x/dev/web", "zsh", "web")],
                          infos={"mini/t3": {"parent": "mini/t1", "dies": True}})
+        patcher = mock.patch.object(hcgui, "run_hc", self.hc)  # never the real one
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.snap = self.snapshot()
         hcgui.write_atomic(self.win / "panes", PANES)
         self.tm = FakeTmux().install(self)
@@ -3510,9 +3515,11 @@ class TabMenuTests(unittest.TestCase):
     # pure parts ------------------------------------------------------------------------------------------------
     def test_entries_move_only_in_a_space(self):
         self.assertEqual([e.label for e in hcgui.tab_menu_entries("space")],
-                         ["New terminal", "Rename", "Move to space", "Close"])
-        self.assertEqual([e.label for e in hcgui.tab_menu_entries("server")], ["New terminal", "Rename", "Close"])
-        self.assertEqual([e.key for e in hcgui.tab_menu_entries("space")], ["n", "e", "m", "d"])  # the sidebar's
+                         ["New terminal", "Files", "Rename", "Move to space", "Close"])
+        self.assertEqual([e.label for e in hcgui.tab_menu_entries("server")],
+                         ["New terminal", "Files", "Rename", "Close"])
+        # the sidebar's, and the tab bar's f
+        self.assertEqual([e.key for e in hcgui.tab_menu_entries("space")], ["n", "f", "e", "m", "d"])
 
     def test_menu_line_shortens_before_it_cuts(self):
         entries = hcgui.tab_menu_entries("space")
@@ -3520,13 +3527,13 @@ class TabMenuTests(unittest.TestCase):
         def text(width):
             return " ".join(s.text for s in hcgui.tab_menu_segs("alpha", entries, width))
 
-        self.assertEqual(text(80), "alpha: New terminal · Rename · Move to space · Close")
-        self.assertEqual(text(46), "New terminal · Rename · Move to space · Close")
-        self.assertEqual(text(30), "new · rename · move · close")
-        self.assertEqual(text(20), "new · rename · move")  # no separator left hanging
+        self.assertEqual(text(80), "alpha: New terminal · Files · Rename · Move to space · Close")
+        self.assertEqual(text(54), "New terminal · Files · Rename · Move to space · Close")
+        self.assertEqual(text(38), "new · files · rename · move · close")
+        self.assertEqual(text(28), "new · files · rename · move")  # no separator left hanging
         segs = hcgui.tab_menu_segs("alpha", entries, 80)
         self.assertEqual(hcgui.menu_entry_at(segs, segs[1].x), 0)
-        self.assertEqual(hcgui.menu_entry_at(segs, segs[-1].end - 1), 3)
+        self.assertEqual(hcgui.menu_entry_at(segs, segs[-1].end - 1), 4)
         self.assertIsNone(hcgui.menu_entry_at(segs, segs[2].x))  # a separator
         self.assertTrue(all(s.end <= 20 for s in hcgui.tab_menu_segs("alpha", entries, 20)))
 
@@ -3554,7 +3561,7 @@ class TabMenuTests(unittest.TestCase):
         self.assertEqual(self.bar.menu.address, "mini/t2")
         self.assertEqual(hcgui.current_target(self.win), "")  # a right click shows nothing
         lines = self.scr.lines()
-        self.assertEqual(lines[1], " beta: New terminal · Split right · Rename · Move to space · Close")
+        self.assertEqual(lines[1], " New terminal · Split right · Files · Rename · Move to space · Close")
         self.assertEqual(lines[4], " " + hcgui.TAB_MENU_HINT)
         beta = [attr for (y, x), (c, attr) in self.scr.cells.items() if y == 0 and x == self.tab_x("beta") + 3]
         self.assertTrue(beta[0] & hcgui.curses.A_UNDERLINE)  # the tab the menu belongs to
@@ -3748,7 +3755,7 @@ class TabMenuTests(unittest.TestCase):
         self.scr.height = 1
         self.bar.draw(self.snap, "mini/t1")
         self.press(self.tab_x("beta"), 0, button=3)
-        self.assertTrue(self.scr.line(0).startswith(" beta: New terminal"))
+        self.assertTrue(self.scr.line(0).startswith(" New terminal"))  # no room for "beta:"
 
     # the actions -----------------------------------------------------------------------------------------------
     def test_rename_from_the_menu(self):
@@ -3926,10 +3933,10 @@ class PointerMenuTests(unittest.TestCase):
     def test_popup_args(self):
         menu = hcgui.TabMenu("rig/t2", "we#b", hcgui.tab_menu_entries("space", right=True))
         args = hcgui.menu_popup_args(menu, 40, 3)
-        self.assertEqual(args[:9], ["display-menu", "-O", "-M", "-x", "40", "-y", "10", "-T", " we##b "])
+        self.assertEqual(args[:9], ["display-menu", "-O", "-M", "-x", "40", "-y", "11", "-T", " we##b "])
         self.assertNotIn("-s", args)  # tmux's own menu colours (owner: no tint)
         items = args[9:]
-        self.assertEqual(items[0::3], ["New terminal", "Split right", "Rename", "Move to space", "Close"])
+        self.assertEqual(items[0::3], ["New terminal", "Split right", "Files", "Rename", "Move to space", "Close"])
         self.assertEqual(set(items[1::3]), {""})  # no keys: typing never picks an entry
         self.assertEqual(items[2], "run-shell -b 'printf \"pick new rig/t2\\n\" >> \"$HCGUI_WINDOW/ask\"'")
         for bad in ("t1;rm", "t1'", 'a"b', "t 1", "$x"):  # an address that cannot go into the command: no popup
@@ -3952,20 +3959,20 @@ class PointerMenuTests(unittest.TestCase):
         self.assertIsNone(self.bar.menu)
         self.assertNotIn("New terminal", self.scr.lines()[1])
         (menu,) = self.menus()
-        self.assertEqual(menu[3:7], ("-x", str(31 + self.tab_x("beta")), "-y", str(3 + 7)))  # top: below the bar
+        self.assertEqual(menu[3:7], ("-x", str(31 + self.tab_x("beta")), "-y", str(3 + 8)))  # top: below the bar
         self.assertTrue(any("pick new mini/t2" in a for a in menu))
         self.assertEqual(self.tm.calls[-1], ("select-pane", "-t", "%0"))  # the view has the keyboard again
         with mock.patch.object(hcgui, "pane_box", return_value=None):  # tmux cannot tell: the row instead
             self.press(self.tab_x("gamma"), 0, button=3)
         self.assertEqual((self.bar.menu.address, len(self.menus())), ("mini/t3", 1))
-        self.assertEqual(self.scr.lines()[1], " gamma: New terminal · Split right · Rename · Move to space · Close")
+        self.assertEqual(self.scr.lines()[1], " New terminal · Split right · Files · Rename · Move to space · Close")
 
     def test_a_right_click_in_the_view_opens_the_popup_at_the_pointer(self):
         hcgui.write_atomic(self.win / "ask", "menu 50 20\n")
         self.bar.check_ask(self.snap, "mini/t1")
         self.assertIsNone(self.bar.menu)  # the popup alone
         (menu,) = self.menus()
-        self.assertEqual(menu[3:7], ("-x", "50", "-y", str(21 + 7)))  # just below the pointer (alpha: 5 entries)
+        self.assertEqual(menu[3:7], ("-x", "50", "-y", str(21 + 8)))  # just below the pointer (alpha: 6 entries)
         self.assertNotIn(("select-pane", "-t", "%2"), self.tm.calls)  # the view keeps the keyboard
         hcgui.write_atomic(self.win / "ask", "menu\n")  # no pointer (an older tmux.conf): the row, with the keyboard
         self.bar.check_ask(self.snap, "mini/t1")
@@ -4004,6 +4011,8 @@ class PointerMenuTests(unittest.TestCase):
         self.key("l")
         self.key(hcgui.curses.KEY_RIGHT)
         self.assertEqual(menu.entries[menu.selected].action, "right")
+        self.key(hcgui.curses.KEY_RIGHT)
+        self.assertEqual(menu.entries[menu.selected].action, "files")
         self.key(hcgui.curses.KEY_RIGHT)
         self.assertEqual(menu.entries[menu.selected].action, "rename")
         self.key(10)
@@ -6049,8 +6058,8 @@ class HelpTests(unittest.TestCase):
     def test_tab_bar_question_mark_says_its_keys(self):
         bar = hcgui.TabBar(FakeScr(5, 120), self.win, self.state)
         bar.handle_key(ord("?"), None, "")
-        keys = ("←→ h l switch · enter ↓ focus · a, ⇧F10 or right click: menu (←→ enter) · z zoom (a click on the top "
-                "line ends it)")
+        keys = ("←→ h l switch · enter ↓ focus · a, ⇧F10 or right click: menu (←→ enter) · f files · z zoom (a click "
+                "on the top line ends it)")
         self.assertEqual(bar.notice.current(), "keys: " + keys)
         bar.alone = True
         bar.handle_key(ord("?"), None, "")
@@ -7290,7 +7299,8 @@ class ShellClaudeTests(unittest.TestCase):
         gets = [c[1] for c in self.hc.calls if c[0] == "get"]
         self.assertIn("rig/t9", gets)
         self.assertNotIn("rig/t8", gets)
-        self.assertEqual(self.side.infos["rig/t9"], hcgui.Info(account="work", foreground="claude-code"))
+        self.assertEqual(self.side.infos["rig/t9"],
+                         hcgui.Info(account="work", foreground="claude-code", folder="/Users/x/dev/app"))
         found = self.side.term_of("rig/t9")
         self.assertEqual((found.agent, found.mark), ("claude-code", "²"))
 
@@ -11741,7 +11751,7 @@ class RightPaneTests(unittest.TestCase):
 
     def test_menu_entries(self):
         labels = [e.label for e in hcgui.tab_menu_entries("space", right=True)]
-        self.assertEqual(labels, ["New terminal", "Split right", "Rename", "Move to space", "Close"])
+        self.assertEqual(labels, ["New terminal", "Split right", "Files", "Rename", "Move to space", "Close"])
         segs = hcgui.tab_menu_segs("x", hcgui.tab_menu_entries("space", right=True), 40)  # short: first words
         self.assertEqual([g.text for g in segs if g.kind == "entry"][:2], ["new", "split"])
 
@@ -11987,6 +11997,724 @@ class RightPaneTests(unittest.TestCase):
         with mock.patch.object(hcgui, "run_head", return_value=0) as run:
             self.assertEqual(hcgui.main(["hcgui.py", "head"]), 0)
         run.assert_called_once_with()
+
+
+class ActiveFolderTests(unittest.TestCase):
+    """Owner, 25 Dec: "under the tab, can we also show the folder the tab is active in?" `hc ls` has the folder a
+    terminal was started in; its program in front (`hc get`) runs in another one after a `cd`."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.win = Path(self._tmp.name)
+        self.hc = FakeHc([term("mini/t1", "/Users/x", "claude-code", "alpha", "idle"),
+                          term("mini/t2", "/Users/x", "zsh", "beta"),
+                          term("mini/t3", "/Users/x", "zsh", "side"),
+                          term("rig/t1", "/home/r", "antigravity", "other", "idle")],
+                         infos={"mini/t1": {"foreground": self.front("/Users/x/dev/atlas")},
+                                "mini/t3": {"foreground": self.front("/Users/x/dev/atlas"), "parent": "mini/t1",
+                                            "labels": {"pane": "right"}},
+                                "rig/t1": {"foreground": self.front("/home/r/dev/web")}})
+        patcher = mock.patch.object(hcgui, "run_hc", self.hc)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.engine = hcgui.Engine(self.win / "shared", self.win)
+
+    @staticmethod
+    def front(cwd):
+        return {"pid": 1, "name": "zsh", "argv": ["zsh"], "cwd": cwd}
+
+    def tabs(self, group="space:home"):
+        self.engine.set_current(group)
+        self.engine.sync()
+        snap = hcgui.read_snapshot(self.win)
+        return {t["address"]: t["cwd"] for t in snap["tabs"] + snap["panes"]}
+
+    def test_parse_info_reads_the_folder_of_the_program_in_front(self):
+        self.assertEqual(hcgui.parse_info(json.dumps({"foreground": self.front("/a/b")}), "t1").folder, "/a/b")
+        for junk in (None, [], {"cwd": 5}, {"cwd": None}):
+            self.assertEqual(hcgui.parse_info(json.dumps({"foreground": junk}), "t1").folder, "")
+
+    def test_the_tab_has_the_active_folder_and_its_space_does_not_move(self):
+        self.engine.refresh_once()
+        cwds = self.tabs()  # still the space "home": spaces go by the folder a terminal was started in
+        self.assertEqual(cwds, {"mini/t1": "/Users/x/dev/atlas", "mini/t2": "/Users/x",
+                                "mini/t3": "/Users/x/dev/atlas"})  # t2: hc tells no folder, so the one it started in
+        snap = hcgui.read_snapshot(self.win)
+        self.assertEqual(snap["cwd"], "/Users/x")  # New terminal starts where it did
+        self.assertEqual(hcgui.tab_info(snap["tabs"][0]), "Claude Code · ~/dev/atlas · idle")
+
+    def test_a_cd_in_the_shown_terminal_shows_with_the_next_listing(self):
+        hcgui.show("mini/t1", self.win)
+        self.engine.refresh_once()
+        self.tabs()
+        for address in ("mini/t1", "mini/t2", "mini/t3"):
+            self.hc.infos.setdefault(address, {})["foreground"] = self.front("/Users/x/dev/new")
+        self.hc.calls.clear()
+        self.engine.refresh_once()  # not the round that asks every terminal (INFO_SECONDS)
+        self.assertEqual(sorted(c[1] for c in self.hc.calls if c[0] == "get"), ["mini/t1", "mini/t3"])
+        self.assertEqual(self.tabs(), {"mini/t1": "/Users/x/dev/new", "mini/t2": "/Users/x",
+                                       "mini/t3": "/Users/x/dev/new"})  # the shell right of it too
+
+    def test_the_folder_stays_while_hc_tells_none(self):
+        """`ls | less`: the group's first program has ended; a program run as root: hc may not look."""
+        self.engine.refresh_once()
+        for front in (None, {"pid": 1, "name": "top", "argv": ["top"], "cwd": None}):
+            self.hc.infos["mini/t1"]["foreground"] = front
+            self.engine.refresh_once(full=True)
+            self.assertEqual(self.tabs()["mini/t1"], "/Users/x/dev/atlas")
+
+    def test_on_another_machine_too(self):
+        hcgui.write_servers_shown(True, self.win / "shared")
+        hcgui.show("rig/t1", self.win)
+        self.engine.refresh_once()
+        self.assertEqual(self.tabs("rig:rig")["rig/t1"], "/home/r/dev/web")
+
+
+class FileTreeTests(unittest.TestCase):
+    """The files window's pure parts: what the script prints, the rows, what may be copied."""
+
+    def listing(self, folder):
+        """FILES_SCRIPT run here on `folder`, through what `hc exec --json` makes of it."""
+        args = hcgui.files_args(hcgui.LOCAL, str(folder))
+        done = subprocess.run(args[args.index("/bin/sh"):], capture_output=True)
+        return exec_json(done.returncode, "", done.stdout.decode())
+
+    def test_script_lists_every_name_as_it_is(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("a\nb", "caf\u00e9.py", "-n", "#{pane_id}", ".x", "..y", "$(touch z)"):
+                (Path(tmp) / name).write_text("")
+            (Path(tmp) / "sub dir").mkdir()
+            (Path(tmp) / "link").symlink_to("sub dir")
+            (Path(tmp) / "broken").symlink_to("/nowhere")
+            entries, more = hcgui.parse_files(self.listing(tmp))
+            self.assertEqual({unicodedata.normalize("NFC", n): folder for n, folder in entries},
+                             {"a\nb": False, "caf\u00e9.py": False, "-n": False, "#{pane_id}": False, ".x": False,
+                              "..y": False, "$(touch z)": False, "sub dir": True, "link": True, "broken": False})
+            self.assertFalse(more)
+            self.assertEqual(hcgui.parse_files(self.listing(Path(tmp) / "sub dir")), ([], False))
+            with self.assertRaisesRegex(ValueError, "not there"):
+                hcgui.parse_files(self.listing(Path(tmp) / "gone"))
+            if os.geteuid():
+                (Path(tmp) / "sub dir").chmod(0)
+                try:
+                    with self.assertRaisesRegex(ValueError, "cannot be read"):
+                        hcgui.parse_files(self.listing(Path(tmp) / "sub dir"))
+                finally:
+                    (Path(tmp) / "sub dir").chmod(0o755)
+
+    def test_an_ls_without_f(self):
+        """BusyBox (Alpine Linux): its ls knows no -f."""
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "bin").mkdir()
+            (Path(tmp) / "bin" / "ls").write_text('#!/bin/sh\n[ "$1" = -f ] && exit 1\nexec /bin/ls "$@"\n')
+            (Path(tmp) / "bin" / "ls").chmod(0o755)
+            with mock.patch.dict(os.environ, PATH=f"{tmp}/bin:{os.environ['PATH']}"):
+                self.assertEqual(hcgui.parse_files(self.listing(tmp)), ([("bin", True)], False))
+                with self.assertRaisesRegex(ValueError, "not there"):
+                    hcgui.parse_files(self.listing(Path(tmp) / "gone"))
+
+    def test_a_huge_folder_is_cut_and_says_so(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(12):
+                (Path(tmp) / f"f{i:02}").write_text("")
+            script = hcgui.FILES_SCRIPT.replace(str(hcgui.FILES_MAX), "10")
+            with mock.patch.object(hcgui, "FILES_SCRIPT", script):
+                entries, more = hcgui.parse_files(self.listing(tmp))
+        self.assertEqual((len(entries), more), (10, True))
+
+    def test_junk_and_a_timeout_raise(self):
+        for raw in ("x", "[]", exec_json(0, "", "", timed_out=True), exec_json(None), exec_json(127)):
+            with self.assertRaises(ValueError):
+                hcgui.parse_files(raw)
+
+    def test_args_reach_the_machine_and_keep_the_folder_apart(self):
+        args = hcgui.files_args("mini", "/a b; rm")
+        self.assertEqual(args[args.index("--on") + 1], "mini")
+        self.assertEqual(args[-2:], ["files", "/a b; rm"])  # an argument, never part of the script
+        self.assertNotIn("--on", hcgui.files_args(hcgui.LOCAL, "/a"))
+
+    def tree(self):
+        tree = hcgui.FileTree("/r")
+        tree.put("/r", [("b.py", False), ("a10", False), ("a2", False), ("src", True), (".git", True), ("Docs", True)],
+                 False)
+        return tree
+
+    def test_rows_folders_first_then_by_name(self):
+        tree = self.tree()
+        self.assertEqual([r.name for r in tree.rows()], ["Docs", "src", "a2", "a10", "b.py"])
+        tree.hidden = True
+        self.assertEqual([r.name for r in tree.rows()], [".git", "Docs", "src", "a2", "a10", "b.py"])
+
+    def test_an_open_folder_shows_what_is_in_it(self):
+        tree = self.tree()
+        tree.open.add("/r/src")
+        self.assertEqual([r.path for r in tree.rows()][:3], ["/r/Docs", "/r/src", "/r/a2"])  # not read yet
+        tree.put("/r/src", [("x.py", False)], False)
+        row = tree.rows()[2]
+        self.assertEqual((row.path, row.depth, row.folder), ("/r/src/x.py", 1, False))
+        tree.put("/r/src", [], False)
+        self.assertEqual(tree.rows()[1].note, "empty")
+        tree.put("/r/src", [(".x", False)], False)
+        self.assertEqual(tree.rows()[1].note, "only hidden files")
+        tree.put("/r/src", [("x.py", False)], True)
+        self.assertEqual(tree.rows()[1].note, "only the first 1 are listed")  # as many as came (FILES_MAX, or hc's cut)
+        tree.failed("/r/src", "cannot be read")
+        self.assertEqual((tree.rows()[1].note, tree.rows()[2].path), ("cannot be read", "/r/a2"))
+
+    def test_the_root_folder_of_a_machine(self):
+        tree = hcgui.FileTree("/")
+        tree.put("/", [("etc", True)], False)
+        self.assertEqual(tree.rows()[0].path, "/etc")
+        self.assertEqual(hcgui.FileTree("/a/b/").root, "/a/b")
+
+    def test_what_may_be_copied(self):
+        for path in ("/a/b.py", "/a/Screenshot 9.50\u202fAM.png", "/a/caf\u00e9 x", "/a/\u65e5\u672c"):
+            self.assertTrue(hcgui.copyable(path), path)
+        for path in ("/a/b\nrm -rf x", "/a/\x1b[31m", "/a/\r", "/a/\x7f", "/a/\u2028", "/a/\ufffd"):
+            self.assertFalse(hcgui.copyable(path), path)
+
+    def test_where_the_folder_is_in_the_line(self):
+        tab = {"address": "mini/t5", "cwd": "/Users/r/dev/atlas", "agent": "claude-code", "status": "idle"}
+        for hints in (False, True):
+            for room in (24, 30, 40, 60, 100):
+                line = hcgui.info_row("atlas", tab, room, hints)[0]
+                span = hcgui.folder_span(line, tab)
+                if span is None:
+                    self.assertNotIn("dev/atlas", line)
+                else:
+                    self.assertIn(line[span[0]:span[1]].lstrip("…~"), "/dev/atlas")
+        self.assertEqual(hcgui.folder_span("Claude Code · ~/dev/atlas · idle", tab), (14, 25))
+        self.assertEqual(hcgui.folder_span("名 · Claude Code · …/atlas", tab), (19, 26))  # screen columns
+        self.assertIsNone(hcgui.folder_span("Claude Code · idle", tab))
+        self.assertIsNone(hcgui.folder_span("zsh", {"agent": "zsh"}))
+
+
+class FilesWindowTests(unittest.TestCase):
+    """The files window on a fake screen, its folders answered at once (or never) by a stand-in."""
+
+    FOLDERS = {"/r": [("src", True), ("a.py", False), ("b.py", False), (".env", False)],
+               "/r/src": [("x.py", False), ("deep", True)], "/r/src/deep": []}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.win = Path(self._tmp.name)
+        patcher = mock.patch.object(hcgui.curses, "color_pair", lambda n: n << 8)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tm = FakeTmux().install(self)
+        self.asked = []
+        self.scr = FakeScr(8, 40)
+        self.files = hcgui.FilesWindow(self.scr, "mini", "/r", self.win, self.run_hc)
+        self.addCleanup(self.files.pool.shutdown)
+        self.files.quiet = 0.0
+        self.settle()
+
+    def run_hc(self, *args, timeout=0.0):
+        self.asked.append(args[-1])
+        if args[-1] not in self.FOLDERS:
+            return exec_json(3)
+        return exec_json(0, "", "".join(("d" if d else "f") + n + "\0" for n, d in self.FOLDERS[args[-1]]))
+
+    def settle(self):
+        """Every folder asked for has answered and is drawn."""
+        self.assertTrue(wait_for(lambda: (self.files.take(), not self.files.asked)[1]))
+        self.files.draw()
+
+    def key(self, *keys):
+        for k in keys:
+            self.files.on_key(ord(k) if isinstance(k, str) else k)
+            self.settle()
+
+    def click(self, y, x=4, release=None):
+        for at, bits in ((y, hcgui.curses.BUTTON1_PRESSED), (y if release is None else release,
+                                                              hcgui.curses.BUTTON1_RELEASED)):
+            with mouse_at(x, at, bits):
+                self.key(hcgui.curses.KEY_MOUSE)
+
+    def notice(self):
+        return hcgui.take_ask(self.win)
+
+    def test_first_screen(self):
+        self.assertEqual(self.scr.lines()[:4], [hcgui.glyph("▸ src/"), "  a.py", "  b.py", ""])
+        self.assertEqual(self.scr.reversed_rows(), [0])
+        self.assertEqual(self.scr.line(7), " enter open/copy  c copy  . hidden")  # the longest that fits
+
+    def test_enter_on_a_file_copies_its_path_and_closes(self):
+        self.key(hcgui.curses.KEY_DOWN, 10)
+        self.assertEqual(self.tm.inputs, ["/r/a.py"])
+        self.assertEqual(self.tm.calls[-1], ("load-buffer", "-w", "-"))  # -w: the clipboard of the terminal app
+        self.assertTrue(self.files.done)
+        self.assertEqual(self.notice(), ["info path copied: a.py"])
+
+    def test_folders_open_close_and_copy(self):
+        self.key(10)
+        self.assertEqual(self.scr.lines()[:4], [hcgui.glyph("▾ src/"), hcgui.glyph("  ▸ deep/"), "    x.py", "  a.py"])
+        self.assertFalse(self.files.done)
+        self.key("j", "j", hcgui.curses.KEY_LEFT)  # from a file: to the folder it is in
+        self.assertEqual(self.files.at, "/r/src")
+        self.key(hcgui.curses.KEY_RIGHT)  # open already: into it
+        self.assertEqual(self.files.at, "/r/src/deep")
+        self.key("h", "h")
+        self.assertEqual(self.scr.line(1), "  a.py")  # closed
+        self.key("c")
+        self.assertEqual((self.tm.inputs, self.files.done), (["/r/src"], True))
+
+    def test_a_folder_is_read_again_when_opened_again(self):
+        self.key(10, 10, 10)
+        self.assertEqual(self.asked, ["/r", "/r/src", "/r/src"])
+        self.key("r")
+        self.assertEqual(sorted(self.asked[3:]), ["/r", "/r/src"])  # every open one
+
+    def test_hidden_files(self):
+        self.key(".")
+        self.assertIn("  .env", self.scr.lines())
+        self.key(".")
+        self.assertNotIn("  .env", self.scr.lines())
+
+    def test_a_click_acts_when_the_button_is_let_go_on_the_same_row(self):
+        with mouse_at(4, 1, hcgui.curses.BUTTON1_PRESSED):
+            self.key(hcgui.curses.KEY_MOUSE)
+        self.assertEqual((self.files.done, self.scr.reversed_rows()), (False, [1]))  # held: only selected
+        self.click(1, release=2)  # let go elsewhere: nothing
+        self.assertEqual((self.files.done, self.tm.inputs), (False, []))
+        self.click(0)
+        self.assertEqual(self.scr.line(0), hcgui.glyph("▾ src/"))
+        self.click(6)  # below the last row
+        self.click(7)  # the hint line
+        self.assertFalse(self.files.done)
+        self.click(3)
+        self.assertEqual(self.tm.inputs, ["/r/a.py"])
+        self.assertGreater(self.files.leave_at, 0)
+
+    def test_a_double_click_on_a_folder_opens_it_once(self):
+        self.click(0)
+        self.click(0)
+        self.assertEqual(self.scr.line(0), hcgui.glyph("▾ src/"))
+        self.files.clicked = (0, 0.0)  # later: a click of its own
+        self.click(0)
+        self.assertEqual(self.scr.line(0), hcgui.glyph("▸ src/"))
+
+    def test_a_double_click_on_a_folder_whose_row_moves_away_copies_nothing(self):
+        """Closed near the end of a scrolled list, the rows move down: another one is under the pointer."""
+        self.FOLDERS = {"/r": [("aaa", True), ("bbb", True), ("z.txt", False)],
+                        "/r/aaa": [(f"s{n}.txt", False) for n in range(8)], "/r/bbb": [("b1", False), ("b2", False)]}
+        self.files.tree.open = {"/r/aaa", "/r/bbb"}
+        for folder in self.FOLDERS:
+            self.files.ask(folder)
+        self.settle()
+        self.key("G")
+        y = self.scr.lines().index(hcgui.glyph("▾ bbb/"))
+        self.click(y)
+        self.assertNotIn("bbb", self.scr.line(y))
+        self.click(y)
+        self.assertEqual((self.tm.inputs, self.files.leave_at), ([], 0.0))
+
+    def test_a_click_that_copies_closes_after_a_double_clicks_second_click(self):
+        """Gone at the first click, the second one went to the sidebar below and showed another terminal."""
+        def getch():
+            return hcgui.curses.KEY_MOUSE if time.monotonic() - start < 0.1 else -1
+        self.click(1)
+        self.assertEqual((self.tm.inputs, self.files.done), (["/r/a.py"], False))
+        self.assertIn("path copied", self.scr.line(7))
+        self.click(2)  # nothing more is copied
+        self.assertEqual(self.tm.inputs, ["/r/a.py"])
+        start = time.monotonic()
+        with mock.patch.object(self.scr, "getch", getch), mock.patch.object(hcgui, "setup_curses"), \
+                mock.patch.object(hcgui, "terminal_gone", return_value=False), \
+                mock.patch.object(hcgui, "bracketed_paste"), mock.patch.object(hcgui.curses, "mousemask"), \
+                mouse_at(4, 2, hcgui.curses.BUTTON1_PRESSED):
+            self.files.run()  # ends by itself
+        self.assertLess(time.monotonic() - start, hcgui.MOUSE_QUIET + 0.5)
+        self.assertEqual(self.tm.inputs, ["/r/a.py"])
+
+    def test_a_paste_right_after_a_click_that_copied_goes_to_the_terminal(self):
+        for typed, pasted in (("[200~/r/a.py\x1b[201~", ["/r/a.py"]), ("", [])):
+            self.files.done, self.files.leave_at = False, time.monotonic() + 60
+            self.scr.typed = [ord(c) for c in typed]
+            with mock.patch.object(hcgui, "paste_to_view") as paste, \
+                    mock.patch.object(hcgui, "send_keys_to_view") as keys:
+                self.key(27)
+                self.assertEqual([c[0][0] for c in paste.call_args_list], pasted)
+                self.assertTrue(self.files.done)
+                self.files.done = False
+                self.key(10)  # never typed on: it would send what is written there
+                keys.assert_not_called()
+            self.assertTrue(self.files.done)
+
+    def test_a_press_let_go_outside_the_window(self):
+        """curses never sees that release: it has no name for the next press, as for the wheel turned down."""
+        self.FOLDERS = {"/r": [(f"f{n:02}", False) for n in range(30)]}
+        self.key("r")
+        nameless = mock.patch.object(hcgui.curses, "getmouse", side_effect=hcgui.curses.error)
+
+        def press_outside():
+            with mouse_at(4, 5, hcgui.curses.BUTTON1_PRESSED):
+                self.key(hcgui.curses.KEY_MOUSE)
+        press_outside()
+        with nameless:
+            self.key(hcgui.curses.KEY_MOUSE)  # the press of a click on row 2
+        self.assertEqual(self.files.top, 0)
+        with mouse_at(4, 2, hcgui.curses.BUTTON1_RELEASED):
+            self.key(hcgui.curses.KEY_MOUSE)
+        self.assertEqual(self.tm.inputs, ["/r/f02"])  # what was clicked, not f05
+        self.files.leave_at, self.files.clicked = 0.0, (-1, 0.0)
+        press_outside()
+        with nameless:
+            self.key(*[hcgui.curses.KEY_MOUSE] * 3)  # the wheel this time: it scrolls, and copies nothing
+        self.assertEqual(self.files.top, 2 * hcgui.FILES_WHEEL)
+        with mouse_at(4, 2, hcgui.curses.BUTTON1_RELEASED):
+            self.key(hcgui.curses.KEY_MOUSE)
+        self.assertEqual(self.tm.inputs, ["/r/f02"])
+
+    def test_two_names_that_read_the_same(self):
+        """Old Latin-1 names on a Linux server: the keys go past them."""
+        self.FOLDERS = {"/r": [("caf\ufffd", False), ("caf\ufffd", False), ("d\ufffd", True), ("x", False)]}
+        self.key("r", "G", "g")
+        seen = []
+        for _ in range(4):
+            seen.append(self.scr.reversed_rows())
+            self.key("j")
+        self.assertEqual(seen, [[0], [1], [2], [3]])
+        self.key("g", "j", 10)
+        self.files.draw()
+        self.assertIn("not copied", self.scr.line(7))
+        self.assertEqual(self.tm.inputs, [])
+        self.assertIn("cannot be read as text", self.folder_note())
+
+    def folder_note(self):
+        self.key("g")
+        row = next(r for r in self.files.rows() if r.folder)
+        self.files.enter(row)
+        self.settle()
+        return self.files.tree.note(row.path)
+
+    def test_a_cut_root_says_so(self):
+        with mock.patch.object(hcgui, "parse_files", return_value=([("a", False)], True)):
+            self.key("r")
+        self.assertIn("only the first", self.scr.line(7))
+
+    def test_the_double_click_that_opened_it_copies_nothing(self):
+        self.files.quiet = time.monotonic() + 60
+        self.click(1)
+        self.assertEqual((self.files.done, self.tm.inputs), (False, []))
+
+    def test_the_wheel_scrolls(self):
+        self.FOLDERS = dict(self.FOLDERS, **{"/r": [(f"f{i:02}", False) for i in range(30)]})
+        self.key("r")
+        with mock.patch.object(hcgui.curses, "getmouse", side_effect=hcgui.curses.error):  # macOS's curses: a turn down
+            self.key(hcgui.curses.KEY_MOUSE)
+        self.assertEqual(self.scr.line(0), "  f03")
+        self.assertEqual(self.scr.reversed_rows(), [0])  # the selected row stays on screen
+        with mouse_at(0, 0, hcgui.curses.BUTTON4_PRESSED):
+            self.key(hcgui.curses.KEY_MOUSE)
+        self.assertEqual(self.scr.line(0), "  f00")
+        self.key("G")
+        self.assertEqual((self.scr.line(6), self.files.at), ("  f29", "/r/f29"))
+        self.key(hcgui.curses.KEY_PPAGE, "g")
+        self.assertEqual((self.scr.line(0), self.files.at), ("  f00", "/r/f00"))
+
+    def test_a_name_that_would_run_when_pasted_is_not_copied(self):
+        self.FOLDERS = dict(self.FOLDERS, **{"/r": [("x\nreboot", False)]})
+        self.key("r", 10)
+        self.assertEqual((self.files.done, self.tm.inputs), (False, []))
+        self.assertIn("not copied", self.scr.line(7))
+
+    def test_a_copy_tmux_refuses_keeps_it_open(self):
+        with mock.patch.object(hcgui, "tmux", return_value=None):
+            self.key("j", 10)
+        self.assertFalse(self.files.done)
+        self.assertIn("could not copy", self.scr.line(7))
+
+    def test_esc_and_q_close_and_a_paste_is_no_key(self):
+        self.scr.typed = [ord(c) for c in "[200~/x/c.png\x1b[201~"]  # a file dropped on the window: "c" is no key
+        self.key(27)
+        self.assertEqual((self.files.done, self.tm.inputs), (False, []))
+        self.key(27)
+        self.assertTrue(self.files.done)
+        self.files.done = False
+        self.key("q")
+        self.assertTrue(self.files.done)
+        self.files.done = False
+        # shift+down, shift+enter, option+j, shift+F10: curses has no name for them
+        for rest in ("[1;2B", "[13;2u", "j", "[21;2~"):
+            self.scr.typed = [ord(c) for c in rest]
+            self.key(27)
+            self.assertEqual((self.files.done, self.scr.typed), (False, []), rest)
+        self.assertEqual((self.tm.inputs, self.notice()), ([], []))
+
+    def test_a_machine_that_does_not_answer(self):
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        files = hcgui.FilesWindow(self.scr, "mini", "/r", self.win, lambda *a, **k: hold.wait(20) and "")
+        self.addCleanup(files.pool.shutdown, False)
+        files.draw()
+        self.assertNotIn("reading", self.scr.line(0))  # not for a quick answer: it would only flicker
+        files.asked["/r"] -= 1
+        files.draw()
+        self.assertIn("reading", self.scr.line(0))
+        files.on_key(10)  # nothing to open yet
+        files.on_key(27)
+        self.assertTrue(files.done)
+
+    def test_a_folder_that_has_gone(self):
+        files = hcgui.FilesWindow(self.scr, "mini", "/gone", self.win, self.run_hc)
+        self.addCleanup(files.pool.shutdown)
+        self.files = files
+        self.settle()
+        self.assertIn("not there", self.scr.line(0))
+        self.key("c", 10, "j", hcgui.curses.KEY_LEFT)
+        self.assertEqual((files.done, self.tm.inputs), (False, []))
+
+    def test_an_hc_error_is_shown(self):
+        def refuse(*args, timeout=0.0):
+            raise hc_error("machine_unreachable", "mini: not connected")
+
+        files = hcgui.FilesWindow(self.scr, "mini", "/r", self.win, refuse)
+        self.addCleanup(files.pool.shutdown)
+        self.files = files
+        self.settle()
+        self.assertIn("mini: not connected", self.scr.line(0))
+
+    def test_small_windows_do_not_crash(self):
+        for height in range(0, 5):
+            for width in (1, 2, 6, 40):
+                self.scr.height, self.scr.width = height, width
+                self.key("j", "k", ".")
+                self.assertTrue(all(len(line) <= max(0, width - 1) for line in self.scr.lines()))
+
+    def test_main_runs_it(self):
+        with mock.patch.object(hcgui, "run_files", return_value=0) as run:
+            self.assertEqual(hcgui.main(["hcgui.py", "files"]), 0)
+        run.assert_called_once_with()
+
+
+class OpenFilesTests(unittest.TestCase):
+    """What opens the files window: the folder under the tabs, a tab's menu, f."""
+
+    setUp = TabMenuTests.setUp
+    snapshot = TabMenuTests.snapshot
+    press = TabMenuTests.press
+    key = TabMenuTests.key
+    tab_x = TabMenuTests.tab_x
+    entry_x = TabMenuTests.entry_x
+
+    def popup(self):
+        """Patches the popup away: what was asked for, and a process that runs until `rc` is set."""
+        self.ran = mock.Mock()
+        self.ran.poll.return_value = None
+        patcher = mock.patch.object(hcgui, "files_popup", return_value=self.ran)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def asked(self):
+        return json.loads((self.win / hcgui.FILES_FILE).read_text())
+
+    def test_a_click_on_the_folder(self):
+        popup = self.popup()
+        self.bar.draw(self.snap, "mini/t1")
+        x = self.scr.line(4).index("~/dev/app")
+        self.press(x - 3, 4)  # beside it: the key hints, as before
+        popup.assert_not_called()
+        self.assertGreater(self.bar.hints_until, 0)
+        x = self.scr.line(4).index("~/dev/app")  # the line is another one now
+        self.press(x + 8, 4)  # the second press of that double click: the line has moved
+        popup.assert_not_called()
+        self.bar.mouse_quiet = 0.0
+        self.press(x + 8, 4)
+        self.assertEqual(popup.call_args[0][0], "~/dev/app · mini")
+        self.assertEqual(self.asked(), {"machine": "mini", "folder": "/Users/x/dev/app"})
+        self.assertEqual(self.tm.selected()[-1], "%0")  # once it closes the terminal has the keyboard
+        self.press(x, 4)  # one at a time
+        self.assertEqual(popup.call_count, 1)
+
+    def test_the_menu_entry_and_the_key(self):
+        popup = self.popup()
+        self.bar.draw(self.snap, "mini/t1")
+        self.press(self.tab_x("beta"), 0, button=3)
+        self.press(self.entry_x("files"), 1)
+        self.assertEqual(popup.call_count, 1)
+        self.bar.files = None
+        self.key("f")
+        self.assertEqual(popup.call_count, 2)
+        self.bar.files = None
+        self.bar.run_pick("files", "mini/t2", self.snap)  # from the popup menu
+        self.assertEqual(popup.call_count, 3)
+        self.bar.files = None
+        self.key("f", shown="")
+        self.assertEqual(self.bar.notice.current(), "nothing shown")
+        self.assertIn("f files", hcgui.tab_keys())
+
+    def test_the_folder_is_asked_for_when_the_window_opens(self):
+        """The engine asks for tabs that are not shown seldom, and on another machine not for all of them."""
+        popup, tab = self.popup(), {"address": "rig/t4", "cwd": "/home/r", "start": "/home/r"}
+        answer = json.dumps({"foreground": {"argv": ["x"], "cwd": "/home/r/web"}})
+        with mock.patch.object(hcgui, "run_hc", return_value=answer) as hc:
+            self.bar.open_files(tab)
+            self.assertEqual(hc.call_args, mock.call("get", "rig/t4", "--json", timeout=hcgui.FOLDER_WAIT))
+            self.assertEqual(self.asked(), {"machine": "rig", "folder": "/home/r/web"})
+            hc.side_effect = hc_error("timeout")  # no answer: the folder known
+            self.bar.files = None
+            self.bar.open_files(tab)
+            self.assertEqual(self.asked()["folder"], "/home/r")
+            hc.side_effect = None
+            hcgui.show("rig/t4", self.win)  # shown just now: what is known may be old
+            self.assertEqual(self.bar.folder_now(tab), "/home/r/web")
+        self.assertEqual(popup.call_count, 2)
+
+    def test_split_right_where_the_folder_was_removed(self):
+        hcgui.show("mini/t2", self.win)
+        tab = {"address": "mini/t2", "cwd": "/Users/x/gone", "start": "/Users/x"}
+        with mock.patch.object(hcgui, "new_right_shell", side_effect=[hc_error("spawn_failed"), "mini/t8"]) as new:
+            self.bar.open_right(self.snap, "mini/t2", tab)
+        self.assertEqual([c[0][1] for c in new.call_args_list], ["/Users/x/gone", "/Users/x"])
+        self.assertEqual((self.bar.right_focus, self.bar.notice.current()), ("mini/t8", ""))
+        self.bar.right_focus = ""
+        for error, calls in ((hc_error("unreachable"), 1), (hc_error("spawn_failed"), 2)):
+            with mock.patch.object(hcgui, "new_right_shell", side_effect=error) as new:
+                self.bar.open_right(self.snap, "mini/t2", tab)
+            self.assertEqual(new.call_count, calls)
+            self.assertIn("new:", self.bar.notice.current())
+
+    def test_a_folder_hc_does_not_tell(self):
+        popup = self.popup()
+        self.bar.open_files({"address": "mini/t1", "cwd": ""})
+        popup.assert_not_called()
+        self.assertIn("folder", self.bar.notice.current())
+
+    def test_it_is_over_when_its_program_ends(self):
+        self.popup()
+        self.bar.draw(self.snap, "mini/t1")
+        self.key("f")
+        self.bar.watch_files()
+        self.assertIsNotNone(self.bar.files)
+        self.ran.poll.return_value = 0
+        self.bar.watch_files()
+        self.assertIsNone(self.bar.files)
+        self.assertEqual(self.bar.notice.current(), "")
+        self.key("f")
+        self.ran.poll.return_value = 1  # the window too small for tmux, or the program failed
+        self.bar.watch_files()
+        self.assertIn("could not", self.bar.notice.current())
+
+    def test_the_command(self):
+        with mock.patch.object(hcgui, "tmux_enabled", return_value=True), \
+                mock.patch.object(hcgui.subprocess, "Popen") as run:
+            hcgui.files_popup("~/#{pane_id}", Path("/w x"), Path("/app"), [("TERM", "xterm-hcgui")])
+        args = run.call_args[0][0]
+        self.assertEqual(args[1:3], ["display-popup", "-E"])
+        self.assertEqual(args[args.index("-T") + 1], " ~/##{pane_id} ")  # a title is a tmux format
+        self.assertEqual(args[-1], "exec env HCGUI_WINDOW='/w x' TERM=xterm-hcgui python3 /app/hcgui.py files")
+        self.assertIsNone(hcgui.files_popup("x", Path("/w"), Path("/app"), []))  # no tmux
+
+
+class FilesPopupTests(TmuxWindowCase):
+    """The files window in the real tmux: opened from the tab bar, clicked, closed, the path on its way to the
+    clipboard of the terminal app (OSC 52)."""
+
+    def extra_env(self, tmp):
+        work = tmp / "work"
+        (work / "sub").mkdir(parents=True)
+        (work / "caf\u00e9.py").write_text("")
+        self.work = os.path.realpath(work)
+        (tmp / "hc").write_text(
+            '#!/bin/sh\ncase "$1 $2" in "ls --json") echo \'{"terminals": [{"address": "t1", "agent": "zsh", '
+            '"cwd": "/tmp", "state": "live", "name": "one"}, {"address": "t2", "agent": "zsh", "cwd": "/tmp", '
+            '"state": "live", "name": "two"}]}\' ;; "machine ls") echo \'{"machines": []}\' ;;\n'
+            f'"get t1"|"get t2") echo \'{{"foreground": {{"argv": ["zsh"], "cwd": "{self.work}"}}}}\' ;;\n'
+            '"attach t1"|"attach t2") trap "exit 0" TERM; while :; do sleep 1; done ;;\n'
+            '"exec --json") case "$*" in *" files /"*) ;; *) exit 1 ;; esac; shift 4; '
+            'o=$("$@" | base64 | tr -d "\\n"); echo "{\\"code\\": 0, \\"stdout\\": \\"$o\\", '
+            '\\"stderr\\": \\"\\"}" ;; esac\nexit 0\n')
+        self.seen = bytearray()
+        return {"HCGUI_USAGE": "0"}
+
+    def drain(self):
+        while True:
+            try:
+                data = os.read(self.fd, 65536)
+            except OSError:
+                return
+            if not data:
+                return
+            self.seen += data
+
+    def test_open_click_copy(self):
+        self.assertTrue(wait_for(lambda: len(hcgui.read_panes(self.win)) == 3, 10))
+        ids = hcgui.read_panes(self.win)
+
+        def line():
+            return (self.t("capture-pane", "-p", "-t", ids["tabs"]).splitlines() or [""])[-1]
+
+        self.assertTrue(wait_for(lambda: "/work" in line(), 10), line())  # the active folder, not /tmp
+        left, top = self.panes()[0][ids["tabs"]][:2]
+        x, y = left + line().index("/work") + 2, top + 2  # 1-based, on the folder
+        self.seen.clear()
+        for end in (b"M", b"m"):
+            os.write(self.fd, f"\x1b[<0;{x};{y}".encode() + end)
+            time.sleep(0.05)
+        self.assertTrue(wait_for(lambda: "caf\u00e9.py".encode() in self.seen
+                                 or "cafe\u0301.py".encode() in self.seen, 10), bytes(self.seen[-2000:]))
+        self.assertIn("sub/".encode(), self.seen)
+        time.sleep(hcgui.MOUSE_QUIET + 0.1)
+        self.seen.clear()
+        # 80% of 120x40, in tmux's middle: the border is on the window's line 4 (1-based), "sub/" on 5, the file on 6.
+        def mouse(*events):
+            for event in events:
+                os.write(self.fd, b"\x1b[<0;" + event)
+                time.sleep(0.05)
+        # a press on the file let go outside the window, then a click on "sub/": it opens
+        mouse(b"20;6M", b"119;6m", b"20;5M", b"20;5m")
+        self.assertTrue(wait_for(lambda: b"empty" in self.seen, 10), bytes(self.seen[-2000:]))
+        self.assertNotIn(b"\x1b]52;", self.seen)
+        # a double click on the file: with the window gone, its second click would give the sidebar the keyboard
+        mouse(b"20;6M", b"20;6m", b"20;6M", b"20;6m")
+        self.assertTrue(wait_for(lambda: b"\x1b]52;" in self.seen, 10), bytes(self.seen[-2000:]))
+        import base64
+        sent = re.search(rb"\x1b\]52;[a-z]*;([A-Za-z0-9+/=]+)", bytes(self.seen))
+        self.assertEqual(unicodedata.normalize("NFC", base64.b64decode(sent.group(1)).decode()),
+                         self.work + "/caf\u00e9.py")
+        self.assertTrue(wait_for(lambda: "path copied" in line(), 10), line())
+        self.assertEqual(self.panes()[1], ids["view"])
+
+    def test_the_next_click_on_a_tab_counts(self):
+        """The files window takes the release of the click that opened it: curses in the tab bar then took the next
+        press for a move, and a click on a tab did nothing but take the keyboard."""
+        self.assertTrue(wait_for(lambda: len(hcgui.read_panes(self.win)) == 3, 10))
+        ids = hcgui.read_panes(self.win)
+
+        def lines():
+            return self.t("capture-pane", "-p", "-t", ids["tabs"]).splitlines() or [""]
+
+        def click(word, times=1, button=0):
+            row, text = next((n, x) for n, x in enumerate(lines()) if word in x)
+            left, top = self.panes()[0][ids["tabs"]][:2]
+            for end in (b"M", b"m") * times:
+                os.write(self.fd, f"\x1b[<{button};{left + text.index(word) + 2};{top + row + 1}".encode() + end)
+                time.sleep(0.08)  # as long as a finger holds it
+
+        self.assertTrue(wait_for(lambda: "/work" in lines()[-1], 10), lines())
+        for _ in range(3):  # tmux's menu takes the release of the right click too: every second one did nothing
+            self.seen.clear()
+            click("one", button=2)
+            self.assertTrue(wait_for(lambda: b"New terminal" in self.seen, 3), bytes(self.seen[-2000:]))
+            os.write(self.fd, b"q")  # not esc: tmux holds it 0.5 s while the terminal has not answered its questions
+            time.sleep(0.3)
+        for times, tab, address in ((1, "two", "t2"), (2, "one", "t1"), (1, "two", "t2")):
+            self.seen.clear()
+            self.assertTrue(wait_for(lambda: "/work" in lines()[-1], 10), lines())
+            click("/work", times)
+            self.assertTrue(wait_for(lambda: b"sub/" in self.seen, 10), bytes(self.seen[-2000:]))
+            time.sleep(hcgui.MOUSE_QUIET)
+            os.write(self.fd, b"q")
+            time.sleep(0.5)
+            click(tab)
+            self.assertTrue(wait_for(lambda: hcgui.current_target(self.win) == address, 3), (times, tab))
+            self.assertEqual(self.panes()[1], ids["view"])
+        self.assertEqual(self.t("display-message", "-p", "-t", ids["tabs"], "#{mouse_button_flag}").strip(),
+                         "1")  # a tab can still be dragged
+
 
 if __name__ == "__main__":
     unittest.main()
