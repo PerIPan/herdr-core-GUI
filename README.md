@@ -360,8 +360,8 @@ folder's name.
 - Active folder: while herdr-core does not tell it (a program with admin rights, such as `top`), the last one it told,
   else the folder the terminal was started in.
 - tmux sits between Ghostty and the terminal: Ghostty's scrollback and search see what tmux draws.
-- Not tried in Ghostty itself: drops, the files window and its copy, and the keychain warning with a really locked
-  keychain. The tests use a stand-in `hc`.
+- Not tried in Ghostty itself: drops, and the keychain warning with a really locked keychain. The tests use a
+  stand-in `hc`.
 
 ## Tests
 
