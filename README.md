@@ -81,7 +81,12 @@ rights asked. Machines and agents in the images are made up.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/tabmenu-dark.png">
-  <img src="docs/tabmenu-light.png" width="650" alt="The menu of the tab server, on the line below the tabs">
+  <img src="docs/tabmenu-light.png" width="650" alt="A right click on the tab server: its menu at the pointer, with New terminal, Split right, Files, Rename, Move to space and Close">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/files-dark.png">
+  <img src="docs/files-light.png" width="650" alt="The files window over hcGUI: the folder ~/dev/api on me@mini as a tree, two folders open, the file health.ts selected">
 </picture>
 
 ## Status needs agents that report it
