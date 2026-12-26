@@ -220,7 +220,7 @@ if [ -z "$home" ]; then
     echo "  usage:  off (optional): a statusLine per Claude config folder, README: 5-hour usage"
   fi
   command -v jq >/dev/null 2>&1 || [ -x /usr/bin/jq ] || [ -x /opt/homebrew/bin/jq ] ||
-    echo "  jq:     not found; the usage lines and role assignment need it"
+    echo "  jq:     not found; the usage lines, role assignment and voice need it"
 else
   echo "  usage:  optional, set up on $home: README: 5-hour usage"
 fi

@@ -54,6 +54,19 @@ Only when the person wants them (README: Role assignment), on each machine and a
 - Check: `hc label <terminal> role="Say the word papaya"` on a terminal the person names, one prompt there, then
   `hc label <terminal> role=`.
 
+### Voice (optional)
+
+Only when the person wants it (README: Voice). It needs OpenWhisperer 2.2.0 or newer on the Mac hcGUI runs on: the
+person installs that themselves, from its own README. The hooks are the two above; no others. On another machine
+OpenWhisperer's own hook is not needed.
+
+- Set up already for roles: only bring `role.sh` up to date on each machine (`git -C ~/.local/share/hcgui pull`).
+- An agent on the Mac hcGUI runs on that is connected in OpenWhisperer (Settings, Agents) is read aloud by OpenWhisperer, not
+  by hcGUI: typed prompts too if set so there. Tell the person; Disconnect there leaves it to
+  hcGUI, and the two hooks are then needed on that Mac too.
+- Check: with voice on, one dictated prompt in a Claude Code terminal. `hc get <terminal>` shows a label `voice` until the
+  prompt is sent; its answer ends with a line that starts with 🔊.
+
 ## 4. Never
 
 - Edit Ghostty's config or `~/.tmux.conf` (hcGUI reads neither).

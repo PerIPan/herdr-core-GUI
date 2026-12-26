@@ -11,6 +11,10 @@ The things one would not find by looking. Every key and setting: [README.md](REA
   answered.
 - **The sidebar's keys work while it has the keyboard:** click a heading, such as `spaces`. A click on a row shows that
   terminal and gives the keyboard to it. `i`, or a click on `(i)` at the bottom, lists the keys.
+- **Speak, and it speaks back; type, and it stays silent.** With OpenWhisperer on this Mac, the setup in README (Voice) and voice on (`l`): the answer to a
+  dictated prompt is read aloud when the agent finishes, also behind another tab: then with who speaks first, its own
+  name or its space's. `p` reads the last answer again. Voice in an agent's menu
+  picks who speaks: one voice for each role, or for one agent.
 - **Closing a window ends nothing.** Terminals and agents run on in herdr-core; the next window shows them again. Only End
   terminal, Delete space and Close end something, each after a `y`.
 - **`t` on a space shows its team:** who works in which folder, on which branch, and why a blocked one waits. Two
@@ -26,15 +30,17 @@ The things one would not find by looking. Every key and setting: [README.md](REA
 - Four sections can be hidden, and come back by the same key: `v` servers, `g` agents, `w` dev servers, `u` usage lines.
   A hidden section's Show is also in every right-click menu.
 - `z` gives the whole window to the terminal. The line on top, `‹ back`, ends it with a click.
-- `c` folds the sidebar to a strip of dots, a second `c` hides it. `›` in the tab bar brings it back.
+- `c` folds the sidebar to a strip of dots, a second `c` hides it. `› open sidebar` on the last line of the window, or `›`
+  in the tab bar, brings it back.
 - Two windows show two terminals side by side. Names, order and hidden sections are the same in both.
 
 ## What the colours do not say
 
 - **Grey, hollow dot on an agent:** it reports no status. Claude Code needs 2.1.295 or newer and must run in a herdr-core
   terminal, without `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`.
-- **Orange:** the agent waits for its subscription's limit to reset. Nothing to answer. Needs the
-  [subscription lines](SETUP-USAGE.md); without them it stays yellow, `working`.
+- **Cyan:** the agent waits for its subscription's limit to reset. Nothing to answer. For all agents of a
+  subscription it needs the [subscription lines](SETUP-USAGE.md); without them, only an agent that says itself
+  that its limit is reached shows it.
 - **A space's dot is its most urgent agent's.** Red on a space: look inside.
 - **Red line about the keychain:** Claude Code on that machine cannot read its login and bills the API instead. Unlock
   the keychain there.

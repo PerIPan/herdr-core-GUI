@@ -1,7 +1,7 @@
 #!/bin/sh
 # role.sh: a Claude Code hook that hands a session the role of its herdr-core terminal, set in hcGUI (right click on
-# an agent, "Role assignment"). It types nothing into the terminal: what it prints is added to the session's
-# context. It always ends with exit 0.
+# an agent, "Role assignment"), and asks for a line to read aloud when the prompt was dictated (hcGUI's voice). It
+# types nothing into the terminal: what it prints is added to the session's context. It always ends with exit 0.
 #
 # Put in the settings.json of the Claude Code config folder on the machine where Claude Code runs, once for each of
 # the two events, beside the hooks that are there already:
@@ -29,6 +29,12 @@
 # no hook hears of it. Claude Code takes at most 10,000 characters from a hook: of a longer file the description and
 # the path are given.
 #
+# Voice: hcGUI gives the terminal the label "voice" (the time, in seconds) when somebody dictates into it. The next
+# prompt takes the label off and, unless it is older than 10 minutes, asks for a last line that starts with a
+# loudspeaker. "<time>-<SHA-256 of the dictated words>": only when the prompt is these words, nothing added or changed.
+# ${HCGUI_STATE:-$HOME/.local/state/hcgui}/voice/<terminal> then holds where Claude Code keeps the conversation and
+# "asked", for hcGUI to read that line. No label and no such file: nothing.
+#
 # Outside herdr-core (no HC_TERMINAL_ID), without jq or without an answer from hc: nothing. Nothing either in a run
 # without a person (`claude -p`, the Agent SDK): started from an agent's shell it has that terminal's id, not its role.
 
@@ -53,6 +59,11 @@ case $hc in /*) ;; *) hc=$HOME/.local/bin/hc ;; esac
 
 field() {
   printf '%s' "$input" | "$jq" -r --arg k "$1" '.[$k] // "" | if type == "string" then . else "" end' 2>/dev/null
+}
+# the prompt's SHA-256, without the spaces around it: how OpenWhisperer names the note of a dictation
+hashed() {
+  printf '%s' "$input" | "$jq" -j '.prompt // "" | tostring | gsub("\\A\\s+|\\s+\\z"; "")' 2>/dev/null |
+    if [ -x /usr/bin/shasum ]; then /usr/bin/shasum -a 256; else sha256sum; fi 2>/dev/null | /usr/bin/head -c 64
 }
 event=$(field hook_event_name)
 from=$(field source)
@@ -84,6 +95,49 @@ esac
 info=$("$hc" get "$id" </dev/null 2>/dev/null) || exit 0
 role=$(printf '%s' "$info" | "$jq" -r '.labels.role // "" | if type == "string" then . else "" end
   | gsub("[[:cntrl:]]+"; " ") | gsub("^ +| +$"; "") | .[0:2000]' 2>/dev/null) || exit 0
+
+# voice, before the role: it has nothing to do with it
+spoken=
+case $info in *'"voice"'*) spoken=$(printf '%s' "$info" | "$jq" -r '.labels.voice // "" | tostring' 2>/dev/null) ;; esac
+note=${dir%/roles}/voice/$id
+sent=1 # by a person: a turn Claude Code starts itself (a task ended, a wake-up) leaves label and note as they are
+case $at:$from in prompt:system | prompt:loop_wakeup | prompt:schedule_wakeup) sent= ;; esac
+if [ -z "$sent" ] && [ -n "$spoken" ] && [ ! -f "$note" ]; then # hcGUI looks for the note to tell if this script runs
+  mkdir -p "${note%/*}" 2>/dev/null && printf '\n\n' >"$note" 2>/dev/null
+fi
+if [ -n "$sent" ] && { [ -n "$spoken" ] || [ -f "$note" ]; }; then
+  path=$(field transcript_path)
+  asked=
+  case $from in compact) asked=$(/usr/bin/sed -n 2p "$note" 2>/dev/null) ;; esac # in the middle of a turn
+  if [ "$at" = prompt ] && [ -n "$spoken" ]; then
+    "$hc" label "$id" voice= </dev/null >/dev/null 2>&1
+    words=
+    case $spoken in *-*) words=${spoken#*-} spoken=${spoken%%-*} ;; esac
+    case $spoken in
+      *[!0-9]* | 0* | ???????????*) ;; # no time
+      *)
+        age=$(($(date +%s) - spoken))
+        if [ "$age" -le 600 ] && [ "$age" -ge -600 ] && { [ -z "$words" ] || [ "$words" = "$(hashed)" ]; }; then
+          asked=asked
+        fi
+        ;;
+    esac
+  fi
+  case $path in *"
+"*) path= ;; esac
+  mkdir -p "${note%/*}" 2>/dev/null && printf '%s\n%s\n' "$path" "$asked" >"$note" 2>/dev/null
+  find "${note%/*}" -type f -mtime +30 -exec rm -f {} + 2>/dev/null
+  if [ -n "$asked" ]; then
+    cat <<'EOT'
+This prompt was dictated, and the last line of your answer to it is read aloud. When you finish, end your reply with one
+last line starting with 🔊: what you would say to someone not looking at the screen. One sentence, two at most, under 200
+characters, in English. First the result: what you found, what works, or what failed and why, never better than it is.
+Then, only if something waits for them, the one question or choice, naming the options. Plain words and round numbers,
+units written out. No code, file names, paths, links, lists, symbols or emoji. Nothing after it. The rest of the answer
+stays as usual, and later answers have no such line unless this is said again.
+EOT
+  fi
+fi
 
 remember() {
   mkdir -p "$dir" 2>/dev/null && printf '%s' "$role" >"$seen" 2>/dev/null

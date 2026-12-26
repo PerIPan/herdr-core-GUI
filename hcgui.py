@@ -67,7 +67,8 @@ Move to space, Delete space / Forget server / End terminal, as the row allows; H
 on a row of that section; Show servers, agents, dev servers or usage in every menu while that one is hidden), n new
 shell, e rename, d delete, s new space, m move an agent,
 v show or hide the servers, g the agents, w the dev servers, u the usage lines (also a right click on one: its
-menu, Rename, Refresh, Hide usage), c one step smaller (open, strip, hidden; also a click on "‹" on its last line), o open
+menu, Rename, Refresh, Hide usage), l voice on or off and p the shown agent's last answer aloud (both only with
+OpenWhisperer on this Mac: Voice), c one step smaller (open, strip, hidden; also a click on "‹" on its last line), o open
 the strip again (also a click on "›" on the line above), q hide (the same as hidden: the program ends), z zoom,
 [ ] (also - =) the separator up or down, r refresh (also the keychain, the dev servers and the usage), ? the list
 of keys, then the account marks and what the status dots' colours mean (also a click on the "(i)" at the end of the
@@ -77,8 +78,8 @@ terminal's hc id for NOTICE_SECONDS (show_hints; also each time a terminal is ne
 click on a tab (or in the view: the shown terminal) its menu (New terminal, Rename, Move to space, Close; Close
 asks for "y"; Sort by name while the tabs were dragged), clicks only: keys typed then go on to the view; a tab dragged
 left or right keeps its place (order.json, TabDrag);
-a paste (a dropped file) in the sidebar or the tab bar goes on to the view too; without a sidebar, c or o (also a click on "›" at its left edge) brings the sidebar
-back, open. z gives the whole window to the shown terminal (tmux's zoom); a click on the line it shows on top
+a paste (a dropped file) in the sidebar or the tab bar goes on to the view too; without a sidebar, c or o (also a
+click on "›" at its left edge, or on the window's last line, "› open sidebar") brings it back, open. z gives the whole window to the shown terminal (tmux's zoom); a click on the line it shows on top
 ("‹ back") brings the panes back.
 
 The separator (the line between the upper part and the agents) can be moved: a press on it, the pointer moved with
@@ -115,6 +116,7 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import curses
+import datetime
 import errno
 import fcntl
 import json
@@ -137,9 +139,11 @@ import traceback
 import time
 import tty
 import unicodedata
+from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import (Any, Callable, Collection, Deque, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set,
+                    Tuple, Union)
 
 
 def env_int(name: str, default: int, low: int, high: int) -> int:
@@ -224,9 +228,10 @@ TEAM_PROBLEMS = ("blocked", "error")  # listed first, with the reason
 HC_CLAUDE = "claude"  # hc's word for a Claude Code it started (`hc run claude`) before its first status report
 # hcGUI's own word: Claude Code says "working" while it waits for its subscription's limit to reset (at_limit)
 AT_LIMIT = "at limit"
+LIMITED = ("working", "done", "idle")  # the statuses AT_LIMIT is drawn for: blocked and error still need the owner
 STATUS_ORDER = ("blocked", "error", AT_LIMIT, "working", "done", "idle")
-# status -> colour pair (1 red, 2 green, 3 yellow, 4 blue, 5 orange: ASK_PAIR); anything else is dim.
-STATUS_COLOR = {"blocked": 1, "error": 1, AT_LIMIT: 5, "working": 3, "done": 2, "idle": 4}
+# status -> colour pair (1 red, 2 green, 3 yellow, 4 blue, 6 cyan); anything else is dim. 5 is no status: ASK_PAIR
+STATUS_COLOR = {"blocked": 1, "error": 1, AT_LIMIT: 6, "working": 3, "done": 2, "idle": 4}
 ASCII_GLYPHS = {"›": ">", "‹": "<", "●": "*", "○": "o", "│": "|", "·": ".", "←": "<", "→": ">", "↑": "^", "↓": "v",
                 "…": "~", "─": "-", "▸": ">", "▾": "v", "⌘": "cmd+", "⇧": "shift+", "⌥": "opt+", "↵": "enter", "┌": "+", "┐": "+",
                 "└": "+", "┘": "+", "¹": "1", "²": "2", "³": "3"}
@@ -238,6 +243,10 @@ ENGINE_GRACE = 3.0
 # A double click is two presses: after a press opened, closed or used the menu or the list of keys, or folded or
 # opened the sidebar, presses are dropped for this long, so the second one never acts on what is under it now.
 MOUSE_QUIET = 0.4
+# A sidebar brought back by a click drops presses for this long: its "‹ fold" is where "› open sidebar" was, and the
+# second press of a slow double click folded it again at once.
+BACK_QUIET = 0.6
+BACK_ENV = "HCGUI_BACK"  # set for such a sidebar (split_sidebar)
 # A drag of the separator with no mouse event for this long: the next move is taken for the press of a new click whose
 # drag lost its release (mouse_route), and the drag is dropped. A hand that held the line still this long and moves on
 # sees it go back and drags again.
@@ -269,6 +278,13 @@ class Term:
     title: str = ""  # the display name from names.json ("" = none)
     turn: int = 0  # hc's count of the times its status left "working": a "done" is new when this moved on
     mark: str = ""  # the account mark (account_mark): "¹", "²", "³" or ""
+    limited: bool = False  # its subscription is used up until the reset (at_limit)
+
+    @property
+    def look(self) -> str:
+        """The status to draw (dot, word): hc's, but AT_LIMIT for one that cannot go on. What it asks for and what was
+        looked at (needs_you, mark_seen) go by hc's status."""
+        return AT_LIMIT if self.limited and self.status in LIMITED else self.status
 
     @property
     def label(self) -> str:
@@ -299,6 +315,7 @@ class Info:
     created: int = 0  # when it started (hc's created_ms; 0: not known)
     role: str = ""  # its label "role": "agent:<name>" or the role in words (role.sh hands it to Claude Code)
     folder: str = ""  # the folder the program in front runs in ("": hc does not tell; active_folder)
+    since: int = 0  # when its status last changed (hc's status_ms; 0: not known)
 
 
 @dataclass
@@ -434,7 +451,10 @@ def parse_info(raw: str, address: str) -> Info:
     account = labels.get("account") if isinstance(labels, dict) else None
     pane = labels.get("pane") if isinstance(labels, dict) else None
     role = labels.get("role") if isinstance(labels, dict) else None
-    created = data.get("created_ms")
+    def moment(key: str) -> int:
+        value = data.get(key)
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
     parent = data.get("parent")
     parent = parent.strip() if isinstance(parent, str) else ""
     if parent and "/" not in parent and "/" in address:
@@ -443,8 +463,9 @@ def parse_info(raw: str, address: str) -> Info:
                 data.get("die_with_parent") is not False,
                 printable(account.strip()) if isinstance(account, str) else "", parse_foreground(data.get("foreground")),
                 pane.strip() if isinstance(pane, str) and pane.strip() == RIGHT_PANE else "",
-                created if isinstance(created, int) and not isinstance(created, bool) and created > 0 else 0,
-                printable(role.strip()) if isinstance(role, str) else "", front_folder(data.get("foreground")))
+                moment("created_ms"),
+                printable(role.strip()) if isinstance(role, str) else "", front_folder(data.get("foreground")),
+                moment("status_ms"))
 
 
 def front_folder(value: object) -> str:
@@ -710,7 +731,7 @@ def title_escape(title: str) -> bytes:
 
 def summary_status(terms: Sequence[Term]) -> str:
     """The most urgent status in a group: blocked/error, at limit, working, done, idle; "" when none has one."""
-    present = {t.status for t in terms}
+    present = {t.look for t in terms}
     return next((s for s in STATUS_ORDER if s in present), "")
 
 
@@ -871,11 +892,64 @@ def account_marks(terms: Sequence[Term], infos: Mapping[str, Info], machines: Se
     return out
 
 
-def at_limit(terms: Sequence[Term], infos: Mapping[str, Info], used_up: Collection[str]) -> List[Term]:
-    """The terminals, with AT_LIMIT as the status of each Claude Code that calls itself working on a subscription
-    (its label "account") in `used_up`: it waits for the reset, and says so only on its screen (seen with 2.1.358)."""
-    return [replace(t, status=AT_LIMIT) if t.status == "working" and t.agent == CLAUDE_AGENT
-            and infos.get(t.address, Info()).account in used_up else t for t in terms]
+def at_limit(terms: Sequence[Term], infos: Mapping[str, Info], used_up: Collection[str],
+             stopped: Collection[str] = ()) -> List[Term]:
+    """The terminals, each Claude Code marked `limited` that cannot go on until its subscription's reset: one that says
+    so itself (`stopped`: addresses, limit_end), and all on a subscription (label "account") in `used_up`. hc calls
+    them working or done, as any other."""
+    return [replace(t, limited=True) if t.agent == CLAUDE_AGENT
+            and (t.address in stopped or infos.get(t.address, Info()).account in used_up) else t
+            for t in terms]
+
+
+# What Claude Code (seen with 2.1.354 to 2.1.358) says below its input box once its usage is up: "⚠ Usage limit reached ·
+# limit resets 5am · …". Only there: an agent that writes about limits has such words above it.
+LIMIT_NOTICE = re.compile(r"Usage limit reached · limit resets (?:([A-Z][a-z]{2}) (\d{1,2})(?:, (\d{4}))?,?(?: at)? )?"
+                          r"(?:(\d{1,2})(?::(\d\d))? ?([ap])m)?")
+BOX_LINE = re.compile(r"\s*─{10}")
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+LIMIT_SAME = 900.0  # seconds a notice's time and a subscription's saved reset may differ: the notice is rounded
+WEEK_NEAR = 90  # the saved share of the week from which a notice with the week's reset can mean the week's limit
+
+
+def limit_end(screen: str, since: float) -> float:
+    """When the agent on `screen` can go on (seconds since 1970), by its notice: the first such time after `since`, when
+    its last turn ended, so a notice left standing after the reset counts no more. 0: no notice; endless: a time that
+    cannot be read (then until the notice goes)."""
+    lines = screen.splitlines()
+    box = next((i for i in range(len(lines) - 1, -1, -1) if BOX_LINE.match(lines[i])), None)
+    found = LIMIT_NOTICE.search(" ".join(line.strip() for line in lines[box + 1:])) if box is not None else None
+    if found is None:
+        return 0.0
+    month, day, year, hour, minute, half = found.groups()
+    if hour is None or (month and month not in MONTHS):
+        return float("inf")
+    start = datetime.datetime.fromtimestamp(since)
+    try:
+        end = start.replace(hour=int(hour) % 12 + (12 if half == "p" else 0), minute=int(minute or 0), second=0,
+                            microsecond=0)
+        if month:
+            end = end.replace(year=int(year or end.year), month=MONTHS.index(month) + 1, day=int(day))
+            if not year and end < start - datetime.timedelta(days=180):  # said in December of January
+                end = end.replace(year=end.year + 1)
+        elif end <= start:
+            end += datetime.timedelta(days=1)
+    except ValueError:
+        return float("inf")
+    return end.timestamp()
+
+
+def subscriptions_up(usage: Sequence["Usage"], ends: Mapping[str, float], infos: Mapping[str, Info],
+                     now: float) -> FrozenSet[str]:
+    """The subscriptions that are used up: by their saved numbers (Usage.used_up), and those one of whose agents says so
+    (`ends`: address -> limit_end). The second because an idle agent can save its older, lower number again. Its reset
+    must be that subscription's, as a session may run on another login than its label says. The limit of one model alone
+    (Fable's) has the week's reset too, and the notice does not say which it is: then the week must be nearly used."""
+    said = {(infos.get(a, Info()).account, end) for a, end in ends.items() if end > now}
+    return frozenset(u.name for u in usage if u.used_up(now) or any(
+        name == u.name and (abs(end - u.resets_at) <= LIMIT_SAME
+                            or u.week >= WEEK_NEAR and abs(end - u.week_resets_at) <= LIMIT_SAME)
+        for name, end in said))
 
 
 def with_mark(name: str, mark: str, room: int) -> str:
@@ -1270,7 +1344,7 @@ class Member:
     @property
     def state(self) -> str:
         """The status to draw: hc's, but for one that waits for its limit while it says it works."""
-        return AT_LIMIT if self.limit and self.status == "working" else self.status
+        return AT_LIMIT if self.limit and self.status in LIMITED else self.status
 
     @property
     def place(self) -> str:
@@ -1395,6 +1469,7 @@ USAGE_NAME = re.compile(r"[A-Za-z0-9._-]{1,32}")  # as usage.sh: it is the file'
 USAGE_MAX = 6  # subscriptions drawn at most
 USAGE_RESETS_MAX = 10 ** 10  # a resets_at after the year 2286 is junk (no reset time is drawn; it says only "passed")
 USAGE_HIGH = 95  # from it the line is red (the keychain warning's colour); dim always, as the owner asked (24 Nov)
+USED_UP = 99  # from it a subscription counts as used up (owner, 26 Dec): the last saved number is often just below 100
 # Lines the list keeps before usage lines are drawn: both parts of the separator (rule_limits: "spaces" and a row,
 # the line, "agents" and a row). Below that the usage lines go, all of them: never half the subscriptions.
 USAGE_LIST_MIN = 5
@@ -1414,7 +1489,7 @@ class Usage:
 
     def used_up(self, now: float) -> bool:
         """Is one of its two limits reached, and not reset yet?"""
-        return self.used >= 100 and self.resets_at > now or self.week >= 100 and self.week_resets_at > now
+        return self.used >= USED_UP and self.resets_at > now or self.week >= USED_UP and self.week_resets_at > now
 
     def percent(self, now: float) -> int:
         """The share to draw, a whole number (half up), 0-100. A window whose resets_at has passed: 0 (the next
@@ -1973,7 +2048,7 @@ def usage_switch(shown: bool) -> Entry:
 
 def menu_entries(item: Item, group: Optional[Group], first: str = FIRST, servers: bool = False,
                  agents: bool = True, devs: bool = True, usage: bool = True, claude: bool = False,
-                 team: bool = False) -> List[Entry]:
+                 team: bool = False, voice: Optional[bool] = None) -> List[Entry]:
     """The menu of a row: its own entries (menu_actions), then the switch of its own section while that section is
     shown ("Hide servers" on a server row or "+ add server", "Hide agents" on an agent, "Hide dev servers" on a dev
     server), then "Show …" for every section hidden now (`servers`, `agents`, `devs`, `usage`: shown now): a hidden
@@ -1981,7 +2056,8 @@ def menu_entries(item: Item, group: Optional[Group], first: str = FIRST, servers
 
     A usage line's own menu (usage_item, a right click on one) has only "Rename" (that subscription's display name),
     "Refresh" (the same as r) and "Hide usage". HCGUI_USAGE=0: the caller passes `usage` True (no entry). `claude`:
-    the row's terminal runs Claude Code (ROLE). `team`: the row is a space or an agent of one (TEAM)."""
+    the row's terminal runs Claude Code (ROLE). `team`: the row is a space or an agent of one (TEAM). `voice`: is voice
+    on (its switch, "Read aloud" and "Voice", for Claude Code)? None: OpenWhisperer is not on this Mac."""
     if item.kind == USAGE_KIND:
         return [USAGE_RENAME, USAGE_REFRESH, usage_switch(True)]
     section = menu_section(item, group)
@@ -1989,7 +2065,8 @@ def menu_entries(item: Item, group: Optional[Group], first: str = FIRST, servers
                                     ("devs", devs_entry(True), devs)) if name == section and shown]
     hidden = [e for e, shown in ((servers_entry(False), servers), (agents_entry(False), agents),
                                  (devs_entry(False), devs), (usage_switch(False), usage)) if not shown]
-    return menu_actions(item, group, first, claude, team) + own + hidden
+    aloud = [SAY_ENTRY, SPEAKER, voice_entry(voice)] if claude and voice is not None else []
+    return menu_actions(item, group, first, claude, team) + aloud + own + hidden
 
 
 def menu_section(item: Item, group: Optional[Group]) -> str:
@@ -2267,7 +2344,7 @@ HELP_TEXT_X = 9  # the column a "?" line's text starts at: a space, the 7-column
 # The status dots, last in the "?" list, as dot_attr draws them (STATUS_COLOR; summary_status for a space or server
 # row): (a status of that colour, the dot, its colour word, what it means). Cut to the 20 columns of text a
 # 30-column sidebar has; README's "Status dots" says the same in full. "" is no status: the hollow dot, dim (grey).
-DOT_HELP = (("blocked", "●", "red", "blocked, error"), (AT_LIMIT, "●", "orange", "at limit"),
+DOT_HELP = (("blocked", "●", "red", "blocked, error"), (AT_LIMIT, "●", "cyan", "at limit"),
             ("working", "●", "yellow", "working"),
             ("done", "●", "green", "done, to read"), ("idle", "●", "blue", "idle, no news"),
             ("", "○", "grey", "no status"))
@@ -2285,19 +2362,22 @@ class HelpLine:
     dim: bool = False
     status: Optional[str] = None
     spans: Tuple[Tuple[int, int], ...] = ()
+    link: str = ""  # a page a click on this line's words opens (open_page); they are drawn underlined
 
 
 def help_entries(names: Optional[Mapping[str, str]] = None) -> List[Tuple[str, str]]:
     """The "?" list's key lines: KEY_HELP, then the account marks (mark_legend; none while no mark is set), each
-    subscription by its display name in `names` (names.json)."""
-    return list(KEY_HELP) + mark_legend(names=names)
+    subscription by its display name in `names` (names.json). Voice's keys are not among them (VOICE_HELP)."""
+    return [*KEY_HELP, *mark_legend(names=names)]
 
 
 def help_rows(width: int, height: int, names: Optional[Mapping[str, str]] = None) -> List[HelpLine]:
     """The "?" list in `width` columns and `height` lines: a title, then one key per line, the key in a column of
-    its own, then the status dots (DOT_HELP under DOT_TITLE, then DOT_NOTE). When the lines do not all fit, the last
-    one that does says "…" (any key closes the list, so it never scrolls; the sidebar is full height, so this only
-    happens on a short window, and the dots, last, go first). `names`: the display names (help_entries)."""
+    its own, then the status dots (DOT_HELP under DOT_TITLE, then DOT_NOTE), then, with OpenWhisperer on this Mac, voice:
+    a feature of its own, so VOICE_GAP empty lines, VOICE_TITLE, VOICE_HELP and a link to OpenWhisperer's page
+    (VOICE_LINK). On a short pane that gap shrinks to one
+    line first; when the lines still do not all fit, the last one that does says "…" (any key closes the list, so it
+    never scrolls), and what is last goes first. `names`: the display names (help_entries)."""
     if width <= 0 or height <= 0:
         return []
     # the key column is 7 wide; an ASCII stand-in that is longer ("cmd+shift+enter") pushes its text along
@@ -2308,6 +2388,11 @@ def help_rows(width: int, height: int, names: Optional[Mapping[str, str]] = None
     rows += [HelpLine(f" {glyph(dot).ljust(7)} {word}: {meaning}", status=status,
                       spans=((1, 1), (HELP_TEXT_X, len(word)))) for status, dot, word, meaning in DOT_HELP]
     rows.append(HelpLine(" " + DOT_NOTE, dim=True))
+    if voice_app():
+        gap = max(1, min(VOICE_GAP, height - len(rows) - 2 - len(VOICE_HELP)))
+        rows += [HelpLine("")] * gap + [HelpLine(" " + VOICE_TITLE, dim=True)]
+        rows += [HelpLine(f" {key.ljust(7)} {text}") for key, text in VOICE_HELP]
+        rows.append(HelpLine(" " + VOICE_LINK_TEXT, link=VOICE_LINK))
     out = []
     for row in rows:
         text = clip(row.text, width)
@@ -2466,9 +2551,11 @@ def help_column(label: str, width: int) -> int:
 
 def sidebar_hit(y: int, arrow_y: int, open_y: int, rows: Mapping[int, Item], x: int = -1,
                 help_x: int = -1, rule_y: int = -1, keychain_y: int = -1,
-                usage_ys: Sequence[int] = ()) -> Tuple[str, Optional[Item]]:
+                usage_ys: Sequence[int] = (),
+                voice_at: Tuple[int, int] = (-1, -1)) -> Tuple[str, Optional[Item]]:
     """What a click at column x of line y of the sidebar hits: ("help", None) on HELP_SIGN at the end of the "‹" line
-    (help_x), ("step", None) anywhere else on the "‹" line (what c does), ("open", None) anywhere on the "›" line,
+    (help_x), ("voice", None) on voice's sign before it (voice_at), ("step", None) anywhere else on the "‹" line (what
+    c does), ("open", None) anywhere on the "›" line,
     ("rule", None) anywhere on the separator's line (rule_y: a drag starts there; never a row, never a menu),
     ("keychain", None) anywhere on the keychain warning (keychain_y), ("usage", None) anywhere on a usage line
     (usage_ys: a right click opens its menu, a left click does nothing), ("item", the item drawn on that line) or
@@ -2478,6 +2565,8 @@ def sidebar_hit(y: int, arrow_y: int, open_y: int, rows: Mapping[int, Item], x: 
     if y in usage_ys:
         return ("usage", None)
     if arrow_y >= 0 and y == arrow_y:
+        if 0 <= voice_at[0] <= x < voice_at[1]:
+            return ("voice", None)
         return ("help", None) if 0 <= help_x <= x < help_x + len(HELP_SIGN) else ("step", None)
     if open_y >= 0 and y == open_y:
         return ("open", None)
@@ -2825,7 +2914,7 @@ def tab_hint(room: int, alone: bool = False) -> str:
 def tab_keys(alone: bool = False) -> str:
     """The tab bar's "?": all of its keys in one notice line (its hint line drops some when the pane is narrow)."""
     keys = ("←→ h l switch · enter ↓ focus · a, ⇧F10 or right click: menu (←→ enter) · f files · "
-            "⌥space next that needs you · z zoom (a click on "
+            + (f"{SAY_KEY} read aloud · " if voice_app() else "") + "⌥space next that needs you · z zoom (a click on "
             "the top line ends it)")
     return "keys: " + ("c o sidebar · " if alone else "") + keys
 
@@ -2961,16 +3050,18 @@ DELETE_HOLD = 0.5
 DELETE_NO = "cancelled: nothing ended"  # d's question went unanswered (any other key, a click, a paste)
 
 
-def tab_menu_entries(kind: str, ordered: bool = False, right: bool = False) -> List[Entry]:
+def tab_menu_entries(kind: str, ordered: bool = False, right: bool = False, aloud: bool = False) -> List[Entry]:
     """The menu of a tab (and of the shown terminal, a right click in the view): New terminal (in the tab bar's space
     or server), "Split right" (`right`: the tab has no right pane yet, RIGHT_PANE), Files (the files window of its
     folder), Rename, Move to space (only in a space), Close, and "Sort by name" while the tabs were dragged into an
     order of their own (`ordered`). Clicks pick; the keys are the sidebar's for the same actions, kept only to match
-    its entries (the tab menu takes no keys). The right pane's shell has no menu: its header asks Close (RightHead)."""
+    its entries (the tab menu takes no keys). The right pane's shell has no menu: its header asks Close (RightHead).
+    `aloud`: "Read aloud" too (Claude Code, OpenWhisperer on this Mac)."""
     entries = [Entry("new", "New terminal", "n")] + ([Entry("right", "Split right", "")] if right else [])
     entries += [Entry("files", "Files", "f"), Entry("rename", "Rename", "e")]
     if kind == "space":
         entries.append(Entry("move", "Move to space", "m"))
+    entries += [SAY_ENTRY] if aloud else []
     return entries + [Entry("close", "Close", "d")] + ([Entry("sort", "Sort by name", "")] if ordered else [])
 
 
@@ -3005,7 +3096,9 @@ def menu_entry_at(segs: Sequence[Seg], x: int) -> Optional[int]:
 
 def tab_entries(snap: Mapping[str, object], address: str) -> List[Entry]:
     """The menu entries of the tab at `address` as the snapshot has it now (tab_menu_entries)."""
-    return tab_menu_entries(str(snap.get("kind") or ""), bool(snap.get("ordered")), right=not right_of(snap, address))
+    aloud = (tab_of(snap, address) or {}).get("agent") == CLAUDE_AGENT and voice_app()
+    return tab_menu_entries(str(snap.get("kind") or ""), bool(snap.get("ordered")), right=not right_of(snap, address),
+                            aloud=aloud)
 
 
 def tmux_text(text: str) -> str:
@@ -3021,8 +3114,11 @@ def menu_popup_args(menu: TabMenu, x: int, top: int) -> Optional[List[str]]:
     if not MENU_ADDRESS.fullmatch(menu.address) or not menu.entries:
         return None
     rows = len(menu.entries) + 2  # the borders; -y is the line below the menu
-    args = ["display-menu", "-O", "-M", "-x", str(max(0, x)), "-y", str(max(0, top) + rows),
-            "-T", " " + tmux_text(menu.label) + " "]
+    below = max(0, top) + rows
+    # Above the pointer (the line above `top`) when it does not fit below it: tmux would move it up, under the pointer, and
+    # letting the button go there closed it or, after a move of one cell, ran the entry under it (review, 26 Dec).
+    y = f"#{{?#{{e|>:{below},#{{window_height}}}},{top - 1},{below}}}" if top - 1 >= rows else str(below)
+    args = ["display-menu", "-O", "-M", "-x", str(max(0, x)), "-y", y, "-T", " " + tmux_text(menu.label) + " "]
     for e in menu.entries:
         line = f"{ASK_PICK}{e.action} {menu.address}"
         args += [e.label, "", f"run-shell -b 'printf \"{line}\\n\" >> \"$HCGUI_WINDOW/ask\"'"]
@@ -3512,7 +3608,7 @@ def make_snapshot(group: Group, now: float, servers: Optional[Mapping[str, str]]
         return usage_shown(label_of(t), names) if several and label_of(t) else ""
 
     def tab(t: Term) -> dict:
-        out = {"address": t.address, "label": t.shown, "status": t.status, "agent": t.agent,
+        out = {"address": t.address, "label": t.shown, "status": t.look, "agent": t.agent,
                "cwd": active_folder(t, infos), "start": t.cwd,
                "server": servers.get(t.machine, t.machine), "mark": t.mark, "own": t.label, "ends": ends(t),
                "account": account_of(t)}
@@ -3525,7 +3621,7 @@ def make_snapshot(group: Group, now: float, servers: Optional[Mapping[str, str]]
     return {"group": group.key, "name": group.name, "title": group.shown, "kind": group.kind, "machine": group.machine,
             "ordered": group.ordered,
             "server": servers.get(group.machine, group.machine), "cwd": group.cwd, "ts": now, "shown": shown,
-            "shown_title": shown_title, "names": {t.address: t.shown for t in everything},
+            "shown_title": shown_title, "asks": asking(shown, everything), "names": {t.address: t.shown for t in everything},
             "tabs": [tab(t) for t in group.terms if t.address not in in_pane],
             "panes": [tab(t) for t in group.terms if t.address in in_pane]}
 
@@ -3546,6 +3642,11 @@ def right_children(terms: Sequence[Term], infos: Mapping[str, Info]) -> Dict[str
     return out
 
 
+def asking(shown: str, terms: Sequence[Term]) -> str:
+    """The name of the shown agent while it waits for an answer, else "" (also one of another group than the tabs')."""
+    return next((t.shown for t in terms if t.address == shown and t.is_agent and t.status == "blocked"), "")
+
+
 def write_snapshot(group: Optional[Group], win: Path = WINDOW, now: Optional[float] = None,
                    servers: Optional[Mapping[str, str]] = None, shown: str = "", shown_title: str = NO_TITLE,
                    everything: Sequence[Term] = (), infos: Optional[Mapping[str, Info]] = None,
@@ -3553,7 +3654,7 @@ def write_snapshot(group: Optional[Group], win: Path = WINDOW, now: Optional[flo
     now = time.time() if now is None else now
     snap = make_snapshot(group, now, servers, shown, shown_title, everything, infos, names) if group else {
         "group": "", "name": "", "title": "", "kind": "", "machine": LOCAL, "server": LOCAL, "cwd": "", "ts": now,
-        "shown": shown, "shown_title": shown_title, "names": {}, "tabs": [], "panes": []}
+        "shown": shown, "shown_title": shown_title, "asks": asking(shown, everything), "names": {}, "tabs": [], "panes": []}
     write_atomic(win / "tabs.json", json.dumps(snap) + "\n")
 
 
@@ -3806,6 +3907,23 @@ def fetch_infos(addresses: Sequence[str], runner: Runner = None) -> Dict[str, Op
         return dict(zip(addresses, pool.map(one, addresses)))
 
 
+def fetch_limits(since: Mapping[str, float], runner: Runner = None) -> Dict[str, Optional[float]]:
+    """limit_end of each address, from its screen (`hc read`), side by side; `since`: address -> when its last turn
+    ended. None for one that failed: it never raises."""
+    runner = runner or run_hc
+
+    def one(address: str) -> Optional[float]:
+        try:
+            return limit_end(runner("read", address, timeout=5.0), since[address])
+        except Exception:  # noqa: BLE001 - one bad terminal must not stop the refresh
+            return None
+
+    if not since:
+        return {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(since))) as pool:
+        return dict(zip(since, pool.map(one, since)))
+
+
 def ask_terminal(term: Term, runner: Runner = None) -> Tuple[Optional[bool], Term]:
     """(does the terminal still run, the terminal with its status and turn as they are now) from `hc get`. None: no
     answer (its machine is too busy, or away)."""
@@ -3891,6 +4009,19 @@ def browser_enabled() -> bool:
     return os.environ.get("HCGUI_BROWSER", "1") != "0"
 
 
+def open_page(url: str) -> bool:
+    """Open one of hcGUI's own links (a constant of this file, never text from outside) in this Mac's default browser.
+    False when that is switched off (browser_enabled) or `open` could not start."""
+    if not browser_enabled():
+        return False
+    try:
+        subprocess.Popen(["/usr/bin/open", url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except OSError:
+        return False
+    return True
+
+
 def open_url(host: str, port: int) -> bool:
     """Open http://<host>:<port>/ in this Mac's default browser (open_url_args; raises ValueError for a bad host or
     port). False when that is switched off (browser_enabled) or `open` could not start."""
@@ -3969,6 +4100,13 @@ def focus_view(win: Path = WINDOW) -> None:
     focus_pane("view", win)
 
 
+def hidden_line(shown: bool) -> None:
+    """The window's last line, "› open sidebar", while the sidebar is hidden: tmux's status line, which a click there
+    turns into the line "sidebar" of the request file "ask" (hcgui.tmux.conf). Owner, 26 Dec: the "›" on top "is not
+    super visible", "maybe we need one at the bottom also, where about fold is"."""
+    tmux("set", "-g", "@hcgui_hidden", "1" if shown else "", ";", "set-hook", "-R", "window-layout-changed")
+
+
 def zoom_view(win: Path = WINDOW) -> str:
     """The "z" key: the whole window for the shown terminal (tmux's zoom). A line on top, "‹ back", brings the panes
     back on a click (hcgui.tmux.conf). Returns a notice instead when nothing is shown (no target, or the view is
@@ -3991,6 +4129,7 @@ KEY_NAMES = {curses.KEY_ENTER: "Enter", curses.KEY_BACKSPACE: "BSpace", curses.K
 TERMINFO_KEYS = {"LFT": "Left", "RIT": "Right", "UP": "Up", "DN": "Down", "HOM": "Home", "END": "End", "DC": "DC",
                  "IC": "IC", "PRV": "PPage", "NXT": "NPage"}
 MODIFIERS = {"2": "S-", "3": "M-", "4": "S-M-", "5": "C-", "6": "C-S-", "7": "C-M-", "8": "C-S-M-"}
+NOT_TYPED = "not typed: {} waits for an answer"  # dictated words, and the shown agent asks something
 FORWARD_GRACE = 0.3  # seconds after a key closed a right-click menu in which keys still go on to the view
 
 
@@ -4032,10 +4171,13 @@ def view_key_args(keys: Sequence[int], view: str) -> List[str]:
     return args
 
 
-def drain_keys(scr: "curses.window", limit: int = 4096) -> List[int]:
-    """The keys typed ahead and not read yet (mouse events are read and dropped)."""
+def drain_keys(scr: "curses.window", limit: int = 4096, quiet: int = 0) -> List[int]:
+    """The keys typed ahead and not read yet (mouse events are read and dropped). `quiet`: and those that still come,
+    until none did for that many ms."""
     keys: List[int] = []
     scr.nodelay(True)
+    if quiet:
+        scr.timeout(quiet)
     try:
         while len(keys) < limit:
             key = scr.getch()
@@ -4051,6 +4193,60 @@ def drain_keys(scr: "curses.window", limit: int = 4096) -> List[int]:
     return keys
 
 
+WORDS_QUIET = 80  # ms: a dictation program types a long text in parts, a few ms apart
+WORDS_MOST = 65536
+
+
+def note_words(win: Path = WINDOW) -> None:
+    """Dictated words go on to the shown terminal now: for Voice.settle, which else takes them for keys of hcGUI's."""
+    try:
+        write_atomic(win / "voice.words", f"{time.time()}\n")
+    except OSError:
+        pass
+
+
+def rest_of_words(scr: "curses.window", keys: Sequence[int]) -> List[int]:
+    """`keys`, typed at once (read_words), and all that follows them, enter perhaps. Passed on in parts they could
+    arrive in the wrong order: the terminal gets the keyboard with the first part, and the next ones directly."""
+    return [*keys, *drain_keys(scr, WORDS_MOST, WORDS_QUIET)]
+
+
+def typed_on(scr: "curses.window", key: int) -> List[int]:
+    """`key` and the keys typed ahead after it; all of a dictation, when they are the start of one."""
+    keys = [key, *drain_keys(scr)]
+    return rest_of_words(scr, keys) if len(keys) > 3 else keys
+
+
+def read_words(scr: "curses.window", key: int, question: bool = False) -> List[int]:
+    """`key` and the characters that came with it at once, when they are words a dictation program typed (it types
+    many characters in one go; a hand does not), else []: keys read to tell are given back. Words: 4 characters or
+    more, 3 of them different, so never a key held down (jjjj). `question`: one key would answer a question here;
+    any two characters at once are no answer then."""
+    if not 32 <= key < 256 or key == 127:
+        return []
+    keys = [key]
+    scr.nodelay(True)
+    try:
+        while True:
+            more = scr.getch()
+            if 32 <= more < 256 and more != 127:
+                keys.append(more)
+                continue
+            if question and len(keys) > 1 or len(keys) > 3 and len(set(keys)) > 2:
+                back, words = [more] if more != -1 else [], keys
+            else:
+                back, words = keys[1:] + ([more] if more != -1 else []), []
+            for one in reversed(back):
+                (getattr(scr, "unget", None) or curses.ungetch)(one)  # the tests' screen keeps its own queue
+            return words
+    finally:
+        scr.nodelay(False)
+        scr.timeout(LOOP_WAIT_MS)
+
+
+KEYS_AT_ONCE = 4096  # tmux refuses a command over 16 KB
+
+
 def send_keys_to_view(keys: Sequence[int], win: Path = WINDOW, pane: str = "") -> None:
     """Type `keys` into the view (or `pane`: the right pane, from its header, RightHead) and give it the
     keyboard: keys typed in a pane of hcGUI that were meant for the terminal (after a right click) are not lost. A
@@ -4058,7 +4254,11 @@ def send_keys_to_view(keys: Sequence[int], win: Path = WINDOW, pane: str = "") -
     view = pane or pane_id("view", win)
     if not view:
         return
-    tmux(*view_key_args([] if list(keys) == [27] else keys, view), "select-pane", "-t", view)
+    keys = [] if list(keys) == [27] else list(keys)
+    while len(keys) > KEYS_AT_ONCE:
+        tmux(*view_key_args(keys[:KEYS_AT_ONCE], view)[:-1])  # without the last ";"
+        keys = keys[KEYS_AT_ONCE:]
+    tmux(*view_key_args(keys, view), "select-pane", "-t", view)
 
 
 PASTE_START = [ord(c) for c in "[200~"]  # after the esc that bracketed paste starts with
@@ -4273,7 +4473,7 @@ def split_sidebar(win: Path, base: Path, env: Sequence[Tuple[str, str]], width: 
     if not target:
         return ""
     out = tmux("split-window", "-f", "-hb", "-d", "-l", str(max(1, width)), "-t", target, "-P", "-F", "#{pane_id}",
-               pane_command("sidebar", win, base, env))
+               pane_command("sidebar", win, base, [*env, (BACK_ENV, "1")]))
     new = (out or "").strip()
     if not PANE_ID.fullmatch(new):
         return ""
@@ -4391,6 +4591,42 @@ def open_popup(mode: str, title: str, columns: int, lines: int, win: Path, base:
         os.close(lock)
 
 
+def popup_open(win: Path = WINDOW) -> bool:
+    """Is a popup open over this window (open_popup)? It has the keyboard then, whatever tmux says of the panes."""
+    try:
+        lock = os.open(win / POPUP_LOCK, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(lock)
+
+
+class QuestionSign:
+    """The window's file "question.side" or "question.tabs": there while a question or a text field is open in that
+    pane, so words dictated with the keyboard there are no prompt (Voice.in_front)."""
+
+    def __init__(self, pane: str, win: Path) -> None:
+        self.path = win / f"question.{pane}"
+        self.shown: Optional[bool] = None
+
+    def show(self, is_open: bool) -> None:
+        if is_open == self.shown:
+            return
+        try:
+            if is_open:
+                write_atomic(self.path, "\n")
+            elif self.path.exists():
+                self.path.unlink()
+        except OSError:
+            return
+        self.shown = is_open
+
+
 def autosize_enabled() -> bool:
     """Do the sidebar and the tab bar size their panes? In tmux, unless HCGUI_AUTOSIZE=0."""
     return os.environ.get("HCGUI_AUTOSIZE", "1") != "0" and tmux_enabled()
@@ -4466,7 +4702,7 @@ def setup_curses(scr: "curses.window", right: bool = False, motion: bool = False
     try:
         curses.use_default_colors()
         for pair, color in ((1, curses.COLOR_RED), (2, curses.COLOR_GREEN), (3, curses.COLOR_YELLOW),
-                            (4, curses.COLOR_BLUE),
+                            (4, curses.COLOR_BLUE), (6, curses.COLOR_CYAN),
                             (ASK_PAIR, ORANGE if getattr(curses, "COLORS", 8) >= 256 else curses.COLOR_YELLOW)):
             curses.init_pair(pair, color, -1)
     except curses.error:
@@ -4750,6 +4986,1082 @@ def autoopen_enabled() -> bool:
 # ---------------------------------------------------------------------------------------------------------------
 # Engine: the data side. The sidebar is built on it; the tab bar runs one itself while its window has no sidebar.
 # ---------------------------------------------------------------------------------------------------------------
+# ---------------------------------------------------------------------------------------------------------------
+# Voice: OpenWhisperer reads the answer to a spoken prompt aloud
+# ---------------------------------------------------------------------------------------------------------------
+# OpenWhisperer (github.com/PerIPan/OpenWhisperer) hears and speaks on this Mac: it types what is said into the window in
+# front, and its server on 127.0.0.1 says a text. Owner, 26 Dec: "keep the voice feature, we are going to use
+# openwhisperer"; before that: "everything on the laptop", "so [it] would speak-out only if I spoke-in, right?". One round:
+#   1. OpenWhisperer types a dictation while this window is in front, and leaves a note of it (a file named after the
+#      SHA-256 of the words): the shown Claude Code terminal gets the label "voice" (the time).
+#   2. The prompt is sent: role.sh, the hook, sees the label, takes it off, notes in ~/.local/state/hcgui/voice/<id> on
+#      that machine where the conversation is kept, and asks for a last line that starts with VOICE_MARK.
+#   3. The turn ends, whichever tab is shown: that line (none: the answer's first sentence) goes to OpenWhisperer.
+# A typed prompt has no label, so nothing is said. An answer is said when its turn ends, whichever tab is shown then
+# (owner, 26 Dec; until then only the shown terminal's, and another tab stopped the voice): from a terminal that is not
+# the shown one with who speaks first (voice_name). Several are said one after the other: OpenWhisperer keeps the order
+# it gets them in. One that ends while somebody dictates is said after the dictation (Asked.held).
+# It runs in the tab bar's program: the sidebar may be hidden.
+# Whose voice (owner, 26 Dec: "on right-click, on an agent, we can 'Select voice', from those available in OW"): "Voice" in an
+# agent's menu lists the voices OpenWhisperer has (its tool list_voices). An agent whose role is an agent file speaks in
+# that role's voice, the same for every agent of the role (the file "voices.json" on this Mac; ROLE_VOICES until one is
+# chosen); any other agent in its own (its label "speaker", which ends with the terminal). None: the one chosen in
+# OpenWhisperer. Only an id of VOICE_ID's form is ever sent: OpenWhisperer says a text with an id it does not know in
+# the voice chosen there, without a word. English voices only: an English line is said in the English voice.
+VOICE_KEY = "l"  # "listen": voice on or off (the sidebar; in the tab bar l is the tab to the right)
+SAY_KEY = "p"  # "play": the shown agent's last answer aloud, also with voice off
+VOICE_SWITCH = "spoken"  # the shared file; not "voice": that is role.sh's folder in the same place on the home machine
+VOICE_LABEL = "voice"
+VOICE_MARK = "🔊"
+VOICE_MARKS = "🔊🔉🔈\ufe0f"
+VOICE_LASTS = 600.0  # a dictated prompt not sent by then is forgotten (role.sh has the same limit)
+VOICE_LOOK = 1.0  # seconds between two looks at the terminal whose answer is waited for (`hc get`: 10 ms)
+VOICE_SLOW = 3.0  # a look that took longer: its machine does not answer (hc gives up after 10 s); a fetch takes less
+VOICE_TRIES = 6  # looks for an answer Claude Code has not written to its file yet
+VOICE_LONG = 250  # characters of an answer that are said; of a longer one the first whole sentences
+VOICE_MAX = 600  # the most characters said at once
+VOICE_READS = 1200  # characters of a line that are looked at: the patterns take seconds for 20,000
+VOICE_STALE = 60.0  # an answer older than this is not read by itself any more (the Mac slept, somebody dictated on)
+VOICE_FRESH = 5.0  # a note older than this when it is seen is no dictation of now (the Mac slept)
+VOICE_QUICK = 1.0  # a label set later than this after the words: the prompt may have gone without it
+VOICE_SOON = 0.3  # the same while the agent works: a prompt waits unseen then, so nothing else tells; nobody presses enter sooner
+VOICE_TYPED = 3.0  # so long after a dictation all of its words are typed
+VOICE_KEPT = 890.0  # OpenWhisperer keeps a note for 900 s; gone before: not typed, or its own hook speaks (Voice.follow)
+VOICE_NOTES = 0.05  # seconds between two looks for a new note, while its folder cannot be watched (Watch)
+VOICE_WATCH = 0.25  # and while it is watched: a note wakes the listener at once, a window that closes is seen by then
+VOICE_ASKS = 1.0  # and between two questions how OpenWhisperer is
+VOICE_AGAIN = 20.0  # the longest wait before a machine that gave no answer is asked again: an answer is said for 60 s
+VOICE_DONE = "Finished. The answer is on the screen."
+VOICE_FAILED = "It stopped with an error. It is on the screen."  # also: the subscription is used up
+VOICE_OTHER = "another agent"  # who speaks, when nothing names the terminal (voice_name)
+VOICE_CALLER = "hcGUI"  # sent as User-Agent with every call: OpenWhisperer shows who asks; no version, hcGUI's code has none
+VOICE_IDS = 33  # the texts this window had said last, by OpenWhisperer's ids: what `l` and a new dictation end.
+# As many as OpenWhisperer holds at once (one spoken, 32 waiting)
+VOICE_DATA = Path.home() / "Library/Application Support/OpenWhisperer"  # its settings and notes
+VOICE_NONE = "voice needs OpenWhisperer (README)"
+VOICE_MUTED = "OpenWhisperer is muted"
+VOICE_AWAY = "OpenWhisperer does not run, or is too old for voice (README)"
+VOICE_NO_HOOK = "not read aloud: role.sh does not run there (README: Voice, Setup)"
+VOICE_LATE = "not read aloud: the prompt was sent before its label"
+VOICE_LATE_OR_NONE = "not read aloud: sent before its label, or role.sh does not run there"
+VOICE_ID = re.compile(r"pocket:(?:[a-z]{2}:)?[a-z0-9_-]{1,32}")  # OpenWhisperer's ids: pocket:heart, pocket:de:jane
+VOICES_FILE = "voices.json"  # in the state folder: {an agent file's name: a voice's id, "" for OpenWhisperer's own}
+SPEAKER_LABEL = "speaker"  # a terminal's own voice ("voice" is the mark of a dictated prompt)
+# Until a voice is chosen for them, the roles that come with hcGUI (roles/). Owner, 26 Dec: "do tech-lead as Heart".
+ROLE_VOICES = {"0tech-lead": "pocket:heart", "0architect": "pocket:vera", "0product-owner": "pocket:jane",
+               "0developer": "pocket:alba"}
+SPEAKER_OWN = "OpenWhisperer's own"  # the list's first entry: the voice chosen in OpenWhisperer
+SPEAKER_NEW = "↓"  # after a voice OpenWhisperer has yet to download
+
+# What the agent in terminal $1 answered last, from Claude Code's own file (role.sh noted where). $2: "take" (the answer
+# to a dictated prompt, once), "look" (is one waited for?), "again" (whatever it said last), "drop" (wait for none any
+# more). To "take", a text with the marked line goes before a later one without: Claude Code may have started a turn of its
+# own since (a task ended); and a text before a tool call is no answer. A prompt sent while it worked is an "attachment"
+# there. Exit 3: role.sh noted nothing; 4: the last prompt was typed;
+# 5: the file cannot be read; 6: no answer in it yet; 7: no jq.
+VOICE_SCRIPT = ('f=${HCGUI_STATE:-$HOME/.local/state/hcgui}/voice/$1; [ -f "$f" ] || exit 3; '
+                '{ IFS= read -r p; IFS= read -r a; } <"$f"; [ "$2" = again ] || [ "$a" = asked ] || exit 4; '
+                '[ "$2" != look ] || exit 0; [ "$2" != drop ] || { printf "%s\\n\\n" "$p" >"$f"; exit 0; }; '
+                '[ -r "$p" ] || exit 5; '
+                'for j in /usr/bin/jq "$(command -v jq)" /opt/homebrew/bin/jq /usr/local/bin/jq; do '
+                '[ -n "$j" ] && [ -x "$j" ] && break; j=; done; [ -n "$j" ] || exit 7; '
+                't=$(/usr/bin/tail -c 2000000 "$p" | "$j" -n -R -r --arg how "$2" '
+                "'reduce (inputs | fromjson? | select(type == \"object\" and .isSidechain != true and .isMeta != true)) "
+                'as $e ({}; ($e.message.content? // "") as $c '
+                '| (if ($c | type) == "string" then $c elif ($c | type) == "array" then '
+                '([$c[] | select(type == "object" and .type == "text") | .text] | join("\\n")) else "" end) as $t '
+                '| if $e.type == "attachment" and $e.attachment.type? == "queued_command" and '
+                '($e.attachment.origin.kind? // "human") == "human" then (if $how == "take" then {} else . end) '
+                'elif $t == "" then . elif $e.type == "assistant" then '
+                '(if $t | test("(^|\\n)[> *_-]*\\ud83d\\udd0a") then .marked = $t else . end) '
+                '| if $how == "take" and $e.message.stop_reason? == "tool_use" then . else .last = $t end '
+                'elif $e.type == "user" and ($e.origin.kind? // "human") == "human" then '
+                '(if $how == "take" then {} else . end) else . end) '
+                '| (if $how == "take" then .marked else null end) // .last // "" | .[-20000:]\'); '
+                '[ -n "$t" ] || exit 6; [ "$2" != take ] || printf "%s\\n\\n" "$p" >"$f"; printf "%s" "$t"')
+
+
+def voice_app() -> bool:
+    """Is OpenWhisperer on this Mac? It makes its folder when it is started for the first time."""
+    return VOICE_DATA.is_dir()
+
+
+def read_voice_on(state: Path = STATE) -> bool:
+    """Is voice on (the shared file "spoken", every window)? Off until switched on."""
+    return read_text(state / VOICE_SWITCH) == "on"
+
+
+def write_voice_on(on: bool, state: Path = STATE) -> None:
+    write_atomic(state / VOICE_SWITCH, ("on" if on else "off") + "\n")
+
+
+def voice_entry(on: bool) -> Entry:
+    """Voice's switch, named for what it does now."""
+    return Entry("voice", "Voice off" if on else "Voice on", VOICE_KEY)
+
+
+SAY_ENTRY = Entry("say", "Read aloud", SAY_KEY)
+SPEAKER = Entry("speaker", "Voice", "")  # whose voice says this agent's lines (Sidebar.ask_voice)
+
+
+@dataclass(frozen=True)
+class Speaker:
+    """One voice of OpenWhisperer: its id, its name, what is said of it in the list ("female, US"; "German"), and is its
+    file on this Mac (else OpenWhisperer downloads it when it is first used)."""
+
+    id: str
+    name: str
+    about: str = ""
+    cached: bool = True
+
+
+def parse_speaker(listed: Any) -> Optional[Speaker]:
+    """One entry of OpenWhisperer's list of voices; None for one hcGUI would not send (VOICE_ID) or cannot name, and for
+    a voice of another language: the line is asked for in English, and OpenWhisperer says an English line in the English
+    voice of that name whatever was picked (review, 26 Dec: only "This is Jane." came in the German one)."""
+    if not isinstance(listed, dict) or listed.get("language") not in (None, "", "English"):
+        return None
+    voice, name = listed.get("id"), listed.get("name")
+    if not (isinstance(voice, str) and VOICE_ID.fullmatch(voice) and isinstance(name, str) and name.strip()):
+        return None
+    region, gender = (printable(str(listed.get(k) or "")).strip()[:12] for k in ("region", "gender"))
+    return Speaker(voice, printable(name).strip()[:16], ", ".join(a for a in (gender.lower(), region) if a),
+                   listed.get("cached") is not False)
+
+
+def voice_entries(voices: Sequence[Speaker], now: str) -> List[Entry]:
+    """The list "Voice" opens: the voice chosen in OpenWhisperer first, then its voices by name, each with what it is and
+    SPEAKER_NEW while it is not downloaded. The one in use says so."""
+    wide = max((text_width(v.name) for v in voices), default=0) + 1
+    listed = any(v.id == now for v in voices)  # one OpenWhisperer no longer has is said in the voice chosen there
+    return ([Entry("speaker none", SPEAKER_OWN, "" if listed else "now")] +
+            [Entry("speaker " + v.id, (v.name.ljust(wide) + v.about + ("" if v.cached else " " + SPEAKER_NEW)).rstrip(),
+                   "now" if v.id == now else "") for v in voices])
+
+
+def read_role_voices(state: Path = STATE) -> Dict[str, str]:
+    """The voices chosen for roles (VOICES_FILE). {} without the file, or with one that is not what hcGUI wrote."""
+    try:
+        data = json.loads(read_text(state / VOICES_FILE) or "{}")
+    except ValueError:
+        return {}
+    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(data, dict) else {}
+
+
+def write_role_voice(name: str, voice: str, state: Path = STATE) -> None:
+    """Keep `voice` for the role `name`; "": the voice chosen in OpenWhisperer, also for a role of ROLE_VOICES."""
+    write_atomic(state / VOICES_FILE, json.dumps({**read_role_voices(state), name: voice}, indent=1, sort_keys=True) + "\n")
+
+
+def voice_name(address: str, own: str, group: str, names: Mapping[str, str]) -> str:
+    """Who speaks, for an answer from a terminal that is not the shown one: its display name (`names`: names.json),
+    else the name hc has for it (`own`), else its space (`group`: the group this window showed it in when it was
+    dictated into, Voice.group_of) by its display name or its own. A server only by a display name: its user@host is
+    nothing for the ear. The first of them that has a letter or a digit to say, "" when none has (a name that is one
+    emoji). Not by the rules for prose (speakable makes "the file" of web/api/v2 and "the commit" of a1b2c3d): what is
+    no letter, digit or one of . _ - ' becomes a space."""
+    kind, _, space = group.partition(":")
+    for name in (names.get("term:" + address), own, names.get(group), space if kind == "space" else ""):
+        kept = "".join(c if c.isalnum() or unicodedata.category(c)[0] == "M" or c in "._-'" else " "
+                       for c in (name if isinstance(name, str) else ""))
+        kept = " ".join(kept.split())[:NAME_MAX].strip()
+        if any(c.isalnum() for c in kept):
+            return kept
+    return ""
+
+
+def voice_of(role: str, own: str, state: Path = STATE) -> str:
+    """The voice an agent's lines are said in: its role's when the role is an agent file (chosen in the list, else
+    ROLE_VOICES), else its own (`own`: its label "speaker"). "": the voice chosen in OpenWhisperer. Never an id that
+    is not of VOICE_ID's form: a label is set by whoever reaches hc."""
+    name = role_agent(role)
+    voice = read_role_voices(state).get(name, ROLE_VOICES.get(name, "")) if name else own
+    return voice if VOICE_ID.fullmatch(voice) else ""
+# Voice in the "?" list: last, below the status dots, apart from the keys (owner, 26 Dec: "it is a feature")
+VOICE_HELP = ((VOICE_KEY, "on/off"), (SAY_KEY, "read answer aloud"))
+VOICE_TITLE = "voice"
+VOICE_GAP = 3  # empty lines above it
+# The voice part's last line (owner, 26 Dec: "the 'link' at the bottom of the voice section in (i), with the GitHub
+# repo", then: "link should be only the word link, underlined"): a left click on the word opens OpenWhisperer's page.
+VOICE_LINK = "https://github.com/PerIPan/OpenWhisperer"
+VOICE_LINK_TEXT = "link"
+
+LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)\s]*\)")
+
+
+# Before a thing with a noun of its own ("in commit a1b2c3d") "the" is missing after these, and after no other word ("a
+# new file src/a.ts"); a thing without a noun gets none after OWNED ("your ~/.zshrc": your file)
+LINKING = frozenset("in of to from at on with by and or as for is are was into via under after before since until than "
+                    "see between that because if when while but not near inside per".split())
+OWNED = frozenset("a an my your our its their this each every another any no new old first second other same "
+                  "whose".split())
+
+
+def named(noun: str) -> Callable[["re.Match[str]"], str]:
+    """The words for a thing that is not read out: "the" and its own noun when the text has one before it ("the file
+    src/x.py", "Commit a1b2c3d"), else `noun`; "the" only where it belongs."""
+    def said(m: "re.Match[str]") -> str:
+        own = m["noun"] or ""
+        word = own.strip().lower() or noun
+        if noun == "commit" and len(re.findall(A_COMMIT, m[0])) > 1:
+            word = "commits"
+        before = re.search(r"([\w'’]+)\s+$", m.string[:m.start()])
+        word_before = before[1] if before and not m["the"] else ""
+        last = word_before.lower()
+        # "Pushed commit a1b2c3d"
+        goes_on = last in LINKING or word_before[:1].isupper() and last.endswith("ed")
+        if last and (last in OWNED or own and not goes_on):
+            return word
+        return ("The " if (m["the"] or own).strip()[:1].isupper() else "the ") + word
+    return said
+
+
+BEFORE = r"(?P<the>\b[Tt]he )?(?P<noun>\b(?:%s) )?"  # with `named`
+A_COMMIT = r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b"
+PATH_PARTS = frozenset("app apps assets bin build components dev dist docs etc hooks include lib libs node_modules opt "
+                       "packages scripts src test tests tmp usr utils var".split())
+PATH_BEFORE = re.compile(r"\b(?:in|under|inside|from|at|file|files|folder|folders|path|directory|module|package|branch|"
+                         r"route|repo|see|open|delete|remove)\s+$", re.I)
+
+
+def choice(m: "re.Match[str]") -> str:
+    """"yes/no/later" with commas; a path of plain words ("src/app/api", "in one/two/three") stays, for the next rule."""
+    path = PATH_PARTS.intersection(m[0].lower().split("/")) or PATH_BEFORE.search(m.string[:m.start()])
+    return m[0] if path else m[0].replace("/", ", ")
+
+
+# What is no word: said by what it is, in this order (an address before a path, a command of Claude Code before both)
+SPOKEN_FOR: Tuple[Tuple["re.Pattern[str]", Union[str, Callable[["re.Match[str]"], str]]], ...] = (
+    (re.compile(BEFORE % "[Ll]ink|[Pp]age|[Aa]ddress" + r"<?\b(?:https?://|www\.)[^\s<>)]+>?"), named("link")),
+    (re.compile(BEFORE % "[Ii]d|[Ss]ession" + r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b"), named("id")),
+    (re.compile(r"(?<![\w/.~])/([a-z][a-z-]+)(?![\w/.])"), r"slash \1"),
+    (re.compile(r"(?<![\w./~-])[A-Za-z]+(?:/[A-Za-z]+){2,}(?![\w/-]|\.\w)"), choice),
+    # a path: from ~ . or /, or with a file's ending, or of three parts ("I/O", "and/or", "3/4" and a date are none)
+    (re.compile(BEFORE % "[Ff]ile|[Ff]older|[Pp]ath|[Ss]cript" +
+                r"(?<![\w/])(?:(?:~|\.{1,2})(?:/[\w.@+-]+)+|(?:/[\w.@+-]+){2,}|(?:[\w.@+-]+/)+[\w@+-]+(?:\.[\w-]+)*"
+                r"\.[A-Za-z]\w{0,9}|(?=[\w.@+/-]*[A-Za-z])[\w.@+-]+(?:/[\w@+-][\w.@+-]*){2,})\b/?(?::\d+)*"), named("file")),
+    (re.compile(BEFORE % "[Cc]ommits?" + A_COMMIT + f"(?:(?:, and |, | and ){A_COMMIT})*"), named("commit")),
+    (re.compile(r"\s*(?:→|->|=>)\s*"), " to "),
+    (re.compile(r"(?:>=|≥)\s?(?=\$?\d)"), "at least "),
+    (re.compile(r"(?:<=|≤)\s?(?=\$?\d)"), "at most "),
+    (re.compile(r"(?<![\w<])<\s?(?=\$?\d)"), "under "),
+    (re.compile(r"(?<![\w>])>\s?(?=\$?\d)"), "over "),
+    (re.compile(r"\b([CF])#(?!\w)"), r"\1 sharp"),
+    (re.compile(r"(?<![\w.-])(\d+(?:\.\d+)?)\s?[–-]\s?(?=\d+(?:\.\d+)?(?![\w-]|\.\d))"), r"\1 to "),
+    (re.compile(r"\s+[–—-]{1,2}\s+"), ", "),
+    (re.compile(r"(?<=\w)\s*&\s*(?=\w)"), " and "),
+    (re.compile(r"[~≈]\s?(?=\d)"), "about "),
+    (re.compile(r"(?<!\w)#(?=\d)"), "number "),
+    (re.compile(r"(?<=\d)\s?%"), " percent"),
+    (re.compile(r"(?<=\d)\s?ms\b"), " milliseconds"),
+    (re.compile(r"(?<=\d)\s?KB\b", re.I), " kilobytes"),
+    (re.compile(r"(?<=\d)\s?MB\b"), " megabytes"),
+    (re.compile(r"(?<=\d)\s?GB\b"), " gigabytes"),
+)
+# "approx. 40", "No. 7" and "the U.S. site" go on
+SENTENCE_END = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\betc)(?<!\bvs)(?<!\bDr)(?<!\bapprox)(?<!\bU\.S)"
+                          r"(?!(?<=\bNo)\.\s+\d)[.!?…][\"')\]]*(?=\s|$)")
+# A first sentence that says nothing about the result (Voice speaks VOICE_DONE then)
+NO_RESULT = re.compile(r"(?:let me|i'll|i’ll|i will|i'm going to|here(?:'s|’s| is| are)|now\b|first\b|sure\b|looking)", re.I)
+
+
+def speakable(text: str) -> str:
+    """`text` as a voice can say it, on one line: no marks of Markdown, links by their words, an address, a path or a
+    commit by what it is, no pictures. "" when no letter or digit is left."""
+    text = LINK_RE.sub(r"\1", unicodedata.normalize("NFC", " ".join(text[:VOICE_READS].split())))
+    text = re.sub(r"(?<=\d)\s?\*\s?(?=\d)", " times ", re.sub(r"~~.*?~~", "", text))
+    text = re.sub(r"[`*]+|(?<!\w)_+|_+(?!\w)", "", text)
+    for what, said in SPOKEN_FOR:
+        text = what.sub(said, text)
+    text = "".join(c if unicodedata.category(c) not in ("Cc", "Cf", "Cn", "Co", "Cs", "Mn", "Sk", "So") or c == "°"
+                   else " " for c in text)
+    text = " ".join(re.sub(r"[#|<>{}\\^]+|\(\s*\)|\[\s*\]", " ", text).split())
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text).strip(" ,;:-")
+    return text if any(c.isalnum() for c in text) else ""
+
+
+def whole(text: str) -> str:
+    """`text` as sentences: a full stop when it has none; over VOICE_LONG characters its first whole ones, and where
+    the rest is."""
+    if text and text[-1] not in ".!?…":
+        text += "."
+    if len(text) <= VOICE_LONG:
+        return text
+    ends = [m.end() for m in SENTENCE_END.finditer(text) if m.end() <= VOICE_LONG]
+    if not ends and len(text) <= VOICE_MAX:
+        return text  # one long sentence
+    return (text[:ends[-1]] if ends else text[:VOICE_LONG].rsplit(" ", 1)[0] + ".") + " The rest is on the screen."
+
+
+def spoken_line(answer: str) -> str:
+    """What is said of an answer: its last line that starts with VOICE_MARK. Without one its first sentence, when that
+    tells something by itself (no heading, code, table or list, no "Let me…", nothing that ends in a colon), else
+    VOICE_DONE. "" for an empty answer. Every line is cleaned here, whatever the prompt asked for; and a first sentence
+    alone may promise what the rest takes back."""
+    lines = [line.strip() for line in answer.splitlines() if line.strip()]
+    marked = [line.lstrip("> *_-") for line in lines]
+    for line in reversed([line.lstrip(VOICE_MARKS + ": *_") for line in marked if line[:1] and line[0] in VOICE_MARKS]):
+        said = speakable(line)
+        if said:
+            return whole(said)
+    if not lines:
+        return ""
+    end = SENTENCE_END.search(lines[0])
+    first = lines[0][:end.end()] if end else ""
+    said = speakable(first)
+    if not said or len(said) > VOICE_LONG or re.match(r"[#|>~`]|[-*+•]\s|\d+[.)]\s", lines[0]) or "`" in first \
+            or NO_RESULT.match(said):
+        return VOICE_DONE
+    return said
+
+
+def not_spoken(message: Any) -> str:
+    """Why OpenWhisperer did not say a text, for a person: its message is written for an agent ("Not spoken: the German
+    voice is still downloading (12 of 227 MB). Do not retry; reply in text only.")."""
+    text = printable(message).strip() if isinstance(message, str) else ""
+    text = re.sub(r"\s*Do not retry; reply in text only\.$", "", re.sub(r"^Not spoken:\s*", "", text))
+    return text[:200] or "OpenWhisperer could not say it"
+
+
+@dataclass(frozen=True)
+class VoiceState:
+    """How OpenWhisperer is (its GET /v1/state). `recording`: from the key pressed until the words are typed or dropped;
+    `submits`: it presses enter itself; `focus`: the app chosen there as App Focus, "": none; `target`: the app its
+    newest dictation is typed into (App Focus, else the one in front when the key was pressed), None: it does not tell."""
+
+    recording: bool = False
+    speaking: bool = False
+    muted: bool = False
+    submits: bool = False
+    focus: str = ""
+    target: Optional[str] = None
+
+
+class OpenWhisperer:
+    """What hcGUI uses of OpenWhisperer: its notes of what was dictated, and three calls to its server on this Mac.
+    OSError with words for a person when it cannot do what is asked."""
+
+    def __init__(self, data: Optional[Path] = None) -> None:
+        self.data = data or VOICE_DATA
+        self.notes = self.data / "voice_turns"
+
+    def ask(self, method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """One request to 127.0.0.1; the JSON object it answers with."""
+        import http.client  # only here: it takes 15 ms to load
+
+        try:
+            port = int(read_text(self.data / "tts_port"))
+        except ValueError:
+            port = 0
+        line = http.client.HTTPConnection("127.0.0.1", port if 1024 <= port <= 65535 else 8000, timeout=3.0)
+        try:
+            line.request(method, path, None if body is None else json.dumps(body),
+                         {"Content-Type": "application/json", "User-Agent": VOICE_CALLER})
+            answer = line.getresponse()
+            data = json.loads(answer.read(65536))
+        except (OSError, http.client.HTTPException, ValueError):
+            raise OSError(VOICE_AWAY) from None
+        finally:
+            line.close()
+        if answer.status not in (200, 202) or not isinstance(data, dict):
+            raise OSError(VOICE_AWAY)
+        return data
+
+    def state(self) -> VoiceState:
+        """Asked before any text is sent: another program may have the port."""
+        data = self.ask("GET", "/v1/state")
+        if data.get("app") != "OpenWhisperer":
+            raise OSError(VOICE_AWAY)
+        focus, target = data.get("focus"), data.get("target")
+        return VoiceState(data.get("recording") is True, data.get("speaking") is True, data.get("muted") is True,
+                          data.get("submits") is True, focus if isinstance(focus, str) else "",
+                          target if isinstance(target, str) and target else None)
+
+    def play(self, text: str, voice: str = "", who: str = "") -> str:
+        """Say `text` in `voice` ("": the one chosen in OpenWhisperer); its id, for `stop`. `who`: the name of who
+        speaks, for OpenWhisperer's window (its field "from"); it never says it, `text` holds what is said. 2.2.0 and
+        2.2.1 read only the text and the voice."""
+        data = self.ask("POST", "/v1/audio/play", {"input": text, **({"voice": voice} if voice else {}),
+                                                   **({"from": who} if who else {})})
+        if data.get("status") != "accepted":
+            raise OSError(VOICE_MUTED if data.get("status") == "muted" else not_spoken(data.get("message")))
+        return str(data.get("id") or "")
+
+    def voices(self) -> List[Speaker]:
+        """Its voices, in the order of its own settings (its tool list_voices, which agents on this Mac use too)."""
+        data = self.ask("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                        "params": {"name": "list_voices", "arguments": {}}})
+        try:
+            listed = json.loads(data["result"]["content"][0]["text"])["voices"]
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise OSError(VOICE_AWAY) from None
+        return [v for v in map(parse_speaker, listed if isinstance(listed, list) else []) if v is not None]
+
+    def stop(self, spoken: str) -> None:
+        """End the text `play` gave this id, and no other: an agent on this Mac may speak too."""
+        self.ask("POST", "/v1/audio/stop", {"id": spoken})
+
+    def newest(self) -> Tuple[float, str]:
+        """The last dictation: when its note was written, just before the words were typed, and the note's name (the
+        SHA-256 of the words). (0, "") without one."""
+        last = 0.0, ""
+        try:
+            for name in os.listdir(self.notes):
+                if re.fullmatch("[0-9a-f]{64}", name) and self.noted(name):
+                    last = max(last, ((self.notes / name).stat().st_mtime, name))
+        except OSError:  # nothing was dictated yet; or a note was taken away just now: the next look has the rest
+            pass
+        return last
+
+    def noted(self, words: str) -> bool:
+        return (self.notes / words).exists()
+
+
+class Watch:
+    """Waits until something is made, renamed or deleted in one of some folders, without looking at them: kqueue
+    (macOS; measured: 0.1 ms from a new file to the wake, 26 Dec). OpenWhisperer writes each
+    note as a new file renamed into its folder, also for words dictated before, and hcGUI its switch the same way
+    (write_atomic): each is a change of the folder itself. All folders or none. For one thread."""
+
+    CHANGES = (getattr(select, "KQ_NOTE_WRITE", 0) | getattr(select, "KQ_NOTE_DELETE", 0)
+               | getattr(select, "KQ_NOTE_RENAME", 0))
+
+    def __init__(self, *folders: Path) -> None:
+        self.folders = folders
+        self.fds: List[int] = []
+        self.queue: Any = None  # select.kqueue; None: not watching
+
+    def open(self) -> bool:
+        """Watch the folders from now on. False when one of them is not there (nothing was dictated on this Mac yet),
+        or without kqueue."""
+        make = getattr(select, "kqueue", None)
+        if make is None:
+            return False
+        try:
+            self.queue = make()
+            for folder in self.folders:
+                # O_EVTONLY (Python 3.10): the folder's disk can still be taken out. Before it: an ordinary read
+                self.fds.append(os.open(folder, getattr(os, "O_EVTONLY", os.O_RDONLY) | os.O_DIRECTORY))
+                self.queue.control([select.kevent(self.fds[-1], select.KQ_FILTER_VNODE,
+                                                  select.KQ_EV_ADD | select.KQ_EV_CLEAR, self.CHANGES)], 0)
+        except OSError:
+            self.close()
+            return False
+        return True
+
+    def same(self) -> bool:
+        """Are the watched folders still the ones at their paths: none removed, none replaced by another?"""
+        try:
+            return all(os.path.samestat(os.fstat(fd), os.stat(folder)) for fd, folder in zip(self.fds, self.folders))
+        except OSError:
+            return False
+
+    def wait(self, seconds: float) -> Optional[bool]:
+        """Until one of the folders changes: True; `seconds` at most: False. True too right after the watch began or
+        ended (a folder went): what changed before it began was not seen, so the caller looks once. None while the
+        folders cannot be watched: the caller waits its own way and asks again. A change between two waits is kept
+        for the next one."""
+        if self.queue is None:
+            return True if self.open() else None
+        try:
+            changed = bool(self.queue.control(None, len(self.fds), max(seconds, 0.0)))
+        except OSError:
+            changed = True
+        if not self.same():
+            self.close()
+            return True
+        return changed
+
+    def close(self) -> None:
+        for fd in self.fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.fds = []
+        if self.queue is not None:
+            try:
+                self.queue.close()
+            except OSError:
+                pass
+        self.queue = None
+
+
+@dataclass(frozen=True)
+class TurnLook:
+    """One terminal as `hc get` has it now: its status, hc's count of ended turns, what the status says, does it run
+    Claude Code, does it still carry the label "voice" (no prompt was sent since), and since when it has the status."""
+
+    status: str
+    turn: int
+    message: str
+    claude: bool
+    marked: bool
+    at: float = 0.0  # seconds since 1970; 0: not known
+    role: str = ""  # its label "role"
+    speaker: str = ""  # its label "speaker": its own voice (voice_of)
+    name: str = ""  # the name hc has for it ("": none)
+
+
+def parse_turn(raw: str) -> TurnLook:
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("unexpected hc get output")
+    found = data.get("status"), data.get("labels")
+    status, labels = (d if isinstance(d, dict) else {} for d in found)
+    turn, at = data.get("turn"), data.get("status_ms")
+    role, speaker, name = (v if isinstance(v, str) else ""
+                           for v in (labels.get("role"), labels.get(SPEAKER_LABEL), data.get("name")))
+    return TurnLook(str(status.get("state") or ""), turn if isinstance(turn, int) else 0,
+                    str(status.get("msg") or ""),
+                    status.get("app") == CLAUDE_AGENT or parse_foreground(data.get("foreground")) == CLAUDE_AGENT,
+                    bool(labels.get(VOICE_LABEL)), at / 1000 if isinstance(at, int) else 0.0, role, speaker, name)
+
+
+@dataclass
+class Asked:
+    """A terminal dictated into, whose answer is waited for: hc's turn count then, and since when."""
+
+    address: str
+    turn: int
+    busy: bool  # it worked then: the turn that ends first may be the one before
+    since: float
+    words: str = ""  # the dictation: its note's name
+    at: float = 0.0  # when it was typed, seconds since 1970
+    pane: str = ""  # the sidebar or the tab bar, when it had the keyboard: do the words go on to the terminal? "": yes
+    before: Optional["Asked"] = None  # what was waited for there until then
+    submits: bool = False  # OpenWhisperer pressed enter itself: the prompt may have been faster than the label
+    look_at: float = 0.0  # when to look again
+    ended: bool = False  # its turn ended: the answer is being fetched, or waits for the end of a dictation
+    ended_at: float = 0.0  # when, as hc has it (seconds since 1970): what waited is said in this order
+    held: Optional[str] = None  # the answer, fetched and not said: somebody dictated by then. Said after that
+    seen: float = 0.0  # the last look its machine answered, with a status (time.monotonic); 0: none yet
+    tries: int = 0
+    silent: bool = False  # its machine gave no answer at the last look or fetch
+    group: str = ""  # the group this window showed it in then ("space:dev"): to say who speaks (Voice.group_of)
+    told: bool = False  # that role.sh does not run there
+    exact: bool = False  # the label names the words: it may have come after the prompt
+
+
+class Voice:
+    """See the section's comment. Two threads: `listen` waits for a dictation, `follow` for the answer. What it has to
+    tell a person goes to `notices`, drawn by the tab bar."""
+
+    def __init__(self, win: Path = WINDOW, state: Path = STATE, hc: Runner = None,
+                 app: Optional[OpenWhisperer] = None) -> None:
+        self.win, self.state = win, state
+        self.hc = hc or run_hc
+        self.app = app or OpenWhisperer()
+        self.now: Optional[VoiceState] = None  # None: OpenWhisperer does not run (or voice is off)
+        self.ask_at = 0.0  # when to ask it again
+        self.heard = 0.0  # the note seen last, or when voice was switched on; 0: voice is off
+        self.marking = threading.Lock()  # held while a new label is set and its entry made (dictated)
+        self.taking = False  # `listen` takes a new dictation in: until its entry is made, somebody dictates (recording)
+        self.asked: Dict[str, Asked] = {}  # by address. `listen` puts a new one in while `follow` works on the last:
+        # taken out by `forget` and `not_dictated`, and all at once when voice is switched off
+        self.spoken: Deque[str] = deque(maxlen=VOICE_IDS)  # what this window had said last: OpenWhisperer's ids
+        self.read_out: Dict[str, str] = {}  # by address: the answer p read aloud, as VOICE_SCRIPT gave it. The end of
+        # its turn does not say it a second time (an agent with work in the background: p comes first, by minutes)
+        self.notices: Deque[Tuple[str, bool]] = deque(maxlen=3)  # (text, is it an error)
+        self.stopped = threading.Event()
+        self.watch: Optional[Watch] = None  # the listener's, from start() on (wait_note)
+        self.sign: Optional[str] = None  # last written to the window's file "voice"
+        self.was_on = False  # voice at the last look (follow)
+        self.away_told = False  # said once that OpenWhisperer does not run
+        self.mute_told = False  # said once that it could not speak
+
+    def start(self) -> None:
+        self.watch = Watch(self.app.notes, self.state)
+        threading.Thread(target=self.listen_forever, daemon=True).start()
+        threading.Thread(target=self.forever, args=(self.follow,), daemon=True).start()
+
+    def listen_forever(self) -> None:
+        """The listener's thread: `listen` until stop(), woken by its watch (wait_note), which it closes at its end."""
+        try:
+            self.forever(self.listen, self.wait_note)
+        finally:
+            if self.watch is not None:
+                self.watch.close()
+
+    def forever(self, step: Callable[[], float], wait: Optional[Callable[[float], object]] = None) -> None:
+        """`step` until stop(), as many seconds apart as it returns, or as `wait` makes of them. It never ends on an
+        error."""
+        while not self.stopped.is_set():
+            try:
+                pause = step()
+            except Exception:  # noqa: BLE001 - this thread must never end
+                log_error("voice", self.win)
+                self.stopped.wait(1.0)  # by the clock, not `wait`: what failed may have changed a watched folder
+                continue  # itself, and the step came again at once, without end (review, 26 Dec)
+            (wait or self.stopped.wait)(pause)
+
+    def wait_note(self, pause: float) -> None:
+        """The listener's wait between two looks. While the folders of OpenWhisperer's notes and of hcGUI's switch are
+        watched (Watch): until a dictation is noted or voice is switched in any window, and VOICE_WATCH at most (with
+        voice off: `pause`), so a window that closes is seen by then. While they cannot be watched: `pause`.
+        The label of a dictation is so set a twentieth of a second sooner at best: enter may follow the words
+        at once (Auto-Submit)."""
+        if self.watch is None or self.watch.wait(max(pause, VOICE_WATCH)) is None:
+            self.stopped.wait(pause)
+
+    def stop(self) -> None:
+        self.stopped.set()
+
+    def on(self) -> bool:
+        return read_voice_on(self.state) and voice_app()
+
+    def ask(self) -> Optional[VoiceState]:
+        """How OpenWhisperer is now; None when it cannot be used."""
+        try:
+            return self.app.state()
+        except OSError:
+            return None
+
+    def show_sign(self) -> None:
+        """How voice stands, for the sidebar (the window's file "voice"); written when it changed."""
+        now = self.now
+        sign = ("" if not self.on() else "no voice" if now is None else "listening" if now.recording
+                else "muted" if now.muted else "speaking" if now.speaking else "voice")
+        if sign != self.sign:
+            write_atomic(self.win / "voice", sign + "\n")
+            self.sign = sign
+
+    # hearing ---------------------------------------------------------------------------------------------------
+    def listen(self) -> float:
+        """One look for a new note, once a second also at how OpenWhisperer is. A new dictation marks the
+        shown terminal."""
+        if not self.on():
+            was_on = bool(self.heard)
+            self.now, self.heard, self.ask_at, self.away_told = None, 0.0, 0.0, False
+            self.asked.clear()
+            # l, off. Here too: `follow` may be held up by a machine that does not answer. Not once it has heard the
+            # switch itself: this thread may come late (a label on a slow machine), after p read something (26 Dec)
+            if was_on and self.was_on:
+                self.hush()
+            self.show_sign()
+            return 1.0
+        at, words = self.app.newest()
+        new = 0 < self.heard < at
+        self.heard = max(self.heard, at) or time.time()
+        if not new and time.monotonic() < self.ask_at:
+            return VOICE_NOTES
+        self.ask_at = time.monotonic() + VOICE_ASKS
+        # Before OpenWhisperer is asked: it may have typed the words already and say that nobody dictates, and the
+        # follower would say the answer before over the new prompt while the label is set (review, 26 Dec)
+        self.taking = new
+        try:
+            now = self.now = self.ask()
+            if now is not None:
+                self.away_told = False
+                if new and time.time() - at < VOICE_FRESH:
+                    before = self.said_ids()  # what was held back while somebody dictated is an old answer by now.
+                    self.dictated(words, at, now)  # Ended after the label is set: enter may follow at once
+                    self.hush(before)
+            elif not self.away_told:
+                self.notices.append((VOICE_AWAY, True))
+                self.away_told = True
+        finally:
+            self.taking = False
+        self.show_sign()
+        return VOICE_NOTES
+
+    def keyboard(self) -> str:
+        """The pane with the keyboard, "" when another window or program is in front, or a popup is open."""
+        for line in (tmux("list-clients", "-F", "#{client_flags} #{pane_id}") or "").splitlines():
+            flags, _, pane = line.partition(" ")
+            if "focused" in flags.split(","):
+                return "" if popup_open(self.win) else pane
+        return ""
+
+    def here(self) -> bool:
+        """Has this window the keyboard at all: in any of its panes, a popup or a question too?"""
+        return any("focused" in line.partition(" ")[0].split(",")
+                   for line in (tmux("list-clients", "-F", "#{client_flags} #{pane_id}") or "").splitlines())
+
+    def in_front(self) -> Optional[str]:
+        """Do words dictated now go to the shown terminal? "" when they are typed there, the sidebar's or the tab bar's
+        pane when it is to pass them on, None when not: another window, a popup, the right pane or its header, or an
+        open question or text field of hcGUI's own."""
+        pane = self.keyboard()
+        if not pane:
+            return None
+        if pane == pane_id("view", self.win):
+            return ""
+        for name in ("side", "tabs"):
+            if pane == pane_id(name, self.win):
+                return None if (self.win / f"question.{name}").exists() else pane
+        return None
+
+    def typed_into(self, now: VoiceState) -> Tuple[Optional[str], bool]:
+        """in_front, for words that are typed now, and whether it was waited for. OpenWhisperer types into the app the key was pressed in, or the one
+        chosen as App Focus, and brings it to the front first (it takes 0.25 s): Ghostty, or the words go elsewhere, also
+        while this window is the one in front (dictated into Notes, then a click here while it was transcribed: the next
+        typed prompt would be answered aloud). It does not tell (`target`): App Focus, else what is in front now.
+        Waited for only while this window has no keyboard at all and OpenWhisperer still types (`recording`): with the
+        keyboard in the right pane, a popup or another window of Ghostty the words went there, and a click on the view
+        within the second gave it the label (review, 26 Dec). A pane that came only after a wait gets a label that names
+        the words (dictated): whatever went wrong here, no typed prompt meets it."""
+        app = now.focus if now.target is None else now.target
+        if app and "ghostty" not in app.lower():
+            return None, False
+        here, pane, waited = self.here(), self.in_front(), False
+        for _ in range(20 if app else 0):
+            if pane is not None or here or self.stopped.wait(0.05):
+                break
+            state = self.ask()
+            if state is not None and not state.recording:  # typed by now: the keyboard that comes here did not get them
+                break
+            here, pane, waited = self.here(), self.in_front(), True
+        return pane, waited
+
+    def look(self, address: str) -> Optional[TurnLook]:
+        """The terminal as hc has it now. None when it could not be asked; with the status "gone" when hc says that
+        the terminal, or its machine, is no more."""
+        try:
+            return parse_turn(self.hc("get", address, "--json"))
+        except subprocess.CalledProcessError as exc:
+            return TurnLook("gone", 0, "", False, False) if error_kind(exc) in ("not_found", "machine_unknown") else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def group_of(self, address: str) -> str:
+        """The group this window shows the terminal at `address` in ("space:dev"), to say who speaks (voice_name): from
+        the window's own snapshot. Not the file "group": all windows share it, and it holds what was picked last in any
+        of them. A terminal that is in none of this window's tabs (opened from "needs you", under its server, or no
+        snapshot yet): its machine's."""
+        snap = read_snapshot(self.win) or {}
+        if any(tab.get("address") == address for tab in [*snap.get("tabs", []), *snap.get("panes", [])]):
+            return str(snap.get("group") or "")
+        return "rig:" + machine_of(address)
+
+    def recording(self) -> bool:
+        """Does somebody dictate? As `listen` saw it last: until that changes, it has the new dictation in `asked`.
+        Also while it takes one in (`taking`). Or as OpenWhisperer says now: what `listen` knows is up to a second old,
+        and an answer taken in that second was dropped without a word (review, 26 Dec)."""
+        if self.taking or self.now is not None and self.now.recording:
+            return True
+        now = self.ask()
+        return now is not None and now.recording
+
+    def dictated(self, words: str, at: float, now: VoiceState) -> None:
+        """`words` (their note's name) are typed since `at`: the shown terminal, when Claude Code runs in it, gets the
+        label for role.sh. First of all, because enter follows at once when OpenWhisperer presses it. The time alone
+        marks the next prompt, whatever the person changes in it; with the words' SHA-256 only that prompt counts: when
+        it may be gone already, the label must never meet a later, typed one."""
+        shown, (pane, waited) = current_target(self.win), self.typed_into(now)
+        if not shown or pane is None:
+            return
+        when = str(int(time.time()))
+        exact = f"{when}-{words}"
+        first = now.submits or waited  # the words are named from the start
+        with self.marking:  # until it is in `asked`: `answer` takes a late label off only when no newer one is there
+            if not self.label(shown, exact if first else when):
+                return
+            look = self.look(shown)
+            if look is None or not look.claude or look.status == "blocked":  # an answer to its question is no new
+                self.label(shown, "")  # prompt: role.sh would not run, and the label would wait for a typed one
+                return
+            sent = look.status == "working" and look.at >= at
+            late = time.time() - at > (VOICE_SOON if look.status == "working" else VOICE_QUICK)
+            # Not when the label is gone already: a prompt took it, and a new one would wait for the same words, typed
+            named = first or look.marked and (late or sent)
+            if named and not first:
+                self.label(shown, exact)
+            before = self.asked.get(shown)
+            if before is not None:
+                before.before = None
+            self.read_out.pop(shown, None)  # the answer to this prompt is a new one, also when it reads the same
+            self.asked[shown] = Asked(shown, look.turn, look.status == "working" and not sent, time.monotonic(), words,
+                                      at, pane, before, now.submits, group=self.group_of(shown), exact=named)
+
+    def label(self, address: str, value: str) -> bool:
+        try:
+            self.hc("label", address, f"{VOICE_LABEL}={value}")
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return True
+
+    def forget(self, asked: Asked) -> None:
+        """Wait no more for `asked`, unless a new dictation has taken its place."""
+        if self.asked.get(asked.address) is asked:
+            self.asked.pop(asked.address, None)
+
+    def not_dictated(self, asked: Asked) -> None:
+        """Nothing of the words is in a prompt of the terminal, or somebody else speaks its answer: all as before them."""
+        if self.asked.get(asked.address) is asked:
+            if asked.before is None:
+                self.asked.pop(asked.address, None)
+            else:
+                self.asked[asked.address] = asked.before
+        look = self.look(asked.address)
+        if look is None or look.marked:
+            self.label(asked.address, "")
+
+    def settle(self, asked: Asked) -> None:
+        """Dictated with the keyboard in the sidebar or the tab bar: once the words went on to the terminal
+        (note_words) all is well. When they did not (a short one, such as "OK", counts as keys) and the terminal gets
+        the keyboard, or VOICE_TYPED later, the label comes off: what is typed there next is no dictation."""
+        try:
+            passed = float(read_text(self.win / "voice.words") or 0) >= asked.at
+        except ValueError:
+            passed = False
+        if passed:
+            asked.pane = ""
+        elif time.monotonic() - asked.since > VOICE_TYPED or self.keyboard() == pane_id("view", self.win):
+            asked.pane = ""
+            look = self.look(asked.address)
+            if look is None or look.marked:  # else its prompt was sent
+                self.not_dictated(asked)
+
+    # speaking --------------------------------------------------------------------------------------------------
+    def follow(self) -> float:
+        """One look at each terminal whose answer is waited for, shown or not."""
+        on, was_on = read_voice_on(self.state), self.was_on
+        self.was_on = on
+        if was_on and not on:  # l; `listen` hears it too
+            self.asked.clear()
+        if was_on != on:  # on: what p read while voice was off ends. Here, before p is looked for: `listen` hears the
+            self.hush()  # switch up to a second later, and ended what p read after it (review, 26 Dec)
+        for one in list(self.asked.values()):
+            if one.pane:
+                self.settle(one)
+            elif one.words and time.time() - one.at < VOICE_KEPT and not self.app.noted(one.words):
+                self.not_dictated(one)  # OpenWhisperer could not type it, or its own hook, on this Mac, has the prompt
+        wanted = self.win / "voice.say"
+        if wanted.exists():  # say_again
+            address = read_text(wanted) or current_target(self.win)
+            wanted.unlink()
+            self.again(address)
+        entries = list(self.asked.values())
+        # Somebody dictates: what has ended waits, with no look at its machine, and comes when the dictation is over.
+        # Those first, in the order they ended; then who was looked at longest ago.
+        recording = any(asked.ended for asked in entries) and self.recording()
+        for asked in sorted(entries, key=lambda one: (not one.ended, one.ended_at, one.look_at)):
+            if self.asked.get(asked.address) is not asked:  # one a step above took out
+                continue
+            if asked.ended and recording:
+                asked.look_at = 0.0  # at once then
+                continue
+            now = time.monotonic()
+            if now < asked.look_at:
+                continue
+            self.follow_one(asked, now)
+            took = time.monotonic() - now
+            asked.look_at = now + took + VOICE_LOOK
+            if took > VOICE_LOOK:  # long enough for one step: p, l and the others come first again
+                if took > VOICE_SLOW and asked.silent:
+                    # Its machine does not answer: not the same wait for each terminal there, in this step and in the
+                    # next. All of them later, and soon enough to say an answer that is there by then (VOICE_STALE).
+                    # A machine that answers slowly is asked as any other: its answers would only come later still
+                    for other in entries:
+                        if machine_of(other.address) == machine_of(asked.address):
+                            other.look_at = now + took + min(2 * took, VOICE_AGAIN)
+                break
+        return 0.25
+
+    def follow_one(self, asked: Asked, now: float) -> None:
+        """One look at the terminal of `asked`: has the turn of its dictated prompt ended?"""
+        look = self.look(asked.address)
+        asked.silent = look is None
+        if look is not None and look.status == "gone":  # ended before its answer
+            self.forget(asked)
+            return
+        if look is None or not look.status and not asked.ended and look.turn == asked.turn:
+            # Its machine does not answer; or the terminal ended and is still listed, without a status: not for ever
+            if now - max(asked.seen, asked.since) > VOICE_LASTS:
+                self.forget(asked)
+            return
+        asked.seen = now
+        if look.status == "working":  # also when its last answer was not said yet: too late for that one
+            asked.turn, asked.ended, asked.tries, asked.held = look.turn if asked.ended else asked.turn, False, 0, None
+            return
+        if not asked.ended and look.turn == asked.turn:
+            if look.marked and now - asked.since > VOICE_LASTS:
+                self.forget(asked)  # never sent: dictated into nothing, or deleted
+            return
+        if not asked.ended:
+            asked.ended, asked.ended_at = True, look.at or time.time()
+        if not self.recording():  # somebody dictates: it would be said after the new prompt. After the dictation (follow)
+            self.answer(asked, look)
+
+    def read(self, address: str, how: str) -> Tuple[Optional[int], str]:
+        """VOICE_SCRIPT on the terminal's machine: (exit code, the answer); None when the machine did not answer."""
+        args = [*exec_args(machine_of(address), VOICE_SCRIPT), "voice", address.rsplit("/", 1)[-1], how]
+        try:
+            code, out, _, timed_out = exec_result(self.hc(*args, timeout=15.0))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None, ""
+        return (None if timed_out else code), out
+
+    def answer(self, asked: Asked, look: TurnLook) -> None:
+        """The turn of the terminal dictated into ended: say its answer, or what it waits for."""
+        waits = look.status == "blocked"
+        code: Optional[int]
+        if asked.held is not None and not waits:
+            code, text = 0, asked.held  # fetched before, and kept while somebody dictated
+        else:
+            code, text = self.read(asked.address, "look" if waits else "take")
+            asked.silent = code is None
+        asked.tries += 1
+        if code == 0 and (self.recording() or self.asked.get(asked.address) is not asked):
+            # The key went down while it was fetched, or the next prompt to this agent is dictated already: not said
+            # now. Kept: "take" gives it only once, and that prompt may come to nothing (not_dictated)
+            asked.held = None if waits else text
+            return
+        asked.held = None
+        skip = bool(look.at) and time.time() - look.at > VOICE_STALE  # not said: old
+        voice = voice_of(look.role, look.speaker, self.state)
+        if code == 0 and waits and not skip:
+            said = ("It waits for you. " + whole(speakable(look.message))).strip()
+            if self.say(self.named(asked, look, said), voice=voice, bare=said, who=self.name_of(asked, look)) is None:
+                return  # the key went down after the look above: once more after the dictation
+        elif code == 0 and not waits:
+            read = self.read_out.pop(asked.address, None) == text  # p read it aloud already: not a second time. But
+            if not skip and (not read or look.status == "error"):  # that it failed since then is news
+                said = VOICE_FAILED if look.status == "error" else spoken_line(text)
+                if self.say(self.named(asked, look, said), voice=voice, bare=said,
+                            who=self.name_of(asked, look)) is None:
+                    asked.held = text  # the key went down after the look above: "take" gives the text only once
+                    return
+            if not look.marked:
+                self.forget(asked)
+                return  # else: the next prompt is dictated already, and not sent yet
+        elif code in (None, 6) and asked.tries < VOICE_TRIES:
+            return  # not written yet, or the machine was slow: once more
+        elif code != 0 and not look.marked:  # sent, and not to be read aloud: typed after all, or nothing to read
+            self.forget(asked)
+            return
+        elif code in (3, 4) and asked.submits and not asked.busy:
+            # role.sh ran before the label was there (3: it leaves no note for a terminal's first prompt; or it does not
+            # run there), and the label waits: off, or the same words typed later would count
+            self.tell(asked, look, VOICE_LATE if code == 4 else VOICE_LATE_OR_NONE)
+            with self.marking:  # not the label of a dictation that `listen` is setting right now
+                if self.asked.get(asked.address) is asked:
+                    self.label(asked.address, "")
+            self.forget(asked)
+            return
+        elif code == 3 and not asked.busy and not asked.told:
+            # No note of role.sh: it does not run there. Or, for a terminal's first dictation, it saw no label: only a
+            # label that names the words can have come after the prompt.
+            asked.told = True
+            self.tell(asked, look, VOICE_LATE_OR_NONE if asked.exact else VOICE_NO_HOOK)
+        # What ended was another turn, or a part of this one: on to the next end. The turn before goes on after a question.
+        asked.turn, asked.busy, asked.ended, asked.tries = look.turn, asked.busy and waits, False, 0
+
+    def name_of(self, asked: Asked, look: TurnLook) -> str:
+        """What the voice calls the terminal of `asked`: voice_name, else VOICE_OTHER. It goes with each of its texts
+        (OpenWhisperer.play's `who`), also when it is not said."""
+        return voice_name(asked.address, look.name, asked.group, read_names(self.state)) or VOICE_OTHER
+
+    def who(self, asked: Asked, look: TurnLook) -> str:
+        """What to call the terminal of `asked` when it is not the shown one; "" when it is."""
+        return "" if current_target(self.win) == asked.address else self.name_of(asked, look)
+
+    def named(self, asked: Asked, look: TurnLook, text: str) -> str:
+        """`text` as it is said: from a terminal that is not the shown one, with who speaks first. As a sentence of
+        its own, on its own line: OpenWhisperer judges the language of each sentence again and leaves out one it has no
+        voice for, so a name it takes for another language took the answer's first sentence with it (review, 26 Dec)."""
+        who = self.who(asked, look) if text else ""
+        return f"From {who}.\n{text}" if who else text
+
+    def tell(self, asked: Asked, look: TurnLook, text: str) -> None:
+        """A notice about the terminal of `asked`, with its name when it is not the shown one: "there" would read as
+        the shown one's machine."""
+        who = self.who(asked, look)
+        self.notices.append((f"{who}: {text}" if who else text, True))
+
+    def again(self, address: str) -> None:
+        """p, "Read aloud": what the agent at `address` answered last, to a typed or a dictated prompt, in place of
+        what this window had said."""
+        if not address:
+            self.notices.append(("nothing shown", False))
+            return
+        code, text = self.read(address, "again")
+        said = spoken_line(text) if code == 0 else ""
+        if not said:
+            self.notices.append(("nothing to read aloud: with voice on, dictate a prompt there first" if code in (3, 5)
+                                 else "its last answer could not be read", False))
+            return
+        look = self.look(address)
+        name = voice_name(address, look.name if look else "", self.group_of(address), read_names(self.state))
+        if self.say(said, wanted=True, voice=voice_of(look.role, look.speaker, self.state) if look else "",
+                    who=name or VOICE_OTHER):
+            self.read_out[address] = text
+
+    def say(self, text: str, wanted: bool = False, voice: str = "", bare: str = "",
+            who: str = "") -> Optional[bool]:
+        """Have `text` said in `voice` (voice_of), after what is still to be said: OpenWhisperer keeps the order, also
+        between its windows and other programs. `wanted`: a person asked for it (p): in place of what this window had
+        said, and what of it still waited, and told why when nothing is heard. `bare`: the same without who speaks,
+        said when OpenWhisperer refuses `text`: it judges the language of the whole text, and a name in a language it
+        has no voice for can tip a short line. `who`: the name that goes with it, said or not (OpenWhisperer.play).
+        True when OpenWhisperer took it, None when somebody dictates: to be said after that."""
+        if not text:
+            return False
+        if wanted:
+            self.hush()
+        now = self.ask()  # also: is it OpenWhisperer that answers there?
+        if now is not None and now.recording and not wanted:
+            return None  # OpenWhisperer would hold the text and start it when the key is let go
+        if now is not None and now.muted and not wanted:
+            return False
+        if now is not None and not now.speaking:
+            self.said_ids()  # it says nothing and nothing waits there: nothing of this window's is left to end
+        try:
+            if now is None:
+                raise OSError(VOICE_AWAY)
+            try:
+                spoken = self.app.play(text[:VOICE_MAX], voice, who)
+            except OSError as exc:
+                if bare in ("", text) or str(exc) in (VOICE_AWAY, VOICE_MUTED):
+                    raise
+                spoken = self.app.play(bare[:VOICE_MAX], voice, who)
+        except OSError as exc:
+            if wanted or not self.mute_told:
+                self.notices.append((str(exc), True))
+            self.mute_told = self.mute_told or not wanted
+            return False
+        self.mute_told = False
+        if spoken:
+            self.spoken.append(spoken)
+        return True
+
+    def said_ids(self) -> List[str]:
+        """What this window had said, by OpenWhisperer's ids, taken out of `spoken`: by `listen` or by `follow`, each id
+        by one of them."""
+        ids: List[str] = []
+        while True:
+            try:
+                ids.append(self.spoken.popleft())
+            except IndexError:
+                return ids
+
+    def hush(self, ids: Optional[List[str]] = None) -> None:
+        """End what this window had said (`ids`: these, taken out before), where it still sounds or waits (one that is
+        over costs a call that changes nothing); never another program's words. The last first: when the text that
+        sounds is ended, OpenWhisperer starts the next one. A stop that fails is the last: it does not answer, and each
+        further one would wait for it again. What was not ended is kept for the next time."""
+        ids = self.said_ids() if ids is None else ids
+        if ids and self.ask() is None:  # OpenWhisperer may have gone, and another program has its port: no stop
+            self.spoken.extendleft(reversed(ids))  # goes there. Or it was slow to answer, once: kept
+            return
+        for at in range(len(ids) - 1, -1, -1):
+            try:
+                self.app.stop(ids[at])
+            except OSError:
+                self.spoken.extendleft(reversed(ids[:at + 1]))  # before what was said since, in their order
+                return
+
+
+def say_again(win: Path = WINDOW, address: str = "") -> str:
+    """Ask the window's Voice (the tab bar's program) to read the last answer of the agent at `address` aloud ("": the
+    shown one); what to tell instead, "" when asked."""
+    if not voice_app():
+        return VOICE_NONE
+    write_atomic(win / "voice.say", address + "\n")
+    return ""
+
+
 class Engine:
     """Polls `hc ls` / `hc get` and keeps the current group, last.json and the tab snapshot (tabs.json) in step
     with the data and the shown target. Nothing here draws."""
@@ -4797,6 +6109,8 @@ class Engine:
         self.keychain_fails = 0  # failed checks in a row (keychain_due waits longer after each)
         self.devs: List[DevServer] = []
         self.devs_at: Optional[float] = None
+        self.limits: Dict[str, float] = {}  # agents that say their usage is up: address -> until when (limit_end)
+        self.limits_read: Dict[str, Tuple[str, int]] = {}  # address -> its status and turn when it was read last
         self.usage: List[Usage] = []  # empty: nothing drawn (not set up, not asked yet, or the check failed)
         self.usage_at: Optional[float] = None
         self.usage_fails = 0  # failed checks in a row (usage_due waits longer after each)
@@ -4849,8 +6163,10 @@ class Engine:
                     infos[address] = info if machine_of(address) == home else Info(
                         account=info.account, foreground=info.foreground, pane=info.pane,
                         parent=info.parent if info.pane else "", dies=info.dies,
-                        created=info.created if info.pane else 0, role=info.role, folder=info.folder)
+                        created=info.created if info.pane else 0, role=info.role, folder=info.folder,
+                        since=info.since)
                 infos = {a: infos[a] for a in wanted if a in infos}
+                self.read_limits(terms, infos, silent, full)
                 if full:
                     self.info_time = now
                 self.home_seen = self.home_seen or home != LOCAL
@@ -4862,6 +6178,27 @@ class Engine:
                 self.error = error
                 self.version += 1
         self.loaded.set()
+
+    def read_limits(self, terms: Sequence[Term], infos: Mapping[str, Info], silent: Collection[str],
+                    full: bool) -> None:
+        """What each Claude Code says of its limit (fetch_limits), to self.limits: when its status changed, and on every
+        full round, as the notice can come a moment later and goes at the reset. A failed read keeps what was known, until
+        the next full round. So does a screen without the notice, before the reset and while the agent has done nothing
+        since: a menu or a dialog covers it. Not for a working one, which may have got usage meanwhile."""
+        agents = {t.address: (t.status, t.turn) for t in with_foreground(terms, infos) if t.agent == CLAUDE_AGENT}
+        now = time.time()
+        found = fetch_limits({a: infos.get(a, Info()).since / 1000 or now for a, stamp in agents.items()
+                              if (full or self.limits_read.get(a) != stamp) and machine_of(a) not in silent})
+        limits = {a: end for a, end in self.limits.items() if a in agents}
+        for a, end in found.items():
+            same = self.limits_read.get(a) == agents[a]
+            if end is None and not same:
+                limits.pop(a, None)  # it has worked since: not known now
+            elif end or end == 0 and not (same and agents[a][0] != "working" and limits.get(a, 0) > now):
+                limits[a] = end
+        with self.lock:
+            self.limits = {a: end for a, end in limits.items() if end}
+        self.limits_read = {a: stamp for a, stamp in agents.items() if a in found or self.limits_read.get(a) == stamp}
 
     def left_out(self, terms: Sequence[Term],
                  machines: Optional[Sequence[Machine]]) -> Tuple[List[Term], Set[str]]:
@@ -4928,16 +6265,18 @@ class Engine:
         window). While the servers section is hidden there are no servers: no row, no tab bar and no current group
         of one, and no agent of one in the list; a current group that was a server falls back (sync). Here what `hc
         get` knows meets what `hc ls` lists: a shell with Claude Code in front counts as Claude Code from here on
-        (with_foreground), in every group, the snapshot and "needs you"; and one that waits for its subscription's
-        limit gets that status (at_limit)."""
+        (with_foreground), in every group, the snapshot and "needs you"; and one that cannot go on until its
+        subscription's reset is marked so (at_limit)."""
         with self.lock:
             version, terms, infos, machines = self.version, self.terms, self.infos, self.machines
-            used_up = frozenset(u.name for u in self.usage if u.used_up(time.time()))
+            now = time.time()
+            used_up = subscriptions_up(self.usage, self.limits, infos, now)
+            stopped = frozenset(a for a, end in self.limits.items() if end > now)
         shown = self.servers_shown()
-        stamp = (version, mtime(self.state / "names.json"), mtime(self.state / "order.json"), shown, used_up)
+        stamp = (version, mtime(self.state / "names.json"), mtime(self.state / "order.json"), shown, used_up, stopped)
         if self.cache[0] != stamp:
             self.names = read_names(self.state)
-            terms = at_limit(with_foreground(terms, infos), infos, used_up)
+            terms = at_limit(with_foreground(terms, infos), infos, used_up, stopped)
             marks = account_marks(terms, infos, machines)
             spaces, rigs = build_groups(terms, first_machine(machines), infos, machines, self.names, marks,
                                         read_order(self.state))
@@ -5314,14 +6653,19 @@ class Sidebar(Engine):
         self.open_y = -1  # the strip's line of "›" (open), for clicks
         self.menu: Optional[Menu] = None  # the open action menu
         self.role_hook = True  # does Claude Code run role.sh where the last list of roles came from (ask_role)?
+        self.speakers: List[Speaker] = []  # OpenWhisperer's voices when "Voice" was last opened (ask_voice)
         self.menu_at: Optional[MenuBox] = None  # where it was drawn, for clicks
         # Presses are dropped until then (MOUSE_QUIET): the second press of a double click never acts on the row
         # under a menu that the first one closed.
-        self.mouse_quiet = 0.0
+        self.back_until = time.monotonic() + BACK_QUIET if os.environ.get(BACK_ENV) == "1" else 0.0
+        self.mouse_quiet = self.back_until
         self.forward_until = 0.0  # until then keys go on to the view (FORWARD_GRACE after a key closed a menu)
         self.typed = Typed()  # for Option+Space (option_space)
         self.help = False  # the list of keys ("?") is drawn over the sidebar
         self.help_x = -1  # the column of the dim HELP_SIGN on the "‹" line, for clicks (-1: not drawn)
+        # in the list of keys as it is drawn: line -> its link's first column, the column after its last, its page
+        self.help_links: Dict[int, Tuple[int, int, str]] = {}
+        self.voice_at = (-1, -1)  # the columns voice's sign has before it: first, end
         # The separator between the upper part and the agents: where it was drawn (-1: not drawn), the line asked of
         # plan_sidebar at the last draw (None: automatic), and the moved one from the shared file "split" (read
         # again only when the file changed).
@@ -5793,6 +7137,7 @@ class Sidebar(Engine):
         else:
             self.notice.clear()
         every = role_entries(roles, role)
+        drain_keys(self.s.scr)  # typed while the roles were looked for: not to the agent, as a prompt (ask_voice)
         self.menu = Menu(item, "role of " + term.shown, every, every=every, back=back, role=role)
 
     def pick_role(self, what: str, menu: Menu) -> None:
@@ -5879,7 +7224,7 @@ class Sidebar(Engine):
                 info = infos.get(t.address, Info())
                 members.append({"address": t.address, "name": t.shown, "agent": t.agent, "mark": t.mark, "start": t.cwd,
                                 "status": t.status, "role": info.role, "folder": info.folder,
-                                "limit": "yes" if t.status == AT_LIMIT else ""})
+                                "limit": "yes" if t.limited else ""})
         team = {"machine": group.machine if group is not None else LOCAL, "at": self.team_at, "members": members}
         if team != self.team_written:
             write_atomic(self.win / TEAM_FILE, json.dumps(team) + "\n")
@@ -5972,7 +7317,8 @@ class Sidebar(Engine):
         self.menu = Menu(item, title, menu_entries(item, group, self.first(), self.servers_shown(),
                                                    read_agents_shown(self.state), read_devs_shown(self.state), usage,
                                                    term is not None and term.agent == CLAUDE_AGENT,
-                                                   self.team_of(item) is not None),
+                                                   self.team_of(item) is not None,
+                                                   read_voice_on(self.state) if voice_app() else None),
                          by_mouse=by_mouse)
 
     def run_entry(self, entry: Entry, item: Item) -> None:
@@ -6000,6 +7346,14 @@ class Sidebar(Engine):
             self.toggle_agents()
         elif entry.action == "devs":
             self.toggle_devs()
+        elif entry.action == "voice":
+            self.toggle_voice()
+        elif entry.action == "say":
+            self.read_aloud(item.address)
+        elif entry.action == "speaker":
+            self.ask_voice(item, back=menu is not None and menu.by_mouse)
+        elif entry.action.startswith("speaker ") and menu is not None:
+            self.pick_voice(entry.action[len("speaker "):], menu)
         elif entry.action == "usage":
             self.toggle_usage()
         elif entry.action == "refresh":
@@ -6109,6 +7463,83 @@ class Sidebar(Engine):
             self.extras_wake.set()
         self.notice.say(f"usage {'shown' if shown else 'hidden'} ({USAGE_KEY} {'hides' if shown else 'shows'} it)",
                         bad=False)
+
+    def toggle_voice(self) -> None:
+        """l, a click on its sign, "Voice on" in an agent's menu: the answers to dictated prompts are read aloud, or
+        not, in every window (the shared file "spoken"; Voice)."""
+        if not voice_app():
+            self.notice.say(VOICE_NONE, bad=False, lines=3)
+            return
+        on = not read_voice_on(self.state)
+        try:
+            write_voice_on(on, self.state)
+        except OSError as exc:
+            self.notice.say("voice: " + describe_error(exc))
+            return
+        self.notice.say("voice on: dictate a prompt and its answer is read aloud" if on else "voice off", bad=False,
+                        lines=3)
+
+    def read_aloud(self, address: str) -> None:
+        """p, "Read aloud" (say_again)."""
+        text = say_again(self.win, address)
+        if text:
+            self.notice.say(text, bad=False, lines=3)
+
+    def ask_voice(self, item: Item, back: bool = False) -> None:
+        """"Voice": the voices OpenWhisperer has now, to pick the one this agent's lines are said in (voice_entries). For
+        an agent whose role is an agent file the list is the role's: every agent of that role speaks so (voice_of)."""
+        term = self.term_of(item.address)
+        if term is None:
+            self.notice.say("that terminal has ended")
+            return
+        self.busy("asking OpenWhisperer…")
+        try:
+            app = OpenWhisperer()
+            app.state()  # is it OpenWhisperer that answers there?
+            self.speakers = app.voices()
+            look = parse_turn(run_hc("get", item.address, "--json", timeout=5.0))
+        except Exception as exc:  # noqa: BLE001
+            self.notice.say(str(exc) if type(exc) is OSError else "voice: " + describe_error(exc), lines=NOTICE_LINES)
+            return
+        self.notice.clear()
+        every = voice_entries(self.speakers, voice_of(look.role, look.speaker, self.state))
+        title = "voice of " + (role_agent(look.role) or term.shown)
+        # It opens on the voice in use: enter right after it opened took the voice away, for a role in every window
+        # (review, 26 Dec). room: the whole list, so the first cut keeps that entry (Menu.fit).
+        now = next((i for i, e in enumerate(every) if e.key == "now"), 0)
+        drain_keys(self.s.scr)  # typed while it was asked for: four letters at once would go to the agent, as a prompt
+        self.menu = Menu(item, title, every, now, every=every, back=back, room=len(every), role=look.role)
+
+    def pick_voice(self, what: str, menu: Menu) -> None:
+        """An entry of that list: `what` is a voice's id, or "none" for the voice chosen in OpenWhisperer. Kept for the
+        role the list opened for (VOICES_FILE, this Mac), else on the terminal (its label "speaker"); then one line in
+        that voice, so the pick is heard."""
+        address, voice, role = menu.item.address, "" if what == "none" else what, role_agent(menu.role)
+        term = self.term_of(address)
+        who = role or (term.shown if term else address)
+        picked = next((v for v in self.speakers if v.id == voice), None)
+        try:
+            if role:
+                write_role_voice(role, voice, self.state)
+            else:
+                self.busy("setting the voice…")  # the list is gone: a second enter acted on the row that was below it
+                try:
+                    run_hc("label", address, SPEAKER_LABEL + "=" + voice, timeout=5.0)
+                finally:
+                    drain_keys(self.s.scr)
+        except Exception as exc:  # noqa: BLE001
+            self.notice.say("voice: " + describe_error(exc))
+            return
+        told = f"{who} speaks as {picked.name}" if picked else f"{who} speaks in the voice chosen in OpenWhisperer"
+        try:
+            app = OpenWhisperer()
+            app.state()
+            app.play(f"This is {picked.name}." if picked else "This is the voice chosen in OpenWhisperer.", voice)
+            if picked and not picked.cached:
+                told += ", downloaded first: heard late"  # short: three lines of the sidebar cut the reason off
+        except OSError as exc:
+            told += f" ({exc})"
+        self.notice.say(told, bad=False, lines=NOTICE_LINES)
 
     def handle_menu(self, key: int, click: Optional[Tuple[int, int, int]] = None) -> None:
         """Keys and presses while the menu is open: up/down (k/j), enter, a direct key shown in it, esc or a to
@@ -6272,9 +7703,9 @@ class Sidebar(Engine):
                 attr = curses.A_REVERSE if row.item == cursor else 0
                 s.fill(y, attr)
                 server = server_name(t.machine, machines, self.names) if t.machine != home else ""
-                s.put(y, 1, "●", attr | dot_attr(t.status))
-                s.put(y, 3, needs_text(t.shown, t.mark, server, max(1, width - 5 - len(t.status))), attr)
-                s.put(y, max(4, width - 1 - len(t.status)), t.status, attr | curses.A_DIM)
+                s.put(y, 1, "●", attr | dot_attr(t.look))
+                s.put(y, 3, needs_text(t.shown, t.mark, server, max(1, width - 5 - len(t.look))), attr)
+                s.put(y, max(4, width - 1 - len(t.look)), t.look, attr | curses.A_DIM)
                 self.rows[y] = items[row.item]
             elif row.kind == "dev" and row.dev:
                 attr = curses.A_REVERSE if row.item == cursor else 0
@@ -6320,7 +7751,7 @@ class Sidebar(Engine):
                 s.fill(y, attr)
                 mark = t.address == shown
                 s.put(y, 0, "›" if mark else " ", attr | curses.A_BOLD)
-                s.put(y, 2, "●" if t.status else "○", attr | dot_attr(t.status))
+                s.put(y, 2, "●" if t.look else "○", attr | dot_attr(t.look))
                 # alone in its group: the group's name dim after its own, cut first. No status word: the dot's colour
                 # says it (owner, 24 Nov: "we have the colors"); the name gets the room
                 name, place = name_parts(t.shown, t.mark, row.place, max(1, width - 5))
@@ -6374,6 +7805,11 @@ class Sidebar(Engine):
             self.help_x = help_column(fold_label(self.mode, width - 1), width)
         if self.help_x >= 0:
             s.put(self.arrow_y, self.help_x, HELP_SIGN, curses.A_DIM)
+        self.voice_at = (-1, -1)
+        sign = (read_text(self.win / "voice") or "voice") if read_voice_on(self.state) and voice_app() else ""
+        if sign and self.help_x - len(sign) - 1 > len(fold_label(self.mode, width - 1)):
+            self.voice_at = (self.help_x - len(sign) - 1, self.help_x - 1)
+            s.put(self.arrow_y, self.voice_at[0], sign, 0 if sign in ("listening", "speaking") else curses.A_DIM)
         self.draw_menu(height, width, items)
         if self.help:
             self.draw_help(height, width)
@@ -6384,9 +7820,13 @@ class Sidebar(Engine):
         dots' lines draw their dot and colour word in that colour (help_rows' spans). The account marks name each
         subscription as its usage line does (names.json as draw just read it)."""
         self.s.scr.erase()
-        self.rows, self.menu_at, self.help_x = {}, None, -1
+        self.rows, self.menu_at, self.help_x, self.voice_at = {}, None, -1, (-1, -1)
+        self.help_links = {}
         for y, row in enumerate(help_rows(width - 1, height, self.names)):
             self.s.put(y, 0, row.text, curses.A_DIM if row.dim else 0)
+            if row.link:
+                self.s.put(y, 1, row.text[1:], curses.A_UNDERLINE)
+                self.help_links[y] = (1, len(row.text), row.link)
             if row.status is not None:
                 for x, n in row.spans:
                     self.s.put(y, x, row.text[x:x + n], dot_attr(row.status))
@@ -6445,11 +7885,11 @@ class Sidebar(Engine):
         elif row.kind == "agent" and row.term:  # alone in its group too: the name only (no room for the group's)
             t = row.term
             name = with_mark(t.shown, t.mark, width - 3) if t.mark else t.shown  # the mark stays at the edge
-            self.compact_item(y, t.address == shown, t.status, name, row.item == cursor)
+            self.compact_item(y, t.address == shown, t.look, name, row.item == cursor)
         elif row.kind == "needs" and row.term:
             t = row.term
             name = with_mark(t.shown, t.mark, width - 3) if t.mark else t.shown
-            self.compact_item(y, False, t.status, name, row.item == cursor)
+            self.compact_item(y, False, t.look, name, row.item == cursor)
         elif row.kind == "dev" and row.dev:
             attr = curses.A_REVERSE if row.item == cursor else 0
             s.fill(y, attr)
@@ -6694,17 +8134,23 @@ class Sidebar(Engine):
             self.toggle_devs()
         elif key in (ord(USAGE_KEY), ord(USAGE_KEY.upper())):
             self.toggle_usage()
+        elif key in (ord(VOICE_KEY), ord(VOICE_KEY.upper())):
+            self.toggle_voice()
+        elif key in (ord(SAY_KEY), ord(SAY_KEY.upper())):
+            self.read_aloud("")
         elif key in HELP_KEYS:
             self.open_help()
         elif key in RULE_KEYS:
             self.nudge_rule(RULE_KEYS[key])
         elif key == curses.KEY_MOUSE:
             click = click if click is not None else read_mouse()
+            if click is not None and time.monotonic() < self.back_until:
+                focus_view(self.win)  # a double click on "› open sidebar": tmux gave this pane the keyboard for its second press
             if click is None or time.monotonic() < self.mouse_quiet:
                 return True
             # the item that was drawn on that line, not a new lookup
             what, item = sidebar_hit(click[1], self.arrow_y, self.open_y, self.rows, click[0], self.help_x,
-                                     self.rule_y, self.keychain_y, self.usage_ys)
+                                     self.rule_y, self.keychain_y, self.usage_ys, self.voice_at)
             if click[2] == 3:  # the right button: the row's menu (none on the separator: it is no row)
                 self.right_press(click)
                 return True
@@ -6721,6 +8167,10 @@ class Sidebar(Engine):
                 self.mouse_quiet = time.monotonic() + MOUSE_QUIET  # a double click must not close it again
                 self.open_help()
                 return True
+            if what == "voice":
+                self.mouse_quiet = time.monotonic() + MOUSE_QUIET  # a double click switches once
+                self.toggle_voice()
+                return True
             if what in ("step", "open"):  # a double click must not fold and then hide (or open, then fold)
                 self.mouse_quiet = time.monotonic() + MOUSE_QUIET
             if what == "step":
@@ -6732,6 +8182,14 @@ class Sidebar(Engine):
                 self.activate(item)
         return True
 
+    def give_back(self) -> None:
+        """BACK_QUIET after this sidebar was brought back: the second press of a double click on "› open sidebar" landed
+        on its pane, and tmux gave it the keyboard for that, also before this program read the mouse. The split never
+        does (-d). Back to the view: what was typed next acted here, n started a shell (final review, 26 Dec)."""
+        pane = own_pane()
+        if pane and pane_active(pane):
+            focus_view(self.win)
+
     def open_help(self) -> None:
         """?: the list of keys over the sidebar (the strip opens first: the list needs the room)."""
         self.expand()
@@ -6739,13 +8197,17 @@ class Sidebar(Engine):
         self.help = True
 
     def close_help(self, key: int, click: Optional[Tuple[int, int, int]] = None) -> None:
-        """Any key or press closes the list of keys, and does nothing else. A release (no press) does not count,
-        neither does a second press within MOUSE_QUIET of the one that opened it (a double click)."""
+        """Any key or press closes the list of keys, and does nothing else; a left press on a link's underlined
+        words (HelpLine.link) opens that page too. A release (no press) does not count, neither does a second press
+        within MOUSE_QUIET of the one that opened it (a double click)."""
         if key == curses.KEY_MOUSE:
             click = click if click is not None else read_mouse()
             if click is None or time.monotonic() < self.mouse_quiet:
                 return
             self.mouse_quiet = time.monotonic() + MOUSE_QUIET
+            first, end, link = self.help_links.get(click[1], (0, 0, "")) if click[2] == 1 else (0, 0, "")
+            if first <= click[0] < end and not open_page(link):
+                self.notice.say(link.partition("://")[2], bad=False)  # no browser from here: where to go
         self.help = False
 
     def on_key(self, key: int) -> bool:
@@ -6782,9 +8244,14 @@ class Sidebar(Engine):
                 self.pasted(pasted)
                 return True
         if click is None and self.menu is None and self.prompt is None and time.monotonic() < self.forward_until:
-            # typed on after a key closed a right-click menu: meant for the terminal too
+            # typed on after a key closed a right-click menu, or after dictated words: meant for the terminal too
             self.forward_until = time.monotonic() + FORWARD_GRACE
-            send_keys_to_view([key] + drain_keys(self.s.scr), self.win)
+            self.pass_on(typed_on(self.s.scr, key))
+            return True
+        one_key = self.prompt is not None and self.prompt.kind == "delete"
+        words = read_words(self.s.scr, key, one_key) if self.prompt is None or one_key else []
+        if words:
+            self.dictated(words, one_key)
             return True
         if self.drag_y is not None:
             self.drag_y = None
@@ -6803,6 +8270,26 @@ class Sidebar(Engine):
             self.handle_menu(key, click)
             return True
         return self.handle_key(key, click)
+
+    def dictated(self, words: Sequence[int], question: bool) -> None:
+        """Words typed at once while the sidebar has the keyboard (read_words): no keys of the sidebar, they go to the
+        shown terminal, and what is typed next too. An open question that one key answers stays, unanswered."""
+        words = rest_of_words(self.s.scr, words)
+        if question:  # all of them: the last one alone, a y perhaps, would answer it
+            return
+        self.menu, self.help = None, False
+        self.forward_until = time.monotonic() + FORWARD_GRACE
+        note_words(self.win)
+        self.pass_on(words)
+
+    def pass_on(self, keys: Sequence[int]) -> None:
+        """`keys` to the shown terminal, with the keyboard; not to an agent that waits for an answer: a letter, a digit
+        or enter could be one."""
+        asks = asking(current_target(self.win), self.known_terms())
+        if asks:
+            self.notice.say(NOT_TYPED.format(asks))
+        else:
+            send_keys_to_view(keys, self.win)
 
     def pasted(self, text: str) -> None:
         """A paste reached the sidebar (a file dropped while it had the keyboard): into the open question that takes
@@ -6830,8 +8317,13 @@ class Sidebar(Engine):
         report_drags(self.s.scr, True)  # the separator follows the pointer while it is dragged
         bracketed_paste(True)  # a paste (a dropped file) is told from typing, and goes on to the view
         write_atomic(self.win / "sidebar.pid", f"{os.getpid()}\n")  # first: the tab bar's engine stops on it
+        if self.back_until:
+            timer = threading.Timer(BACK_QUIET, self.give_back)
+            timer.daemon = True
+            timer.start()
         threading.Thread(target=self.refresh_forever, daemon=True).start()
         threading.Thread(target=self.extras_forever, daemon=True).start()
+        question = QuestionSign("side", self.win)
         try:
             self.first_draw()
             self.begin(autoopen_enabled())
@@ -6844,6 +8336,7 @@ class Sidebar(Engine):
                 self.refit()
                 self.watch_menu()
                 self.watch_team()
+                question.show(self.prompt is not None)
                 key = wait_key(self.s.scr, self.win, seen, last_round, self.team)
                 if key is None:
                     return
@@ -6900,6 +8393,7 @@ class TabBar:
         self.engine: Optional[Engine] = None  # this tab bar's own engine, while the window has no sidebar
         self.missing_since: Optional[float] = None  # since when no live sidebar was seen (None: one runs)
         self.alone = False  # no sidebar: the engine runs here and "›" is drawn
+        self.line_shown = False  # the window's last line, "› open sidebar" (hidden_line)
         self.opening: Optional[float] = None  # after "›": when the sidebar's pane was made (until it runs)
         self.pane_title = PaneTitle()  # this pane's window title (tabs_title)
         self.menu: Optional[TabMenu] = None  # a tab's menu (a right click on it), drawn on the row below the tabs
@@ -6923,6 +8417,7 @@ class TabBar:
         self.right_head: Optional[str] = None  # the text last written to HEAD_FILE
         self.files: Optional["subprocess.Popen[bytes]"] = None  # the files window while it is open (open_popup)
         self.folder_at: Optional[Tuple[int, int, int]] = None  # the folder as last drawn: row, first column, end
+        self.voice: Optional[Voice] = None  # runs with the loop (run)
 
     def draw(self, snap: Optional[dict], shown: str) -> None:
         s = self.s
@@ -7148,6 +8643,10 @@ class TabBar:
         if entry.action == "files":
             self.open_files(tab)
             return
+        if entry.action == "say":
+            self.read_aloud(menu.address)
+            focus_view(self.win)
+            return
         if entry.action == "sort":  # the dragged order goes: by name again, in every window
             try:
                 write_order(str(snap.get("group") or ""), None, self.state)
@@ -7271,8 +8770,9 @@ class TabBar:
     def check_ask(self, snap: Optional[dict], shown: str) -> None:
         """The window's request file "ask", read once (take_ask). A line "menu <x> <y>", a right click in the view
         (hcgui.tmux.conf writes it): the shown terminal's tab menu, here, with the keyboard, as a right click on its
-        tab, and at the pointer (parse_menu_ask); "menu key" (Shift+F10 there): that menu picked with ←→. A line
-        "pick <action> <address>": a choice in the popup (run_pick). A line "notice <text>" (the view relay,
+        tab, and at the pointer (parse_menu_ask); "menu key" (Shift+F10 there): that menu picked with ←→. "sidebar":
+        a click on "› open sidebar" (hidden_line). A line "pick <action> <address>": a choice in the popup (run_pick). A
+        line "notice <text>" (the view relay,
         ask_notice: a drop that was not sent) or "info <text>" (a drop being sent, or sent after the tab bar said so): the last of them as a notice, an error or not, after the
         menu, so the menu does not clear it."""
         if not (self.win / "ask").exists():
@@ -7287,6 +8787,8 @@ class TabBar:
                 at = (asked[1][0], asked[1][1] + 1) if asked[1] else None  # just below the pointer
                 if not self.open_tab_menu(snap, shown, keys=asked[0] == "key", at=at):
                     focus_pane("tabs", self.win)  # the row below the tabs takes the keyboard
+        if "sidebar" in lines and self.alone:
+            self.open_sidebar(time.monotonic())
         pick = parse_pick(lines)
         if pick is not None:
             self.run_pick(pick[0], pick[1], snap)
@@ -7466,6 +8968,15 @@ class TabBar:
         # not a tab yet: its id and the group's server (the engine writes the full title once it is listed)
         show(address, self.win, window_title(address.rsplit("/", 1)[-1], str(snap.get("server") or "")))
 
+    def pass_on(self, keys: Sequence[int], snap: Optional[dict], shown: str) -> None:
+        """`keys` to the shown terminal, with the keyboard; not to an agent that waits for an answer (as
+        Sidebar.pass_on)."""
+        asks = (snap or {}).get("asks") if (snap or {}).get("shown") == shown else ""
+        if asks:
+            self.notice.say(NOT_TYPED.format(printable(str(asks))))
+        else:
+            send_keys_to_view(keys, self.win)
+
     def handle_key(self, key: int, snap: Optional[dict], shown: str,
                    click: Optional[Tuple[int, int, int]] = None) -> None:
         """One key or press (`click`: the press on_key read already, (x, y, 1 left or 3 right)). Without a snapshot
@@ -7500,6 +9011,8 @@ class TabBar:
                 self.open_sidebar(time.monotonic())
         elif key in HELP_KEYS:
             self.notice.say(tab_keys(self.alone), bad=False)
+        elif key in (ord(SAY_KEY), ord(SAY_KEY.upper())):
+            self.read_aloud("")
         elif key in (ord("f"), ord("F")):
             tab = tab_of(snap, shown)
             if tab is not None:
@@ -7520,6 +9033,7 @@ class TabBar:
                         focus_view(self.win)  # the popup alone: the keyboard goes back where it is used
             elif hit and hit[0] == "open":
                 self.open_sidebar(time.monotonic())
+                forget_press(self.s.scr)  # the new sidebar is under the pointer and takes the release
             elif snap is not None and hit and hit[0] == "tab" and hit[1] < len(tabs):
                 address = str(tabs[hit[1]]["address"])
                 show(address, self.win, tab_title(snap, address))
@@ -7538,6 +9052,12 @@ class TabBar:
                 # taking the keyboard back from the view). The line moves: its own second press may be on the folder
                 self.mouse_quiet = time.monotonic() + MOUSE_QUIET
                 self.show_hints()
+
+    def read_aloud(self, address: str) -> None:
+        """p, "Read aloud" (say_again)."""
+        text = say_again(self.win, address)
+        if text:
+            self.notice.say(text, bad=False)
 
     def show_hints(self) -> None:
         """For NOTICE_SECONDS, the row below the tabs (info_row) shows the space's name, the line about the shown
@@ -7620,6 +9140,10 @@ class TabBar:
             self.start_engine()
         elif not self.alone and self.engine is not None:
             self.stop_engine()
+        line = self.alone and self.opening is None  # back by itself when the sidebar does not start
+        if line != self.line_shown:
+            self.line_shown = line
+            hidden_line(line)
 
     def start_engine(self) -> None:
         engine = Engine(self.state, self.win)
@@ -7638,6 +9162,9 @@ class TabBar:
         nothing, so a double click makes one sidebar."""
         if self.opening is not None:
             return
+        if self.line_shown:  # first: a pane made a row short drew its sidebar wrong for good (review, 26 Dec)
+            self.line_shown = False
+            hidden_line(False)
         write_sidebar_state("open", self.state)
         if not split_sidebar(self.win, BASE, hcgui_env(os.environ), read_open_width(self.state)):
             write_sidebar_state("hidden", self.state)
@@ -7646,11 +9173,11 @@ class TabBar:
         self.opening = now
 
     def check_opening(self, now: float) -> None:
-        """After "›": done once the new sidebar runs (its pid file). A sidebar that has not started within
-        OPEN_TIMEOUT seconds is reported, and the state goes back to "hidden"."""
+        """After "›": done once the new sidebar runs (its pid file), also when it was hidden again before this was seen.
+        A sidebar that has not started within OPEN_TIMEOUT seconds is reported, and the state goes back to "hidden"."""
         if self.opening is None:
             return
-        if sidebar_alive(self.win):
+        if sidebar_alive(self.win) or read_sidebar_state(self.state) == "hidden":
             self.opening = None
         elif now - self.opening >= OPEN_TIMEOUT:
             self.opening = None
@@ -7707,8 +9234,18 @@ class TabBar:
                 return
         if key not in (curses.KEY_MOUSE, curses.KEY_RESIZE) and self.menu is None and self.prompt is None \
                 and time.monotonic() < self.forward_until:
-            self.forward_until = time.monotonic() + FORWARD_GRACE  # typed on after a key closed the menu
-            send_keys_to_view([key] + drain_keys(self.s.scr), self.win)
+            self.forward_until = time.monotonic() + FORWARD_GRACE  # typed on after a key closed the menu, or words
+            self.pass_on(typed_on(self.s.scr, key), snap, shown)
+            return
+        one_key = self.prompt is not None and self.prompt.kind == "close"
+        words = read_words(self.s.scr, key, one_key) if self.prompt is None or one_key else []
+        if words:  # dictated: no keys of the tab bar (as Sidebar.dictated)
+            words = rest_of_words(self.s.scr, words)
+            if not one_key:
+                self.menu = self.tab_drag = None
+                self.forward_until = time.monotonic() + FORWARD_GRACE
+                note_words(self.win)
+                self.pass_on(words, snap, shown)
             return
         click = None
         if key == curses.KEY_MOUSE and self.tab_drag is not None:  # a tab held: its moves and its release
@@ -7737,10 +9274,15 @@ class TabBar:
         self.s.scr.refresh()
         report_drags(self.s.scr, True)  # a held tab follows the pointer
         bracketed_paste(True)  # a paste (a dropped file) is told from typing, and goes on to the view
+        self.voice = Voice(self.win, self.state)
+        self.voice.start()
+        question = QuestionSign("tabs", self.win)
         try:
             while True:
                 now = time.monotonic()
                 seen = pick_stamp(self.win)  # before reading: a pick meanwhile is not missed
+                while self.voice.notices:
+                    self.notice.say(*self.voice.notices.popleft())
                 self.watch_sidebar(now)
                 self.check_opening(now)
                 snap = read_snapshot(self.win)
@@ -7753,6 +9295,7 @@ class TabBar:
                 self.pane_title.send(tabs_title(snap, shown))  # after the refresh: curses has written all it holds
                 self.refit()
                 self.watch_menu()
+                question.show(self.prompt is not None)
                 key = wait_key(self.s.scr, self.win, seen, now, self.files)
                 if key is None:
                     return
@@ -7761,6 +9304,7 @@ class TabBar:
         finally:
             report_drags(self.s.scr, False)
             bracketed_paste(False)
+            self.voice.stop()
             self.stop_engine()
 
 
@@ -8721,6 +10265,10 @@ class RightHead:
         prompt = self.prompt
         if prompt is None:
             return
+        words = read_words(self.s.scr, key, True)
+        if words:  # dictated: no answer, however it starts
+            rest_of_words(self.s.scr, words)
+            return
         if not is_yes(key):
             self.end_question()
             send_keys_to_view([], self.win, right_pane(self.win))
@@ -8794,7 +10342,7 @@ class RightHead:
             elif self.prompt is not None:
                 self.answer(key)
             else:  # meant for the shell
-                send_keys_to_view([key] + drain_keys(self.s.scr), self.win, right_pane(self.win))
+                send_keys_to_view(typed_on(self.s.scr, key), self.win, right_pane(self.win))
 
 
 def run_head() -> int:

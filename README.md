@@ -17,8 +17,11 @@ rights asked. Machines and agents in the images are made up.
 - **Not herdr-core.** herdr-core is a separate project, [herdrdev/herdr-core](https://github.com/herdrdev/herdr-core),
   and hcGUI is not made by its authors.
 - **Not a terminal.** Ghostty draws the window; a tmux of the window's own splits it into sidebar, tab bar and view.
-- **No connection of its own.** Every machine is reached through `hc`. The only other thing opened is a dev
-  server's page, in the default browser, on a click.
+- **No connection of its own.** Every machine is reached through `hc`. The only other things opened: in the default
+  browser, a dev server's page (a click or enter on its row) or OpenWhisperer's page on GitHub (a click on its
+  link); and [voice](#voice), which talks to OpenWhisperer, a program on the same Mac, at an address only that Mac
+  itself reaches. OpenWhisperer is called only while voice is switched on, once more to end what it still speaks
+  when voice is switched off, for `p`, and for Voice in an agent's menu.
 
 ## Features
 
@@ -45,6 +48,10 @@ rights asked. Machines and agents in the images are made up.
   (`.claude/agents`) of its project and of its account, or written in one's own words. The agent gets it with its next prompt
   and again after `/clear` and compaction; nothing is typed into its terminal. Shown below the tabs. Needs the
   [setup below](#role-assignment). Four roles for a small team come with it: tech lead, architect, product owner, developer.
+- **Voice.** With [OpenWhisperer](https://github.com/PerIPan/OpenWhisperer) on this Mac: a dictated prompt is answered aloud, in one
+  or two sentences; a typed one never. Spoken when the agent finishes, also behind another tab: then with who speaks
+  first. Off until switched on (`l`).
+  Needs the [setup below](#voice).
 - **Menus.** A right click on a sidebar row opens its menu; a right click on another row opens that row's menu at
   once. A right click on a tab, or in the shown terminal, opens its menu at the pointer: New terminal, Split right,
   Files, Rename, Move to space, Close.
@@ -116,7 +123,7 @@ show a status only when they report one.
 | herdr-core | `hc` at `~/.local/bin/hc`, machines added with `hc machine add`. Tested with 0.1.22 |
 | Python | `python3` 3.9 or newer with `curses`; the Xcode Command Line Tools' one is enough |
 | git | `xcode-select --install` |
-| jq | Only for the 5-hour usage (on the home machine) and role assignment (on each machine whose agents get roles). Part of recent macOS versions |
+| jq | Only for the 5-hour usage (on the home machine), role assignment and voice (on each machine whose agents get roles or answer aloud). Part of recent macOS versions |
 
 ## Install
 
@@ -137,7 +144,8 @@ Update, then close every hcGUI window and start the app again:
 git -C ~/.local/share/hcgui pull && sh ~/.local/share/hcgui/build.sh
 ```
 
-Another machine that holds the files for the 5-hour usage or role assignment: `git -C ~/.local/share/hcgui pull` there.
+Another machine that holds the files for the 5-hour usage, role assignment or voice:
+`git -C ~/.local/share/hcgui pull` there.
 
 Remove: take the hooks and the status line of hcGUI out of Claude Code's `settings.json` first, if they were set up,
 then:
@@ -270,9 +278,67 @@ description and the path. The whole text is given once per session, and again af
 other prompt gets one line that names the role. A changed or removed role comes with the next prompt.
 By hand: `hc label <terminal> role=agent:<name>`, `role="<words>"`, or `role=` for none.
 
+## Voice
+
+Optional. [OpenWhisperer](https://github.com/PerIPan/OpenWhisperer) is a separate app for the Mac: it types what is said into
+the app the dictation was started in, or the one chosen there (App Focus), and speaks, both with models that run on the Mac
+itself. hcGUI never gets the sound. The words pass through it only on their way to the terminal, as typed ones do. Until
+OpenWhisperer was started once on this Mac there is no sign, menu entry or key of voice in the lists.
+
+- **A dictated prompt is answered aloud, a typed one never**, unless it replaces dictated words deleted there in the 10
+  minutes before. The agent ends its answer to a dictated prompt with one line that starts with 🔊, made for the ear: the
+  result, then what it needs, if anything. That line is spoken; of one over 250 characters the first whole
+  sentences, then "The rest is on the screen." (a single longer sentence: whole, up to 600 characters). An answer
+  without one: its first sentence, or "Finished. The answer is on the screen."
+- **Spoken when the agent finishes, whichever tab is shown.** From an agent behind another tab, who speaks comes first
+  ("From web.", then the answer): its own name, else its space's. Several answers are spoken one after the other. A new
+  dictation, also a short press of its key, ends what is being spoken and drops the answers that still wait; so does
+  `l`, and so does `p` before it reads. `p` ends only what its own window handed to OpenWhisperer: an answer from
+  another window, or another program's text, is spoken first. In OpenWhisperer's hands-free mode the key does
+  not: saying "hold on" does. Another tab never does. `p` in an agent's tab reads its last answer again.
+- **An agent that stops with a question** to a dictated prompt says what it waits for. A dictated answer to that question
+  is part of the same prompt.
+- **`l` switches voice on and off**, in every window. While on, the last line of the open sidebar says `voice`: `listening`,
+  `speaking`, `muted` (in OpenWhisperer) or `no voice` (OpenWhisperer does not run, or is too old). A click on that word
+  switches voice off.
+- **`p` reads the shown agent's last answer aloud**, also with voice off. In the menu of an agent or a tab: Read aloud. It
+  works once a prompt was dictated there with voice on.
+- **A voice for each agent.** In an agent's menu: Voice. The list is OpenWhisperer's English voices, read each time it
+  opens, with the cursor on the one in use. A letter goes to a name, and a pick is heard at once in that voice. For an agent whose role is an agent file the pick counts for
+  the role: every agent of that role speaks so, kept on this Mac. For any other agent it is kept with its terminal and ends
+  with it. The four roles that come with hcGUI start as: tech lead Heart, architect Vera, product owner Jane, developer
+  Alba. `OpenWhisperer's own` is the voice chosen in OpenWhisperer; it also speaks for an agent without a choice. `↓` after
+  a voice: not on this Mac yet. OpenWhisperer downloads it when it is first used, so its first line comes late.
+
+Setup:
+
+1. OpenWhisperer 2.2.0 or newer on this Mac. The voice that speaks is the one chosen there, unless an agent has its own
+   (Voice in its menu).
+2. The two hooks of [role assignment](#role-assignment), steps 1 and 2, on each machine and account whose agents should
+   answer aloud. Set up already: `git -C ~/.local/share/hcgui pull` there. Roles and voice do not need each other.
+3. `l` in the sidebar.
+
+Check: with voice on, OpenWhisperer 2.2.1 or newer shows hcGUI as Connected in its settings, under Agents, Integrations.
+
+How: for each dictation OpenWhisperer leaves a file on this Mac, named after the SHA-256 (a fingerprint) of the words, and
+names the app the words go to. hcGUI watches that folder: a new file wakes it at once. Until OpenWhisperer has made
+the folder, hcGUI looks for it 20 times a second. When a file appears, the app is Ghostty and this window is in front,
+hcGUI gives the shown
+Claude Code terminal the label `voice`. The next prompt there takes it off, and `role.sh` asks the agent for that line. When
+OpenWhisperer presses enter itself (Auto-Submit, hands-free), the label holds the fingerprint, and only a prompt of exactly
+these words counts. The same when this window got the keyboard only while the words were typed, when the label took
+more than a second to arrive (0.3 seconds while the agent works), or when the agent started to work after the
+words: enter may have come first. Once the turn has ended,
+hcGUI reads the answer through `hc exec` from the file Claude Code keeps the conversation in, and hands the line to
+OpenWhisperer, with the name of who speaks in a field of its own (`from`): OpenWhisperer 2.2.0 and 2.2.1 read only
+the line and the voice. Every call names hcGUI as its sender. Paths, links
+and commits are named instead of read out ("the file", "the link"); Markdown's marks and some symbols (`|`, `<`,
+`>`, `#` and others) are left out, in a command too.
+
 ## Keys
 
-Sidebar (`i`, `?` or a click on `(i)` shows the full list, then what the status dots mean):
+Sidebar (`i`, `?` or a click on `(i)` shows the full list, then what the status dots mean, then the keys of voice and
+the underlined word `link`; a click on it opens OpenWhisperer's page on GitHub in the browser):
 
 | Key | Action |
 |-----|--------|
@@ -287,13 +353,16 @@ Sidebar (`i`, `?` or a click on `(i)` shows the full list, then what the status 
 | t | Show the team: the agents of the space |
 | v / g / w | Show or hide servers / agents / dev servers |
 | u, right click on a usage line | Show or hide the 5-hour usage lines (the right click opens that line's menu) |
+| l, a click on its sign | Voice on or off (with OpenWhisperer on this Mac) |
+| p | Read the shown agent's last answer aloud (with OpenWhisperer on this Mac); also in the tab bar |
 | c / o / q | Fold to a strip, then hide / open again / hide |
 | [ ] (also - =) | Line above the agents up or down |
 | z | The shown terminal gets the whole window; `‹ back` on top brings the panes back |
 | r | Refresh now |
 
 Tab bar: left/right or h/l between tabs, enter or down to the terminal, `a` the shown terminal's menu, `f` its
-files, `i` or `?` for its keys. A tab dragged left or
+files, `i` or `?` for its keys. While the sidebar is hidden, `c`, `o` or a click on `› open sidebar`, the window's last
+line, brings it back. A tab dragged left or
 right keeps its new place, in every window, per space or server; the agents list follows. "Sort by name" in a tab's
 menu goes back to the names' order. The line below the tabs
 shows the space, the herdr-core id, the subscription and the key hints for a few seconds each time a terminal is
@@ -321,7 +390,7 @@ Every tab, and every agent in the sidebar, has a dot in the colour of its herdr-
 | Dot | Status | Meaning |
 |-----|--------|---------|
 | red | `blocked`, `error` | Waits for you (a permission or a question), or failed |
-| orange | `at limit` | Stopped until its subscription's 5-hour or weekly limit resets |
+| cyan | `at limit` | Cannot go on until its subscription's 5-hour or weekly limit resets |
 | yellow | `working` | Working |
 | green | `done` | Finished its turn: an answer to read |
 | blue | `idle` | Waiting, nothing new |
@@ -329,8 +398,10 @@ Every tab, and every agent in the sidebar, has a dot in the colour of its herdr-
 
 A space or server row shows the most urgent dot of its terminals.
 
-`at limit` is hcGUI's own word: Claude Code reports `working` while it waits for the reset. It needs the
-[5-hour usage](#5-hour-usage) set up and its lines shown.
+`at limit` is hcGUI's own word: Claude Code reports `done` or `working` then. All agents of a used-up subscription
+show it, also those with an answer to read (these stay under "needs you"); a `blocked` or `error` one stays red. For all of
+them it needs the [5-hour usage](#5-hour-usage) set up and its lines shown; without it, only an agent that says itself
+that its limit is reached shows it.
 
 ## Settings
 
@@ -382,14 +453,57 @@ folder's name.
 - 5-hour usage: the last number a session on the home machine saw; use on claude.ai, the phone apps or another
   machine shows with the next answer there. claude.ai subscriptions only, not API keys. Tried with Claude Code
   2.1.331, two subscriptions, one Mac mini.
+- Dictated words while the sidebar or the tab bar has the keyboard go to the shown terminal, not to hcGUI's keys: 4
+  characters or more that arrive at once. A shorter word, such as "OK", still counts as keys. An agent that waits for an
+  answer gets none of it. Not tried with a dictation program yet.
+- Voice: Claude Code only, and the line is asked for in English only. Tried with a real Claude Code 2.1.358 and a stand-in for
+  OpenWhisperer; with OpenWhisperer 2.2.0 itself the calls, and a dictation from microphone to spoken answer in the shown
+  tab. Not tried with it yet: an answer behind another tab, several agents, two windows, the watched folder, the
+  name of who speaks, as a sentence of its own and in its field, and hcGUI shown as Connected in OpenWhisperer 2.2.1. A
+  dictated prompt not sent within 10 minutes counts as typed. Dictated
+  words deleted again still count: the next prompt within 10 minutes is answered aloud. With Auto-Submit or hands-free the
+  prompt can be faster than its label: its answer stays silent then, and the tab bar says so. When the label took more than a
+  second to arrive (0.3 seconds while the agent works), the agent started to work after the words, or this window
+  got the keyboard only while the words were typed, a dictated prompt corrected by hand stays silent too,
+  without a notice; so does one sent before such a label arrived (for a terminal's first dictation the tab bar
+  says so). Dictated with App Focus, only
+  Ghostty as the chosen app counts. An agent on this Mac that is connected in OpenWhisperer (Settings, Agents) is read aloud
+  by OpenWhisperer, not by hcGUI: typed prompts too if set so there. Disconnect there leaves it
+  to hcGUI. With hcGUI's two hooks on this Mac too, a dictated prompt changed before it is sent is read aloud by
+  hcGUI, and by both when OpenWhisperer is set to speak every answer. Typed or dictated while the terminal is
+  scrolled back, words are lost, a short text as a whole: only `q`, esc or a space that reaches the end ends the
+  scrolling. An
+  answer that ends while a dictation is recorded is spoken after it, unless the dictation went to the same agent or the
+  answer is older than 60 seconds by then. An answer is spoken up to about a
+  second after the agent finished; one older than 60 seconds is not. An agent that left work running in the background (a
+  workflow, a server it started) counts as working until that ends: its answer is spoken only then, however late. `p`
+  reads it before that, and it is then not spoken a second time. An answer is spoken by the window its prompt was dictated
+  in: closed before the agent finishes, nothing is spoken. An agent without a name of its own that is shown under its
+  server, not in a space, is announced by the server's display name, or as "another agent" when it has none. Who
+  speaks is a sentence of its own. OpenWhisperer leaves out each sentence it takes for a language it has no voice for,
+  without a notice: a name of 8 letters or more can be one, a name of 5 or more in another script (Greek,
+  Cyrillic) always is, and a first sentence of the answer shorter than 5
+  characters ("Yes.", "OK.") then goes with it. So can a sentence of the answer itself, for a foreign name or word in
+  it: from an agent behind another tab only "From web." is heard then. A text it refuses as a whole is sent again
+  without the name. While a server does not answer, other answers and `p` wait for it: up to 25 seconds at a time, and
+  up to 30 more for each of its terminals whose dictated words did not arrive. `l` off also forgets
+  the prompts agents still work on, in every window: their answers are not spoken
+  after `l` on. An answer that ends while OpenWhisperer is muted is not spoken later. `p` reads both. An answer that
+  ends in the first moment of a dictation, before OpenWhisperer has opened the microphone, can start and is then cut
+  off by that dictation. Answers to a prompt dictated into the sidebar's or the
+  tab bar's keyboard are spoken too; to one dictated into the right pane they are not. After a typed prompt nothing is
+  spoken, also when a question in between was answered by voice. Words dictated into a text field, a question or a popup of
+  hcGUI's own are no prompt. The list of voices has OpenWhisperer's English voices only.
 - `option+space`: another app that has claimed it takes it first. ChatGPT's and Raycast's Mac apps do so by default; it
   can be changed there. Not tried in Ghostty yet.
 - `option+space` within half a second after a sign that needs option on some keyboards (`|`, `[`, `{`, `@`, `&` and
   others) types a space: option is often still held there. Pressed again, it shows the next agent.
-- `at limit`: a Claude Code agent that reports `working` while the subscription named by its label `account` stands at
-  100%. The usage is read every 10 minutes, so it can show up to 10 minutes late (`r` in the sidebar: at once). With extra
-  usage switched on for the subscription, an agent can go on working and still show it. Not shown while the sidebar is
-  hidden.
+- `at limit`: shown while the subscription named by an agent's label `account` stands at 99% or more, or while Claude
+  Code says below its input box "Usage limit reached" with the time of the reset (checked with 2.1.358; other words in a
+  later version are not recognised). The usage is read every 10 minutes (`r` in the sidebar: at once), that line within
+  30 seconds. Its time is read in the time zone of the Mac hcGUI runs on. With extra usage switched on for the
+  subscription, an agent can go on working and still show it. While the sidebar is hidden, only the agent that says so itself
+  shows it.
 - Role assignment: Claude Code only. A role guides the agent, it does not limit it: what the user asks comes first,
   and no tool is taken away. Every program that may use the account's herdr-core can read or set it. It belongs to
   the terminal and ends with it. A subagent that starts fresh and a `claude -p` started by the agent do not get it; a fork has it with the conversation.
@@ -406,8 +520,8 @@ folder's name.
 - Active folder: while herdr-core does not tell it (a program with admin rights, such as `top`), the last one it told,
   else the folder the terminal was started in.
 - tmux sits between Ghostty and the terminal: Ghostty's scrollback and search see what tmux draws.
-- Not tried in Ghostty itself: drops, and the keychain warning with a really locked keychain. The tests use a
-  stand-in `hc`.
+- Not tried in Ghostty itself: Show team, `option+space`, drops, and the keychain warning with a really locked
+  keychain. The tests use a stand-in `hc`.
 
 ## Tests
 
@@ -415,7 +529,7 @@ folder's name.
 /usr/bin/python3 -m unittest discover -s tests
 ```
 
-Standard library only, under two minutes. The real `hc` and Ghostty are never called; six tests start the real tmux
+Standard library only, under two minutes. The real `hc`, Ghostty and OpenWhisperer are never called; seven tests start the real tmux
 and are skipped without it.
 
 ## Licence

@@ -2,11 +2,17 @@
 
 import ast
 import atexit
+import base64
 import dataclasses
+import datetime
+import fcntl
+import hashlib
+import http.server
 import itertools
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -48,6 +54,9 @@ os.environ.pop("HCGUI_WINDOW", None)
 import hcgui  # noqa: E402
 
 hcgui.HC = "/nonexistent/hc-must-never-run-in-tests"  # a test that forgets its stand-in fails, it never reaches hc
+# A Mac that has OpenWhisperer: the tests still see none (six failed there, review of 26 Dec), and never read its notes.
+_VOICE_DATA = hcgui.VOICE_DATA
+hcgui.VOICE_DATA = Path(_DEFAULT_STATE) / "no-openwhisperer"
 hcgui.setup_locale()
 
 
@@ -656,7 +665,7 @@ class SidebarPlanTests(unittest.TestCase):
         tail = [(r.text, r.dim, r.status, r.spans) for r in rows[-8:]]
         self.assertEqual(tail, [(" status dots", True, None, ()),
                                 (" ●       red: blocked, error", False, "blocked", ((1, 1), (9, 3))),
-                                (" ●       orange: at limit", False, "at limit", ((1, 1), (9, 6))),
+                                (" ●       cyan: at limit", False, "at limit", ((1, 1), (9, 4))),
                                 (" ●       yellow: working", False, "working", ((1, 1), (9, 6))),
                                 (" ●       green: done, to read", False, "done", ((1, 1), (9, 5))),
                                 (" ●       blue: idle, no news", False, "idle", ((1, 1), (9, 4))),
@@ -664,8 +673,8 @@ class SidebarPlanTests(unittest.TestCase):
                                 (" spaces, servers: most urgent", True, None, ())])
         self.assertEqual([r.text for r in rows], hcgui.help_lines(29, 60))
         self.assertEqual((rows[0].dim, [r for r in rows[1:-8] if r.dim or r.status is not None]), (True, []))
-        # each colour as dot_attr draws that status (STATUS_COLOR: 1 red, 3 yellow, 2 green, 4 blue; none dim)
-        colours = {"red": 1, "orange": hcgui.ASK_PAIR, "yellow": 3, "green": 2, "blue": 4, "grey": 0}
+        # each colour as dot_attr draws that status (STATUS_COLOR: 1 red, 6 cyan, 3 yellow, 2 green, 4 blue; none dim)
+        colours = {"red": 1, "cyan": 6, "yellow": 3, "green": 2, "blue": 4, "grey": 0}
         for status, _, word, _ in hcgui.DOT_HELP:
             self.assertEqual(hcgui.STATUS_COLOR.get(status, 0), colours[word], status)
         self.assertEqual(hcgui.STATUS_COLOR["error"], colours["red"])
@@ -1204,7 +1213,7 @@ class StateTests(unittest.TestCase):
         spaces, _ = hcgui.build_groups(hcgui.parse(SAMPLE), "mini")
         hcgui.write_snapshot(spaces[2], self.state, now=1000.0)
         snap = hcgui.read_snapshot(self.state, now=1001.0)
-        self.assertEqual(sorted(snap), ["cwd", "group", "kind", "machine", "name", "names", "ordered", "panes", "server",
+        self.assertEqual(sorted(snap), ["asks", "cwd", "group", "kind", "machine", "name", "names", "ordered", "panes", "server",
                                         "shown", "shown_title", "tabs", "title", "ts"])
         self.assertEqual((snap["server"], snap["shown"], snap["shown_title"]), ("mini", "", "hcGUI"))
         self.assertEqual(snap["group"], "space:atlas")
@@ -1506,6 +1515,7 @@ class FakeHc:
         self.keychain = (0, 'Keychain "/Users/x/Library/Keychains/login.keychain-db" no-timeout\n')
         self.lsof = ""
         self.usage = ""
+        self.screens = {}  # address -> what `hc read` prints; none: an empty screen
         self.unlisted, self.unanswered = set(), set()  # addresses `hc ls` leaves out; those `hc get` cannot ask
         self.puts = []  # (address, local path, its size, its first bytes) of each `hc put`
         self.put_answer = None  # a put's stdout instead of the JSON it would print (junk, for the tests)
@@ -1541,6 +1551,10 @@ class FakeHc:
             del self.machines[names.index(args[2])]
             self.terms = [t for t in self.terms if not t["address"].startswith(args[2] + "/")]
             return json.dumps({"removed": args[2]})
+        if args[0] == "read":
+            if args[1] in self.unanswered:
+                raise hc_error("machine_unreachable", "no answer")
+            return self.screens.get(args[1], "")
         if args[0] == "get":
             if args[1] in self.unanswered:  # its machine is too busy, or away
                 raise hc_error("machine_unreachable", "no answer")
@@ -1553,7 +1567,7 @@ class FakeHc:
             return json.dumps({"state": "live", "labels": info.get("labels", {}), "parent": info.get("parent"),
                                "die_with_parent": info.get("dies", True), "foreground": info.get("foreground"),
                                "status": {"app": "x", "state": listed["status"]} if listed.get("status") else None,
-                               "turn": listed.get("turn", 0), "reported": info.get("reported", False)})
+                               "turn": listed.get("turn", 0), "reported": info.get("reported", False), "status_ms": info.get("status_ms")})
         if args[0] == "run":
             address = f"t{50 + len(self.terms) + len(self.finished)}"
             if "--on" in args:  # a terminal on another machine: listed with its machine in front
@@ -2212,6 +2226,35 @@ class SidebarLogicTests(unittest.TestCase):
         self.assertFalse(self.side.on_key(ord("q")))
         self.assertEqual(hcgui.read_text(self.win / "sidebar.pid"), "1")
 
+    def test_a_sidebar_brought_back_drops_presses_at_first(self):
+        """Its "‹ fold" is where "› open sidebar" was: a slow double click there folded it again at once (review, 26 Dec)."""
+        with mock.patch.dict(os.environ, {hcgui.BACK_ENV: "1"}):
+            side = hcgui.Sidebar(FakeScr(24, 30), self.state, self.win)
+        side.refresh_once()
+        side.sync()
+        side.draw()
+        with pressed(5, side.arrow_y, 1), mock.patch.object(hcgui, "focus_view") as focus:
+            self.assertTrue(side.on_key(hcgui.curses.KEY_MOUSE))
+            self.assertEqual(side.mode, "open")
+            # tmux gave the sidebar the keyboard for that press: back to the terminal, or what is typed next acts here
+            focus.assert_called_once_with(self.win)
+            with mock.patch.object(hcgui.time, "monotonic", lambda: side.mouse_quiet + 0.01):
+                self.assertTrue(side.on_key(hcgui.curses.KEY_MOUSE))
+            focus.assert_called_once()
+        self.assertEqual((side.mode, self.side.mouse_quiet), ("strip", 0.0))  # one started with the window: none dropped
+
+    def test_the_keyboard_goes_back_after_a_double_click_brought_it(self):
+        """The second press of a double click on "› open sidebar" can come before the new sidebar reads the mouse: tmux
+        still gives its pane the keyboard, and n typed next started a shell (final review, 26 Dec)."""
+        hcgui.write_atomic(self.win / "panes", PANES)
+        tm = FakeTmux().install(self)
+        self.side.give_back()
+        self.assertIn(("select-pane", "-t", "%0"), tm.calls)
+        tm.calls.clear()
+        tm.active = False  # the keyboard is elsewhere: it stays there
+        self.side.give_back()
+        self.assertNotIn("select-pane", [c[0] for c in tm.calls])
+
     def test_clicks_on_the_two_arrow_lines(self):
         self.side.draw()
         self.assertEqual((self.side.arrow_y, self.side.open_y), (23, -1))
@@ -2483,9 +2526,11 @@ class TabBarLogicTests(unittest.TestCase):
         self.bar.alone = True
         self.bar.draw(self.snap, "t1")
         tm = FakeTmux().install(self)
-        with mock.patch.object(hcgui, "read_mouse", return_value=(0, 0, 1)):
+        with mock.patch.object(hcgui, "read_mouse", return_value=(0, 0, 1)), mock.patch.object(hcgui, "forget_press") as forget:
             self.bar.on_key(hcgui.curses.KEY_MOUSE, self.snap, "t1")
             self.assertEqual(hcgui.read_sidebar_state(self.state), "open")  # the new sidebar starts open
+            # it is under the pointer and takes the release: without this the next click here did nothing (review, 26 Dec)
+            forget.assert_called_once_with(self.scr)
             self.bar.on_key(hcgui.curses.KEY_MOUSE, self.snap, "t1")  # a double click: one sidebar
         splits = [c for c in tm.calls if c[0] == "split-window"]
         self.assertEqual(len(splits), 1)
@@ -2499,6 +2544,38 @@ class TabBarLogicTests(unittest.TestCase):
         self.bar.check_opening(start + 2)
         self.assertIsNone(self.bar.opening)  # it runs: this tab bar stays, its engine stops (watch_sidebar)
         self.assertEqual(hcgui.read_sidebar_state(self.state), "open")
+        (self.win / "sidebar.pid").unlink()  # it ran and was hidden again before this program looked: "›" works at once
+        self.bar.open_sidebar(start + 3)
+        hcgui.write_sidebar_state("hidden", self.state)
+        self.bar.check_opening(start + 4)
+        self.assertIsNone(self.bar.opening)
+
+    def test_the_line_at_the_bottom_while_it_is_hidden(self):
+        """Owner, 26 Dec: "maybe we need one at the bottom also, where about fold is"."""
+        hcgui.write_atomic(self.win / "panes", "tabs=%2\nview=%0\n")
+        tm = FakeTmux().install(self)
+        lines = lambda: [c[3] for c in tm.calls if c[:3] == ("set", "-g", "@hcgui_hidden")]  # noqa: E731
+        with mock.patch.object(hcgui.TabBar, "start_engine"), mock.patch.object(hcgui, "sidebar_alive", lambda win: self.alive):
+            for self.alive, state, told in ((True, "open", []), (False, "hidden", ["1"]), (False, "hidden", ["1"]),
+                                            (True, "open", ["1", ""])):
+                hcgui.write_sidebar_state(state, self.state)
+                self.bar.watch_sidebar(1.0)
+                self.assertEqual(lines(), told)
+            for self.alive, opened in (True, 0), (False, 1):  # a click there; one that comes late does nothing
+                hcgui.write_sidebar_state("open" if self.alive else "hidden", self.state)
+                self.bar.watch_sidebar(1.0)
+                hcgui.append_ask("sidebar", self.win)
+                self.bar.check_ask(self.snap, "t1")
+                self.assertEqual(len([c for c in tm.calls if c[0] == "split-window"]), opened)
+            # The line goes before the pane is made: a sidebar that started a row short stayed drawn wrong (review, 26 Dec).
+            order = [c[3] if c[0] == "set" else c[0] for c in tm.calls
+                     if c[0] == "split-window" or c[:3] == ("set", "-g", "@hcgui_hidden")]
+            self.assertEqual(order[-3:], ["1", "", "split-window"])
+            self.bar.watch_sidebar(1.0 + hcgui.ENGINE_GRACE + 1)  # no sidebar yet: not back while it starts
+            self.assertEqual((self.bar.alone, lines()[-1]), (True, ""))
+            self.bar.check_opening(self.bar.opening + hcgui.OPEN_TIMEOUT)  # it never ran
+            self.bar.watch_sidebar(1.0 + hcgui.ENGINE_GRACE + 2)
+            self.assertEqual(lines()[-1], "1")
 
     def test_c_opens_too_and_a_sidebar_that_never_runs_is_reported_after_ten_seconds(self):
         hcgui.write_atomic(self.win / "panes", PANES)
@@ -3251,8 +3328,8 @@ class PaneCommandTests(unittest.TestCase):
             hcgui.write_atomic(win / "panes", "tabs=%2\nview=%0\n")
             self.assertEqual(hcgui.split_sidebar(win, Path("/b"), [("HCGUI_HC", "/h")], 33), "%7")
             self.assertEqual(tm.calls[-1][:12], ("split-window", "-f", "-hb", "-d", "-l", "33", "-t", "%0", "-P", "-F",
-                                                 "#{pane_id}", f"exec env HCGUI_WINDOW={win} HCGUI_HC=/h python3 "
-                                                 "/b/hcgui.py sidebar"))
+                                                 "#{pane_id}", f"exec env HCGUI_WINDOW={win} HCGUI_HC=/h HCGUI_BACK=1 "
+                                                 "python3 /b/hcgui.py sidebar"))
             self.assertEqual(hcgui.read_panes(win), {"tabs": "%2", "view": "%0", "side": "%7"})
             tm.split_id = ""  # tmux failed
             self.assertEqual(hcgui.split_sidebar(win, Path("/b"), [], 33), "")
@@ -3935,6 +4012,10 @@ class PointerMenuTests(unittest.TestCase):
         menu = hcgui.TabMenu("rig/t2", "we#b", hcgui.tab_menu_entries("space", right=True))
         args = hcgui.menu_popup_args(menu, 40, 3)
         self.assertEqual(args[:9], ["display-menu", "-O", "-M", "-x", "40", "-y", "11", "-T", " we##b "])
+        # No room below the pointer: above it. tmux moved it up, under the pointer, and letting the button go there closed
+        # it or, after a move of one cell, ran an entry (review, 26 Dec). No room above either: as before.
+        self.assertEqual(hcgui.menu_popup_args(menu, 40, 36)[5:7], ["-y", "#{?#{e|>:44,#{window_height}},35,44}"])
+        self.assertEqual(hcgui.menu_popup_args(menu, 40, 8)[5:7], ["-y", "16"])
         self.assertNotIn("-s", args)  # tmux's own menu colours (owner: no tint)
         items = args[9:]
         self.assertEqual(items[0::3], ["New terminal", "Split right", "Files", "Rename", "Move to space", "Close"])
@@ -3973,7 +4054,8 @@ class PointerMenuTests(unittest.TestCase):
         self.bar.check_ask(self.snap, "mini/t1")
         self.assertIsNone(self.bar.menu)  # the popup alone
         (menu,) = self.menus()
-        self.assertEqual(menu[3:7], ("-x", "50", "-y", str(21 + 8)))  # just below the pointer (alpha: 6 entries)
+        # just below the pointer (alpha: 6 entries), or just above it when that does not fit the window
+        self.assertEqual(menu[3:7], ("-x", "50", "-y", "#{?#{e|>:29,#{window_height}},20,29}"))
         self.assertNotIn(("select-pane", "-t", "%2"), self.tm.calls)  # the view keeps the keyboard
         hcgui.write_atomic(self.win / "ask", "menu\n")  # no pointer (an older tmux.conf): the row, with the keyboard
         self.bar.check_ask(self.snap, "mini/t1")
@@ -5539,6 +5621,14 @@ class TmuxWindowCase(unittest.TestCase):
 class StartScriptTests(TmuxWindowCase):
     """start.sh with the real tmux, in a pseudo terminal, against a stand-in hc with one terminal of this Mac."""
 
+    def shown(self, option):
+        return self.t("show", "-Av", option).strip()
+
+    def click(self, x, y):
+        os.write(self.fd, f"\x1b[<0;{x};{y}M".encode())
+        time.sleep(0.05)
+        os.write(self.fd, f"\x1b[<0;{x};{y}m".encode())
+
     def test_layout_sizes_click_and_close(self):
         self.assertTrue(wait_for(lambda: len(hcgui.read_panes(self.win)) == 3, 10))
         ids = hcgui.read_panes(self.win)
@@ -5588,7 +5678,35 @@ class StartScriptTests(TmuxWindowCase):
         new = hcgui.read_panes(self.win)["side"]
         self.assertNotEqual(new, side)
         self.assertTrue(wait_for(lambda: self.panes()[0][new] == (0, 0, hcgui.WIDTH, 50), 10), self.panes())
+        # hidden again: the window's last line brings it back as well, where "‹ fold" was
+        self.assertEqual(self.t("show", "-v", "status").strip(), "off")
+        # once it is drawn: a key sent before the program reads is lost (seen with tmux 3.5a)
+        self.assertTrue(wait_for(lambda: "‹ fold" in self.t("capture-pane", "-p", "-t", new), 10))
+        self.t("send-keys", "-t", new, "q")
+        self.assertTrue(wait_for(lambda: self.shown("status-position") == "bottom" and self.shown("status") == "on", 10))
+        self.assertTrue(wait_for(lambda: self.panes()[0][view][1] + self.panes()[0][view][3] == 49, 10), self.panes())
+        self.assertEqual(self.t("display", "-p", "#{E:status-format[0]}").strip(), "#[align=left]#[fg=terminal,bold] › open sidebar")
+        self.assertTrue(wait_for(lambda: self.t("capture-pane", "-p", "-t", tabs).startswith("›"), 10))
+        self.t("resize-pane", "-Z", "-t", view)  # zoomed meanwhile: the line on top, then the one below again
+        self.assertTrue(wait_for(lambda: self.shown("status-position") == "top", 10))
+        self.assertIn("‹ back", self.t("display", "-p", "#{E:status-format[0]}"))
+        self.click(3, 1)
+        self.assertTrue(wait_for(lambda: self.shown("status-position") == "bottom" and self.shown("status") == "on", 10))
+        self.assertEqual(self.t("display", "-p", "#{window_zoomed_flag}").strip(), "0")
+        time.sleep(0.4)  # else tmux takes it for the second click of a double one
+        self.click(5, 50)
+        self.assertTrue(wait_for(lambda: len(self.panes()[0]) == 3, 10), self.panes())
+        self.assertTrue(wait_for(lambda: self.shown("status") == "off", 10))
+        new = hcgui.read_panes(self.win)["side"]
+        self.assertTrue(wait_for(lambda: self.panes()[0][new] == (0, 0, hcgui.WIDTH, 50), 10), self.panes())
         self.assertEqual(hcgui.read_text(self.win.parent / "sidebar"), "open")
+
+        def drawn():  # at its full height (review, 26 Dec: made while the line was there, it stayed drawn a row short)
+            rows = self.t("capture-pane", "-p", "-t", new).splitlines()
+            return len(rows) == 50 and "spaces" in rows[0] and "‹ fold" in rows[49]
+
+        self.assertTrue(wait_for(drawn, 10), self.t("capture-pane", "-p", "-t", new))
+        self.assertIn("MouseDragEnd1StatusDefault", self.t("list-keys", "-T", "root"))
         # a slow drag of the divider, one column at a time: every step stays, the width is kept for later windows
         x = hcgui.WIDTH + 1  # the border column (1-based): right of the 30-column sidebar
         os.write(self.fd, f"\x1b[<0;{x};20M".encode())
@@ -5617,6 +5735,17 @@ class StartScriptTests(TmuxWindowCase):
         self.assertEqual(self.panes()[1], view)
         os.write(self.fd, b"q")
         time.sleep(0.5)
+        self.assertEqual(self.panes()[1], view)
+        # a selection dragged up out of the view and let go on the tab bar: taken all the same, and the view is back at
+        # its end (review, 26 Dec: it stayed scrolled back, and the next words typed did not reach the terminal)
+        mode = lambda: self.t("display", "-p", "-t", view, "#{pane_in_mode}").strip()  # noqa: E731
+        os.write(self.fd, b"\x1b[<0;100;20M")
+        for y in (15, 10, 6, 2):
+            time.sleep(0.05)
+            os.write(self.fd, f"\x1b[<32;100;{y}M".encode())
+        self.assertTrue(wait_for(lambda: mode() == "1", 10))
+        os.write(self.fd, b"\x1b[<0;100;2m")
+        self.assertTrue(wait_for(lambda: mode() == "0", 10))
         self.assertEqual(self.panes()[1], view)
         # a double click on a sidebar row: the pick gives the view the keyboard, and the double click leaves it there
         side_lines = self.t("capture-pane", "-p", "-t", new).splitlines()
@@ -5961,7 +6090,7 @@ class HelpTests(unittest.TestCase):
         at = lines.index(" status dots")
         self.assertEqual(self.scr.cells[(at, 1)][1], hcgui.curses.A_DIM)
         dim = hcgui.curses.A_DIM
-        for i, (pair, word) in enumerate(((1, "red"), (5, "orange"), (3, "yellow"), (2, "green"), (4, "blue"), (0, "grey"))):
+        for i, (pair, word) in enumerate(((1, "red"), (6, "cyan"), (3, "yellow"), (2, "green"), (4, "blue"), (0, "grey"))):
             y = at + 1 + i
             attr = pair << 8 if pair else dim  # as dot_attr: the colour pair, or dim for no status
             self.assertEqual(self.scr.cells[(y, 1)][1], attr, word)  # the dot
@@ -6067,6 +6196,8 @@ class HelpTests(unittest.TestCase):
         keys = ("←→ h l switch · enter ↓ focus · a, ⇧F10 or right click: menu (←→ enter) · f files · ⌥space next that "
                 "needs you · z zoom (a click on the top line ends it)")
         self.assertEqual(bar.notice.current(), "keys: " + keys)
+        with mock.patch.object(hcgui, "voice_app", lambda: True):
+            self.assertIn("f files · p read aloud · ", hcgui.tab_keys())
         bar.alone = True
         bar.handle_key(ord("?"), None, "")
         self.assertEqual(bar.notice.current(), "keys: c o sidebar · " + keys)
@@ -6503,7 +6634,10 @@ class WindowTitleTests(unittest.TestCase):
 
         def stop():
             if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):  # it ended just now (macOS: "not permitted" for a group
+                    pass  # that only waits to be collected); seen once in a full run, 26 Dec
                 proc.wait(timeout=5)
 
         self.addCleanup(stop)
@@ -6877,7 +7011,10 @@ class ViewSwitchTests(unittest.TestCase):
 
         def stop():
             if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):  # it ended just now (macOS: "not permitted" for a group
+                    pass  # that only waits to be collected); seen once in a full run, 26 Dec
                 proc.wait(timeout=5)
 
         self.addCleanup(stop)
@@ -9396,6 +9533,7 @@ class RoleMenuTests(unittest.TestCase):
             self.assertEqual(told["", "src", "three"], "three of .claude-work")
 
 
+@unittest.skipUnless(JQ, "no jq on this Mac")
 class RoleScriptTests(unittest.TestCase):
     """role.sh, run as Claude Code runs a hook: the event's JSON on stdin; what it prints is what the session is told."""
 
@@ -10035,9 +10173,66 @@ class UsageParseTests(unittest.TestCase):
         self.assertFalse(due(0.0, 3599.0, 10 ** 6))
 
 
+def limit_screen(notice="  ⚠ Usage limit reached · limit resets 5am · clau.de/wrap-up · /upgrade", said=""):
+    """The foot of Claude Code's screen, as `hc read` prints it (2.1.358)."""
+    rule = "─" * 60
+    return "\n".join([said, "✻ Churned for 1h 2m 3s · done 2:00 AM", rule, "❯\xa0", rule, notice, "",
+                      "  ⏵⏵ auto mode on (shift+tab to cycle)"])
+
+
+class LimitNoticeTests(unittest.TestCase):
+    """limit_end and subscriptions_up: what Claude Code says below its input box once its usage is up."""
+
+    SINCE = datetime.datetime(2026, 12, 26, 2, 10).timestamp()
+
+    def end(self, screen, since=None):
+        end = hcgui.limit_end(screen, self.SINCE if since is None else since)
+        if not 0 < end < float("inf"):
+            return end
+        day = datetime.datetime.fromtimestamp(end)  # not strftime's month: it follows the Mac's language
+        return f"{day.day:02d} {hcgui.MONTHS[day.month - 1]} {day.hour:02d}:{day.minute:02d}"
+
+    def test_the_time(self):
+        for words, end in (("5am", "26 Dec 05:00"), ("5:30am", "26 Dec 05:30"), ("2pm", "26 Dec 14:00"),
+                           ("12am", "27 Dec 00:00"), ("12pm", "26 Dec 12:00"), ("2am", "27 Dec 02:00"),
+                           ("Dec 28 at 2am", "28 Dec 02:00"), ("Dec 28, 2am", "28 Dec 02:00"),
+                           ("Jan 4, 2027 at 2am", "04 Jan 02:00"), ("Jan 4, 2027, 2am", "04 Jan 02:00"),
+                           ("Jan 1 at 2am", "01 Jan 02:00")):
+            self.assertEqual(self.end(limit_screen(f"  ⚠ Usage limit reached · limit resets {words} · x")), end, words)
+        for words in ("Jan 4 at 2am", "Jan 4, 2027 at 2am"):
+            january = hcgui.limit_end(limit_screen(f"⚠ Usage limit reached · limit resets {words}"), self.SINCE)
+            self.assertEqual(datetime.datetime.fromtimestamp(january).year, 2027, words)
+        for words in ("soon", "Foo 3 at 2am", "Dec 32 at 2am", "13:00"):
+            self.assertGreater(hcgui.limit_end(limit_screen(f"⚠ Usage limit reached · limit resets {words}"),
+                                               self.SINCE), self.SINCE, words)
+
+    def test_only_below_the_input_box(self):
+        notice = "⚠ Usage limit reached · limit resets 5am"
+        self.assertEqual(self.end(limit_screen("", said=notice)), 0.0)  # an agent that writes about it
+        self.assertEqual(self.end(notice), 0.0)  # a shell, a file being read
+        self.assertEqual(self.end(""), 0.0)
+        self.assertEqual(self.end(limit_screen("⚠ Usage limit reached · wrapping up")), 0.0)  # it goes on for now
+        self.assertEqual(self.end(limit_screen("  ⚠ Usage limit reached ·\n  limit resets 5am")), "26 Dec 05:00")  # narrow
+
+    def test_the_subscription(self):
+        five, week = self.SINCE + 10_200, self.SINCE + 200_000  # 05:00
+        usage = [hcgui.Usage("claude", 60.0, int(five), 87.0, int(week)), hcgui.Usage("work", 9.0, int(five) + 4200)]
+        infos = {"t1": hcgui.Info(account="claude"), "t2": hcgui.Info(account="work"), "t3": hcgui.Info()}
+
+        def up(ends, now=self.SINCE):
+            return set(hcgui.subscriptions_up(usage, ends, infos, now))
+        self.assertEqual(up({"t1": week}), set())  # the limit of one model, with the week's reset
+        usage[0] = hcgui.replace(usage[0], week=93.0)
+        self.assertEqual(up({}), set())
+        self.assertEqual(up({"t1": five}), {"claude"})  # an idle agent saved its older number again: 60
+        self.assertEqual(up({"t1": week + 60}), {"claude"})
+        self.assertEqual(up({"t2": five, "t3": five}), set())  # t2 runs on another login than its label says
+        self.assertEqual(up({"t1": five}, five + 1), set())  # reset
+
+
 class AtLimitTests(unittest.TestCase):
-    """An agent that Claude Code calls working while its subscription is used up (owner, 25 Dec: "maybe orange is
-    better?")."""
+    """The agents of a used-up subscription: cyan (owner, 26 Dec: "cyan is more for calm, nothing happens anyway"; "all
+    agents look green even if I have run out of usage")."""
 
     setUp0, key, lines = ExtrasSidebarTests.setUp, ExtrasSidebarTests.key, ExtrasSidebarTests.lines
     MACHINES = ExtrasSidebarTests.MACHINES
@@ -10064,19 +10259,87 @@ class AtLimitTests(unittest.TestCase):
         self.side.draw()
 
     def status(self, address="mini/t5"):
-        return next(t.status for t in self.side.all_terms() if t.address == address)
+        return next(t.look for t in self.side.all_terms() if t.address == address)
 
     def test_when(self):
-        for entry, status in ((("work", 100, 60), "at limit"), (("work", 99.6, 60), "working"),
+        for entry, status in ((("work", 100, 60), "at limit"), (("work", 99, 60), "at limit"),
+                              (("work", 98.9, 60), "working"),
                               (("work", 100, 0), "working"), (("work", 100, -60), "working"),
                               (("claude", 100, 60), "working"),  # another subscription
                               (("work", 3, 60, 100, 60), "at limit"), (("work", 3, 60, 100, -60), "working"),
-                              (("work", 3, 60, 99, 60), "working")):
+                              (("work", 3, 60, 98, 60), "working")):
             self.usage(entry)
             self.assertEqual(self.status(), status, entry)
         self.usage(("work", 100, 60), ("main", 100, 60), ("team", 100, 60))
         self.assertEqual([self.status(a) for a in ("mini/t1", "mini/t2", "mini/t3", "mini/t4")],
-                         ["idle", "done", "blocked", ""])  # only one that says it works
+                         ["at limit", "at limit", "blocked", ""])  # a question still needs the owner; no status, no dot
+        self.usage(("main", 100, 60))
+        self.assertEqual([self.status(a) for a in ("mini/t1", "mini/t2")], ["at limit", "done"])  # t2 is on another
+
+    def test_an_agent_that_says_so(self):
+        """Claude Code calls it done, and its subscription's number may be missing or too low."""
+        self.hc.infos["mini/t5"]["status_ms"] = int(self.clock) * 1000
+        when = datetime.datetime.fromtimestamp(self.clock + 7200)
+        self.hc.screens["mini/t5"] = limit_screen(  # not strftime's am and pm: they follow the Mac's language
+            f"⚠ Usage limit reached · limit resets {when.hour % 12 or 12}{'am' if when.hour < 12 else 'pm'}")
+        self.side.refresh_once(full=True)
+        self.side.sync()
+        self.assertEqual(self.status(), "at limit")
+        reads = [c for c in self.hc.calls if c[0] == "read"]
+        self.side.refresh_once()
+        self.assertEqual([c for c in self.hc.calls if c[0] == "read"], reads)  # nothing changed: not read again
+        self.hc.unanswered.add("mini/t5")
+        self.side.refresh_once(full=True)
+        self.assertEqual(self.status(), "at limit")  # no answer: as before
+        self.hc.unanswered.clear()
+        self.clock += 7201
+        self.assertEqual(self.status(), "working")  # reset, the notice still there
+        self.clock -= 7201
+        self.hc.screens.clear()
+        self.side.refresh_once(full=True)
+        self.assertEqual((self.status(), self.side.limits), ("working", {}))
+
+    def test_a_menu_over_the_notice(self):
+        self.hc.find("mini/t5").update(status="done", turn=9)
+        self.hc.screens["mini/t5"] = limit_screen("⚠ Usage limit reached · limit resets Jan 4, 2099 at 2am")
+        self.side.refresh_once()
+        self.assertEqual(self.status(), "at limit")
+        self.hc.screens["mini/t5"] = "a dialog"
+        self.side.refresh_once(full=True)
+        self.assertEqual(self.status(), "at limit")
+        self.hc.find("mini/t5").update(status="done", turn=10)  # it worked again
+        self.side.refresh_once()
+        self.assertEqual((self.status(), self.side.limits), ("done", {}))
+        self.hc.screens["mini/t5"] = limit_screen("⚠ Usage limit reached · limit resets Jan 4, 2099 at 2am")
+        self.side.refresh_once(full=True)
+        self.hc.find("mini/t5").update(status="done", turn=11)  # again, and this time the read fails
+        self.hc.screens["mini/t5"] = "an answer"
+        with mock.patch.object(hcgui, "fetch_limits", lambda since: {a: None for a in since}):
+            self.side.refresh_once()
+        self.side.refresh_once(full=True)
+        self.assertEqual((self.status(), self.side.limits), ("done", {}))
+
+    def test_a_failed_read_waits_for_the_next_full_round(self):
+        def reads():
+            return sum(c[:2] == ("read", "mini/t5") for c in self.hc.calls)
+        self.hc.unanswered.add("mini/t5")
+        self.hc.find("mini/t5").update(status="done", turn=9)
+        before = reads()
+        for _ in range(3):
+            self.side.refresh_once()
+        self.assertEqual(reads() - before, 1)
+        self.side.refresh_once(full=True)
+        self.assertEqual(reads() - before, 2)
+
+    def test_a_done_one_still_has_an_answer_to_read(self):
+        self.hc.find("mini/t5").update(status="done", turn=9)
+        self.usage(("work", 100, 60))
+        self.side.refresh_once(full=True)
+        self.side.sync()
+        self.side.draw()
+        self.assertEqual(self.status(), "at limit")
+        needs = self.lines()[self.lines().index(" needs you"):][:4]
+        self.assertRegex("\n".join(needs), r"gecko.* at limit")
 
     def test_until_the_reset_without_a_new_check(self):
         self.usage(("work", 100, 60))
@@ -10087,7 +10350,7 @@ class AtLimitTests(unittest.TestCase):
     def test_where_it_shows(self):
         self.usage(("work", 100, 60))
         y = next(i for i, line in enumerate(self.scr.lines()) if "gecko" in line)
-        self.assertEqual(self.scr.cells[(y, 2)][1] & 0xff00, hcgui.ASK_PAIR << 8)
+        self.assertEqual(self.scr.cells[(y, 2)][1] & 0xff00, 6 << 8)
         self.assertEqual(hcgui.summary_status(self.side.find_group("space:dev").terms), "at limit")
         tab = next(t for t in hcgui.read_snapshot(self.win)["tabs"] if t["address"] == "mini/t5")
         self.assertIn("at limit", hcgui.tab_info(tab))
@@ -10111,7 +10374,7 @@ class AtLimitTests(unittest.TestCase):
         with mock.patch.object(hcgui, "open_popup"):
             self.side.open_team(hcgui.Item("agent", "space:dev", "mini/t5"))
         members = json.loads((self.win / hcgui.TEAM_FILE).read_text())["members"]
-        self.assertEqual([(m["name"], m["limit"]) for m in members], [("atlas", ""), ("gecko", "yes"), ("tracker", "")])
+        self.assertEqual([(m["name"], m["limit"]) for m in members], [("atlas", ""), ("gecko", "yes"), ("tracker", "yes")])
         facts = {"mini/t5": {"status": {"state": "working"}, "status_ms": 1000, "title": "Health"}}
         scr = FakeScr(16, 74)
         team = hcgui.TeamWindow(scr, self.win, lambda *a, **k: json.dumps(facts.get(a[1], {"status": {"state": "done"}}))
@@ -10124,10 +10387,10 @@ class AtLimitTests(unittest.TestCase):
             self.assertTrue(wait_for(lambda: (team.take(), not team.asked)[1]))
             team.draw()
             return scr.lines()
-        self.assertIn("1 at limit", drawn()[0])
+        self.assertIn("2 at limit", drawn()[0])
         row = next(y for y, line in enumerate(scr.lines()) if "gecko" in line)
         self.assertRegex(scr.line(row), r"at limit +Health$")  # no time: hc's is that of the work
-        self.assertEqual(scr.cells[(row, 2)][1] & 0xff00, hcgui.ASK_PAIR << 8)
+        self.assertEqual(scr.cells[(row, 2)][1] & 0xff00, 6 << 8)
         facts["mini/t5"]["status"]["state"] = "blocked"  # the window hears it before the sidebar does
         self.assertRegex(next(line for line in drawn() if "gecko" in line), "blocked")
 
@@ -10220,6 +10483,2652 @@ class CheckNextTests(unittest.TestCase):
         self.assertEqual([x.split()[:3] for x in lines], [["bind", "-n", "M-Space"], ["bind", "-n", '"\\u00a0"']])
         self.assertIn(f"send-keys -H {hcgui.OPTION_SPACE.hex(' ')} ", lines[1])
         self.assertIn(f"send-keys -H {hcgui.NBSP.hex(' ')} ", lines[1])
+
+
+class DictatedTests(unittest.TestCase):
+    """Words a dictation program types at once while the sidebar or the tab bar has the keyboard."""
+
+    setUp0, lines, key = ExtrasSidebarTests.setUp, ExtrasSidebarTests.lines, ExtrasSidebarTests.key
+    MACHINES = ExtrasSidebarTests.MACHINES
+
+    def setUp(self):
+        self.setUp0()
+        self.tm = FakeTmux().install(self)
+        hcgui.write_atomic(self.win / "panes", PANES)
+        hcgui.show("mini/t5", self.win)
+        self.side.sync()
+
+    def say(self, text):
+        raw = text.encode()
+        self.scr.typed.extend(raw[1:])
+        self.tm.calls.clear()
+        self.assertTrue(self.side.on_key(raw[0]))
+        return self.typed()
+
+    def typed(self):
+        """What went into the view."""
+        out = b""
+        for call in map(list, self.tm.calls):
+            if "-H" in call:
+                rest = call[call.index("-H") + 1:]
+                out += bytes(int(x, 16) for x in (rest[:rest.index(";")] if ";" in rest else rest))
+        return out.decode()
+
+    def test_read_words(self):
+        for text, words in (("run the tests", True), ("gr\u00fc\u00dfe", True), ("No, stop.", True), ("jjjjjjjj", False),
+                            ("jkjkjk", False), ("OK", False), ("n", False), ("abc", False)):
+            self.scr.typed = list(text.encode())
+            got = hcgui.read_words(self.scr, self.scr.typed.pop(0))
+            self.assertEqual((bytes(got).decode(), bytes(self.scr.typed).decode()),
+                             (text, "") if words else ("", text[1:]), text)
+        self.scr.typed = [*b"un it", 10, *b"x"]  # up to a key that is no character
+        self.assertEqual((bytes(hcgui.read_words(self.scr, ord("r"))), self.scr.typed), (b"run it", [10, ord("x")]))
+        for key in (10, 27, 127, hcgui.curses.KEY_UP):
+            self.scr.typed = [*b"words"]
+            self.assertEqual((hcgui.read_words(self.scr, key), len(self.scr.typed)), ([], 5))
+
+    def test_the_sidebar_passes_them_on(self):
+        self.assertEqual(self.say("now run the tests"), "now run the tests")  # not: n, a new terminal; s, a space
+        self.assertIsNone(self.side.prompt)
+        self.assertEqual(self.say("ok"), "ok")  # the rest of the same dictation, in a moment
+        self.side.forward_until = 0.0
+        self.key("i")
+        self.assertEqual((self.say("quit that"), self.side.help), ("quit that", False))
+
+    def test_in_one_piece(self):
+        """The next part of a long text is there only a moment later, as a dictation program types it."""
+        text, parts = "now run the tests and tell me", [" which of them", " fail", "\r"]
+        real = self.scr.getch
+
+        def getch():
+            if not self.scr.typed and self.scr.waits == hcgui.WORDS_QUIET and parts:
+                self.scr.typed.extend(parts.pop(0).encode())
+            return real()
+
+        waits = lambda ms: setattr(self.scr, "waits", ms)  # noqa: E731
+        with mock.patch.object(self.scr, "getch", getch), mock.patch.object(self.scr, "timeout", waits):
+            self.scr.waits = 0
+            self.scr.typed.extend(text.encode()[1:])
+            self.tm.calls.clear()
+            self.side.on_key(ord("n"))
+        ran = [call for call in map(list, self.tm.calls) if "send-keys" in call]
+        self.assertEqual((len(ran), self.typed()), (1, "now run the tests and tell me which of them fail"))
+        self.assertIn("Enter", ran[0])
+
+    def test_a_very_long_text(self):
+        text = "All of it, in order. " * 600
+        self.assertEqual(self.say(text), text)
+        self.assertLess(max(len(" ".join(call)) for call in map(list, self.tm.calls)), 16000)
+
+    def test_a_question_keeps_them_or_is_not_answered(self):
+        self.key("s")
+        self.assertEqual(self.say("docs site"), "")
+        self.key(*"!")
+        self.assertIn("ocs site", self.side.prompt.text + "".join(map(chr, self.scr.typed)))
+        self.side.cancel_prompt()
+        self.scr.typed.clear()
+        self.side.prompt = hcgui.Prompt("delete", "end it?", data=("mini/t5",))
+        self.assertEqual((self.say("yes"), self.side.prompt.kind, self.scr.typed), ("", "delete", []))
+        self.assertFalse((self.win / "voice.words").exists())
+
+    def test_the_last_part_alone_is_no_answer(self):
+        """A dictation program types 20 characters at a time: "... to da", "y"."""
+        parts = ["", "y"]  # nothing there yet, then the rest
+
+        def rest(scr, limit=4096, quiet=0):
+            self.assertEqual(quiet, hcgui.WORDS_QUIET)
+            return [ord(c) for c in "".join(parts)]
+
+        self.side.prompt = hcgui.Prompt("delete", "end it?", data=("mini/t5",))
+        with mock.patch.object(hcgui, "drain_keys", rest):
+            self.assertEqual((self.say("run them all to da"), self.side.prompt.kind), ("", "delete"))
+
+    def test_the_right_panes_header(self):
+        scr = FakeScr(4, 60)
+        head = hcgui.RightHead(scr, self.win, self.win)
+        head.asked_at = -hcgui.DELETE_HOLD  # the clock starts with the program
+        with mock.patch.object(head, "close") as close, mock.patch.object(hcgui, "right_pane", lambda win: "%9"), \
+                mock.patch.object(hcgui, "read_snapshot", lambda win: {}), \
+                mock.patch.object(hcgui, "tab_of", lambda snap, address: {"address": "mini/t5"}), \
+                mock.patch.object(hcgui, "changed_question", lambda old, new: None), \
+                mock.patch.object(hcgui, "close_question", lambda tab: head.prompt):
+            head.prompt = hcgui.Prompt("close", "close it?", address="mini/t5", data=("mini/t5",))
+            for first, rest in (("Y", "ou can run the tests now."), ("y", "es, do that")):
+                scr.typed = list(rest.encode())
+                head.answer(ord(first))
+                self.assertEqual((close.called, head.prompt is None, scr.typed), (False, False, []))
+            head.answer(ord("y"))
+            self.assertTrue(close.called)
+
+    def test_an_agent_that_asks_gets_none(self):
+        hcgui.show("mini/t3", self.win)
+        self.side.sync()
+        self.assertEqual(self.say("yes do that"), "")
+        self.assertIn("waits for an answer", self.side.notice.text)
+        self.assertEqual(self.say("1"), "")  # nor what follows
+
+    def test_the_tab_bar_too(self):
+        scr = FakeScr(4, 100)
+        bar = hcgui.TabBar(scr, self.win, self.state)
+        for shown, went in (("mini/t5", "close it now"), ("mini/t3", "")):
+            hcgui.show(shown, self.win)
+            self.side.sync()
+            self.tm.calls.clear()
+            bar.forward_until = 0.0
+            scr.typed = [*b"lose it now"]
+            bar.on_key(ord("c"), hcgui.read_snapshot(self.win), shown)
+            self.assertEqual((self.typed(), scr.typed), (went, []))
+        self.assertIn("waits for an answer", bar.notice.text)
+
+
+class SpokenLineTests(unittest.TestCase):
+    """What of an answer is said, and how it is made fit for a voice (speakable, spoken_line)."""
+
+    def test_speakable(self):
+        same = ("The tests pass: 865, in 45 seconds.", "On 2026-12-26 v1.2.3 went out.", "Either/or, and/or, 3/4 of it.",
+                "TCP/IP and I/O work.", "Due on 12/26/2026.", "It is 21.5 °C at 3:45.", "Opus-5-6 did it.", "Don't stop, e.g. now.",
+                "Gr\u00fc\u00dfe, caf\u00e9.", "Does it cost $4.50?")
+        for text in same:
+            self.assertEqual(hcgui.speakable(text), text)
+        for text, said in (
+                ("Fixed in `src/app/main.py:12`, see [the docs](https://x.y/z).", "Fixed in the file, see the docs."),
+                ("Look at ~/dev/x/ or /etc/hosts or ./run.sh.", "Look at the file or the file or the file."),
+                ("See https://example.com/a?b=1 now", "See the link now"), ("See <https://a.b/c>.", "See the link."),
+                ("Pushed commit 7a2d9e4 to main", "Pushed the commit to main"), ("5 → 6 & 7", "5 to 6 and 7"),
+                ("~250 ms, 30% less, 5-10 times", "about 250 milliseconds, 30 percent less, 5 to 10 times"),
+                ("500MB of 2 GB", "500 megabytes of 2 gigabytes"), ("PR #67 is **ready** \u2705", "PR number 67 is ready"),
+                ("Run /clear, then `npm test`", "Run slash clear, then npm test"), ("~~No~~ *yes*, _so_", "yes, so"),
+                ("It works \u2014 mostly", "It works, mostly"), ("snake_case stays, () goes", "snake_case stays, goes"),
+                ("small/medium/large?", "small, medium, large?"), ("The client/server/database split.", "The client, server, "
+                                                                   "database split."), ("On macOS/Linux/Windows.", "On macOS, Linux, Windows."),
+                ("docs/plans/x1/y", "the file"), ("< 200 ms, > 80%", "under 200 milliseconds, over 80 percent"),
+                ("Python >= 3.9, \u2264 $5", "Python at least 3.9, at most $5"), ("C# and F#, 5 * 3", "C sharp and F sharp, 5 times 3"),
+                ("The change in src/components/header is done.", "The change in the file is done."),
+                ("Should I delete old/build/output or keep it?", "Should I delete the file or keep it?"),
+                ("I fixed it in one/two/three.", "I fixed it in the file."), ("Red/green/blue?", "Red, green, blue?"),
+                ("Your session 1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d is back.", "Your session is back."),
+                ("A new file src/a.ts holds the types.", "A new file holds the types."), ("Your ~/.zshrc is old", "Your file is old"),
+                ("The config file ~/.zshrc has it.", "The config file has it."), ("It broke in commit 9d3e7a1.", "It broke in the commit."),
+                ("Between 9d3e7a1 and 0c4f2b8 it broke.", "Between the commits it broke."),
+                ("The new page https://a.b/c is up.", "The new page is up."),
+                ("The commit 9d3e7a1 broke it.", "The commit broke it."), ("Commit 9d3e7a1 is pushed.", "The commit is pushed."),
+                ("Reverted commits 9d3e7a1 and 5b1e6c3.", "Reverted the commits."), ("the link https://x.y is dead", "the link is dead"),
+                ("I changed the file src/app/page.tsx, and", "I changed the file, and"), ("in the folder ~/x now", "in the folder now"),
+                ("Session 1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d ended.", "The session ended."),
+                ("a\x1b[31mb\u200b", "a [31mb"), ("\u26a0\ufe0f \u2014 ", ""), ("...", "")):
+            self.assertEqual(hcgui.speakable(text), said, text)
+
+    def test_the_line_with_the_mark(self):
+        for answer in ("It is done.\n\n\U0001f50a All tests pass. Shall I publish it?", "\U0001f50a: All tests pass. Shall I publish it?\n",
+                       "**\U0001f50a All tests pass. Shall I publish it?**", "> \U0001f50a\ufe0f All tests pass. Shall I publish it?",
+                       "\U0001f50a An old one.\n\U0001f50a All tests pass. Shall I publish it?\n\n\U0001f50a"):
+            self.assertEqual(hcgui.spoken_line(answer), "All tests pass. Shall I publish it?", answer)
+        self.assertEqual(hcgui.spoken_line("\U0001f50a it works"), "it works.")
+        long = hcgui.spoken_line("\U0001f50a " + "This is a sentence, e.g. one. " * 20)
+        self.assertTrue(long.endswith("one. The rest is on the screen."), long)
+        self.assertLess(len(long), hcgui.VOICE_LONG + 40)
+        self.assertLessEqual(len(hcgui.spoken_line("\U0001f50a " + "word " * 400)), hcgui.VOICE_MAX)
+
+    def test_a_very_long_line_is_cut_before_it_is_cleaned(self):
+        for text in ("x" + " " * 20000 + "x", "../" * 6666):
+            with mock.patch.object(hcgui, "LINK_RE") as first:
+                first.sub.side_effect = lambda new, line: line
+                hcgui.spoken_line("\U0001f50a " + text)
+            self.assertLessEqual(len(first.sub.call_args[0][1]), hcgui.VOICE_READS)
+
+    def test_without_it(self):
+        self.assertEqual(hcgui.spoken_line("The build fails since Tuesday. Much more here."), "The build fails since Tuesday.")
+        for first in ("The fix saves approx. 40 items.", "Test No. 7 fails.", "The U.S. site is down.", "The U.S. Army has it.",
+                      "It works!"):
+            self.assertEqual(hcgui.spoken_line(first + " Details below."), first)
+            self.assertEqual(hcgui.spoken_line(first + " 3 of them in `x.py`."), first)
+        self.assertEqual(hcgui.spoken_line("The bug is fixed. npm run build passes."), "The bug is fixed.")
+        for answer in ("Let me look at the file.", "Here is what I found:\n- a", "# Result\nIt works.", "- It works.", "1. It works.",
+                       "```\nIt works.\n```", "| a | b |", "No full stop", "I'll run `x`.", "Look " * 80 + "."):
+            self.assertEqual(hcgui.spoken_line(answer), hcgui.VOICE_DONE, answer)
+        self.assertEqual((hcgui.spoken_line(""), hcgui.spoken_line(" \n")), ("", ""))
+
+
+class FakeOpenWhisperer:
+    """OpenWhisperer as Voice sees it (hcgui.OpenWhisperer)."""
+
+    def __init__(self):
+        self.now = {}  # how it is; None: it does not run
+        self.notes = {}  # what was dictated: the note's name -> when it was written
+        self.said, self.stopped, self.spoke_as = [], [], []  # spoke_as: the voice each text was said in
+        self.spoke_from = []  # and the name that went with it ("from")
+        self.listed = [hcgui.Speaker("pocket:heart", "Heart", "female, US"),
+                       hcgui.Speaker("pocket:vera", "Vera", "female, UK", cached=False),
+                       hcgui.Speaker("pocket:alba", "Alba", "male"), hcgui.Speaker("pocket:jane", "Jane", "female")]
+
+    def state(self):
+        if self.now is None:
+            raise OSError(hcgui.VOICE_AWAY)
+        return hcgui.VoiceState(**self.now)
+
+    def newest(self):
+        return max(((at, name) for name, at in self.notes.items()), default=(0.0, ""))
+
+    def noted(self, words):
+        return words in self.notes
+
+    def play(self, text, voice="", who=""):
+        if self.now.get("muted"):
+            raise OSError(hcgui.VOICE_MUTED)
+        self.said.append(text)
+        self.spoke_as.append(voice)
+        self.spoke_from.append(who)
+        return f"id{len(self.said)}"
+
+    def voices(self):
+        self.state()
+        return list(self.listed)
+
+    def stop(self, spoken):
+        self.stopped.append(spoken)
+
+
+class VoiceTests(unittest.TestCase):
+    """Voice with an OpenWhisperer, an hc and a tmux of its own; its two steps called by hand."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.win = self.state = Path(self._tmp.name)
+        self.labels, self.scripts = [], []
+        self.app = FakeOpenWhisperer()
+        self.said = self.app.said
+        self.term = {"status": {"app": "claude-code", "state": "idle", "msg": ""}, "turn": 4, "labels": {}}
+        self.terms = {"mini/t1": self.term}  # by address; one not named here is the first
+        self.answers = {"take": (0, "Done.\n\U0001f50a It works."), "look": (0, ""), "again": (0, "\U0001f50a It works."),
+                        "drop": (0, "")}
+        self.by_term = {}  # a terminal's own answers, by its id
+        self.clock = 1000.0
+        self.keeps = False  # labels, as hc does
+        self.meanwhile = lambda: None  # what happens while an answer is fetched
+        self.clients = "attached,focused,UTF-8 %0"
+        for patcher in (mock.patch.object(hcgui, "voice_app", lambda: True),
+                        mock.patch.object(hcgui, "tmux", lambda *a, **k: self.clients if a[0] == "list-clients" else ""),
+                        mock.patch.object(hcgui.time, "monotonic", lambda: self.clock)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        hcgui.write_atomic(self.win / "panes", PANES)
+        hcgui.write_voice_on(True, self.state)
+        hcgui.show("mini/t1", self.win)
+        self.voice = hcgui.Voice(self.win, self.state, self.hc, self.app)
+        self.voice.listen()
+
+    def hc(self, *args, timeout=10.0):
+        if args[0] == "get":
+            return json.dumps(self.terms.get(args[1], self.term))
+        if args[0] == "label":
+            self.labels.append(args[1:])
+            if self.keeps:
+                self.terms.get(args[1], self.term)["labels"] = {"voice": args[2].partition("=")[2]}
+            return ""
+        self.assertEqual((args[0], args[args.index("--on") + 1], args[-3]), ("exec", "mini", "voice"))
+        self.assertIn(args[-2], ("t1", "t2"))
+        self.scripts.append(args[-1])
+        self.meanwhile()
+        code, out = self.by_term.get(args[-2], self.answers)[args[-1]]
+        return json.dumps({"code": code, "stdout": base64.b64encode(out.encode()).decode(), "stderr": "", "timed_out": False})
+
+    def ow(self, **now):
+        self.app.now = {**(self.app.now or {}), **now}
+        self.clock += 1.1
+        self.voice.listen()
+
+    def dictate(self, ago=0.0):
+        """OpenWhisperer types words, `ago` seconds before hcGUI looks; their note's name."""
+        words = f"{len(self.app.notes) + 1:064x}"
+        at = self.app.notes[words] = max(time.time(), self.voice.heard + 0.001)
+        with mock.patch.object(hcgui.time, "time", lambda: at + ago):
+            self.voice.listen()
+        return words
+
+    def turn(self, state, msg="", turn=None):
+        self.term["status"] = {"app": "claude-code", "state": state, "msg": msg}
+        self.term["turn"] = self.term["turn"] + 1 if turn is None else turn
+        self.wait()
+
+    def wait(self, seconds=1.1):
+        self.clock += seconds
+        self.voice.follow()
+
+    def tabs(self, group, *addresses):
+        """The window's own snapshot (tabs.json): the group it shows, and the terminals in its tabs."""
+        hcgui.write_atomic(self.win / "tabs.json", json.dumps(
+            {"group": group, "ts": time.time(), "tabs": [{"address": a} for a in addresses], "panes": []}) + "\n")
+
+    def test_a_dictated_prompt_is_answered_aloud_once(self):
+        self.dictate()
+        (address, label), = self.labels
+        self.assertEqual(address, "mini/t1")
+        self.assertAlmostEqual(int(label.partition("=")[2]), time.time(), delta=5)
+        self.wait()
+        self.turn("working", turn=4)
+        self.assertEqual((self.said, self.scripts), ([], []))
+        self.turn("done")
+        self.assertEqual(self.said, ["It works."])
+        self.turn("working", turn=5)
+        self.turn("done")  # a typed one after it
+        self.assertEqual((self.said, self.scripts), (["It works."], ["take"]))
+
+    def test_a_typed_prompt_is_not(self):
+        self.turn("working", turn=4)
+        self.turn("done")
+        self.assertEqual((self.said, self.labels, self.scripts), ([], [], []))
+        self.dictate()
+        self.answers["take"] = (4, "")  # typed over it: role.sh noted that
+        self.turn("working", turn=5)
+        self.turn("done")
+        self.assertEqual((self.said, self.voice.asked, list(self.voice.notices)), ([], {}, []))
+
+    def test_who_is_marked(self):
+        self.clients = "attached,UTF-8 %0"  # another window or program is in front
+        self.dictate()
+        self.clients = "attached,focused,UTF-8 %9"  # dictated into the shell on the right
+        self.dictate()
+        self.assertEqual(self.labels, [])
+        self.clients = "attached,focused,UTF-8 %0"
+        self.term["status"]["app"] = "codex"
+        self.dictate()
+        self.assertEqual((len(self.labels), self.labels.pop()), (2, ("mini/t1", "voice=")))  # looked at after it
+        self.labels.clear()
+        hcgui.write_voice_on(False, self.state)
+        self.term["status"]["app"] = "claude-code"
+        self.dictate()
+        hcgui.write_voice_on(True, self.state)
+        self.voice.listen()  # what was dictated while voice was off is no dictation of now
+        self.voice.listen()
+        self.dictate(ago=hcgui.VOICE_FRESH + 1)  # the Mac slept
+        self.assertEqual((self.labels, self.voice.asked), ([], {}))
+        self.dictate()
+        self.assertEqual(len(self.labels), 1)
+
+    def test_words_that_were_not_typed(self):
+        """OpenWhisperer takes its note away again; so does its own hook, for an agent on this Mac: that one speaks."""
+        self.keeps = True
+        words = self.dictate()
+        self.wait()
+        self.assertEqual(len(self.labels), 1)
+        del self.app.notes[words]
+        self.wait()
+        self.assertEqual((self.labels[-1], self.voice.asked), (("mini/t1", "voice="), {}))
+        self.dictate()
+        self.sent()
+        words = self.dictate()  # while the answer to the one before is waited for
+        self.term["labels"] = {}  # its prompt is sent
+        self.labels.clear()
+        del self.app.notes[words]
+        self.wait()
+        self.turn("done")
+        self.assertEqual((self.said, self.labels), (["It works."], []))
+        words = self.dictate()
+        self.sent()
+        del self.app.notes[words]  # OpenWhisperer deletes it itself after 15 minutes
+        with mock.patch.object(hcgui.time, "time", lambda: self.voice.heard + 901):
+            self.turn("done")
+        self.assertEqual(self.said, ["It works."] * 2)
+
+    def test_the_label_when_enter_follows_at_once(self):
+        """With the words' SHA-256 the label counts for this prompt only: it may come after it."""
+        self.keeps = True
+        words = self.dictate()
+        self.assertRegex(self.labels.pop()[1], r"^voice=\d+$")
+        self.ow(submits=True)
+        words = self.dictate()
+        self.assertRegex(self.labels.pop()[1], rf"^voice=\d+-{words}$")
+        self.ow(submits=False)
+        words = self.dictate(ago=hcgui.VOICE_QUICK + 1)
+        self.assertEqual(self.labels.pop()[1].partition("-")[2], words)
+        self.labels.clear()  # and the prompt was sent, by hand, before the label came
+        self.term["status"]["state"], self.term["status_ms"] = "working", int((time.time() + 60) * 1000)
+        words = self.dictate()
+        self.assertEqual([v.partition("-")[2] for _, v in self.labels], ["", words])
+        self.assertFalse(self.voice.asked["mini/t1"].busy)
+
+    def test_app_focus(self):
+        """OpenWhisperer brings the app chosen there to the front before it types."""
+        self.voice.stopped = mock.Mock(wait=lambda seconds: self.looks.append(seconds) or len(self.looks) == 5 and front())
+        self.looks, self.clients = [], ""
+
+        def front():
+            self.clients = "attached,focused,UTF-8 %0"
+
+        for focus, marked in ("Terminal", 0), ("bundleid:com.mitchellh.ghostty", 1), ("Ghostty", 1):
+            self.ow(focus=focus, recording=True)  # it still types
+            self.dictate()
+            self.assertEqual((len(self.labels), len(self.looks)), (marked, 5 * marked), focus)
+            self.labels.clear()
+            self.looks.clear()
+            self.clients = ""
+        self.dictate()  # it never came
+        front()
+        self.ow(focus="Terminal")
+        self.dictate()  # this window is in front, the words go elsewhere
+        self.assertEqual(len(self.labels), 1)
+
+    def test_the_app_the_words_are_typed_into(self):
+        """OpenWhisperer types into the app the key was pressed in, whatever is in front when the text is ready."""
+        self.ow(target="com.apple.Notes")  # dictated there, then a click on this window
+        self.dictate()
+        self.assertEqual((self.labels, self.voice.asked), ([], {}))
+        self.ow(target="com.apple.Notes", focus="Ghostty")  # what it tells of this dictation counts
+        self.dictate()
+        self.assertEqual(self.labels, [])
+        self.voice.stopped = mock.Mock(wait=lambda seconds: self.looks.append(seconds) or len(self.looks) == 5 and front())
+        self.looks, self.clients = [], ""
+
+        def front():
+            self.clients = "attached,focused,UTF-8 %0"
+
+        self.ow(target="com.mitchellh.ghostty", focus="", recording=True)  # dictated here, then a click elsewhere: it
+        words = self.dictate()  # brings Ghostty back before it types
+        self.assertEqual((len(self.labels), len(self.looks)), (1, 5))
+        self.assertEqual(self.labels[-1][1].partition("-")[2], words)  # waited for: the label names the words
+        self.assertTrue(self.voice.asked["mini/t1"].exact)
+        self.clients = ""
+        self.dictate()  # into another window of Ghostty
+        self.assertEqual((len(self.labels), len(self.looks)), (1, 25))
+
+    def test_typed_elsewhere_in_ghostty_then_a_click_here(self):
+        """Ghostty is the app, but the words went to the right pane, a popup or another of its windows: a click on the
+        view within the second gave the shown terminal the label, and the next typed prompt was answered aloud (review,
+        26 Dec). Waited for only while this window has no keyboard at all and OpenWhisperer still types."""
+        self.looks = []
+        self.voice.stopped = mock.Mock(wait=lambda seconds: self.looks.append(seconds) or len(self.looks) == 2 and then())
+
+        def then():
+            self.clients = "attached,focused,UTF-8 %0"  # the click on the view
+
+        self.ow(target="bundleid:com.mitchellh.ghostty", recording=True)
+        self.clients = "attached,focused,UTF-8 %9"  # the right pane has the keyboard
+        self.dictate()
+        self.assertEqual((self.labels, self.looks, self.voice.asked), ([], [], {}))
+
+        def then():  # noqa: F811 - the words are typed, into the other window, and then the click here
+            self.app.now["recording"] = False
+            self.clients = "attached,focused,UTF-8 %0"
+
+        self.clients = ""
+        self.dictate()
+        self.assertEqual((self.labels, len(self.looks), self.voice.asked), ([], 2, {}))
+
+    def test_no_stop_for_another_program_on_its_port(self):
+        self.dictate()
+        self.turn("working", turn=4)
+        self.turn("done")
+        self.app.now = {"speaking": True}
+        self.voice.say("Two.")
+        self.app.now = None  # OpenWhisperer has gone
+        hcgui.write_voice_on(False, self.state)
+        self.voice.follow()
+        self.assertEqual((self.said, self.app.stopped, list(self.voice.spoken)),
+                         (["It works.", "Two."], [], ["id1", "id2"]))
+        # Kept, in their order: it may only have been slow to answer, once, and the texts went on with nothing left
+        # to end them by (review, 26 Dec). An id that OpenWhisperer does not know costs one call that changes nothing
+        self.app.now = {"speaking": True}
+        self.voice.hush()
+        self.assertEqual((self.app.stopped, list(self.voice.spoken)), (["id2", "id1"], []))
+
+    def test_an_answer_behind_another_tab_is_said_with_who_speaks(self):
+        """Owner, 26 Dec: "maybe we should have the automatic path, even if we are off tab?", and for an agent without
+        a name of its own "maybe we do the space name". Until then it stayed silent, and was dropped."""
+        self.tabs("space:work", "mini/t1")
+        self.dictate()
+        self.turn("working", turn=4)
+        hcgui.show("mini/t2", self.win)
+        self.tabs("space:other", "mini/t2")  # the tab shown now is in another space
+        self.turn("done")
+        self.assertEqual((self.said, self.scripts, self.voice.asked), (["From work.\nIt works."], ["take"], {}))
+        self.tabs("space:work", "mini/t1")
+        self.wait()
+        self.wait()
+        self.assertEqual((self.said, self.scripts), (["From work.\nIt works."], ["take"]))  # once
+        hcgui.show("mini/t1", self.win)
+        hcgui.write_atomic(self.state / "names.json", json.dumps({"space:work": "Main", "term:mini/t9": "x"}))
+        self.term["name"] = "atlas"
+        for name, shown in (("atlas", "mini/t2"), ("", "mini/t2"), ("", "mini/t1")):  # its own name, its space's, none
+            self.term["name"] = name
+            hcgui.show("mini/t1", self.win)
+            self.dictate()
+            self.turn("working", turn=self.term["turn"])
+            hcgui.show(shown, self.win)
+            self.turn("done")
+        self.assertEqual(self.said[1:], ["From atlas.\nIt works.", "From Main.\nIt works.", "It works."])
+        hcgui.write_atomic(self.state / "names.json", json.dumps({"space:work": "Main", "term:mini/t1": "Web"}))
+        self.term["name"] = "atlas"  # the name given in hcGUI comes before hc's
+        self.dictate()
+        self.turn("working", turn=self.term["turn"])
+        hcgui.show("mini/t2", self.win)
+        self.turn("done")
+        self.assertEqual(self.said[4:], ["From Web.\nIt works."])
+
+    def test_who_speaks(self):
+        names = {"term:mini/t1": "Atlas", "space:work": "Main", "rig:mini": "Mini"}
+        for address, own, group, said in (
+                ("mini/t1", "web", "space:work", "Atlas"),  # its display name
+                ("mini/t2", "web", "space:work", "web"),  # the name hc has for it
+                ("mini/t2", "", "space:work", "Main"),  # its space, by its display name
+                ("mini/t2", "", "space:dev", "dev"),  # or by its own
+                ("mini/t2", "", "rig:mini", "Mini"),  # a server only by a display name:
+                ("mini/t2", "", "rig:guest", ""),  # user@host is not for the ear
+                ("mini/t2", "", "", ""),
+                ("mini/t2", "**my** `web`", "space:work", "my web"),  # only what can be said
+                ("mini/t2", "\U0001f680", "space:work", "Main"),  # nothing to say in it: the next one (review, 26 Dec)
+                ("mini/t2", "\u2192", "space:dev", "dev"),
+                ("mini/t2", "web/api/v2", "space:work", "web api v2"),  # a name is no prose: not "the file"
+                ("mini/t2", "~/dev/x", "", "dev x"),
+                ("mini/t2", "a1b2c3d", "space:work", "a1b2c3d"),  # nor "the commit"
+                ("mini/t2", "caf\u00e9 d'or_2.1-x", "", "caf\u00e9 d'or_2.1-x"),
+                ("mini/t2", "cafe\u0301 x", "", "cafe\u0301 x")):  # an accent that is a sign of its own stays
+            self.assertEqual(hcgui.voice_name(address, own, group, names), said, (address, own, group))
+        self.assertEqual(hcgui.voice_name("mini/t4", "", "space:work", {**names, "term:mini/t4": "\U0001f680"}), "Main")
+        self.assertEqual(hcgui.voice_name("t1", "x" * 80, "", {}), "x" * hcgui.NAME_MAX)
+        self.assertEqual(hcgui.parse_turn('{"name": "atlas"}').name, "atlas")
+        self.assertEqual(hcgui.parse_turn('{"name": null}').name, "")
+        self.tabs("rig:guest", "mini/t1")  # nothing to call it by
+        self.dictate()
+        self.turn("working", turn=4)
+        hcgui.show("mini/t2", self.win)
+        self.turn("done")
+        self.assertEqual(self.said, ["From another agent.\nIt works."])
+
+    def test_who_speaks_goes_with_every_text(self):
+        """OpenWhisperer gets the name with each text ("from": a release after 2.2.1 shows it in its window; 2.2.0
+        reads only the text and the voice). It is what the voice says or would say: also for the shown terminal, where
+        nothing is said before the answer."""
+        self.tabs("space:dev", "mini/t1")
+        self.dictate()
+        self.turn("working", turn=4)
+        self.turn("done")  # in the shown tab
+        self.assertEqual((self.said, self.app.spoke_from), (["It works."], ["dev"]))
+        self.term["name"] = "atlas"  # hc's name for it comes before its space's
+        self.dictate()
+        self.turn("working", turn=5)
+        hcgui.show("mini/t2", self.win)
+        self.turn("done")  # behind another tab
+        self.assertEqual((self.said[1:], self.app.spoke_from[1:]), (["From atlas.\nIt works."], ["atlas"]))
+        hcgui.show("mini/t1", self.win)
+        self.dictate()
+        self.turn("working", turn=6)
+        self.turn("blocked", "Shall I delete the branch?")  # a question
+        self.assertEqual((self.said[2:], self.app.spoke_from[2:]),
+                         (["It waits for you. Shall I delete the branch?"], ["atlas"]))
+
+    def test_who_speaks_goes_with_what_p_reads(self):
+        self.tabs("space:dev", "mini/t1")
+        self.voice.again("mini/t1")
+        self.assertEqual((self.said, self.app.spoke_from), (["It works."], ["dev"]))
+        self.term["name"] = "web"  # hc's name for it
+        self.voice.again("mini/t1")
+        hcgui.write_atomic(self.state / "names.json", json.dumps({"term:mini/t1": "Atlas"}))
+        self.voice.again("mini/t1")
+        self.assertEqual(self.app.spoke_from[1:], ["web", "Atlas"])
+        del self.said[1:], self.app.spoke_from[1:]
+        self.voice.hc = mock.Mock(side_effect=lambda *a, **k: (_ for _ in ()).throw(OSError("no")) if a[0] == "get"
+                                  else self.hc(*a, **k))
+        self.voice.again("mini/t1")  # its machine does not tell its name now: the display name is on this Mac
+        self.assertEqual((self.said[1:], self.app.spoke_from[1:]), (["It works."], ["Atlas"]))
+
+    def test_nothing_to_call_it_by_is_told_as_it_would_be_said(self):
+        self.tabs("rig:guest", "mini/t1")
+        self.dictate()
+        self.turn("working", turn=4)
+        self.turn("done")
+        self.voice.again("mini/t1")
+        self.assertEqual((self.said, self.app.spoke_from), (["It works."] * 2, ["another agent"] * 2))
+
+    def test_another_tab_does_not_stop_it(self):
+        self.dictate()
+        self.turn("working", turn=4)
+        self.turn("done")
+        self.app.now = {"speaking": True}
+        hcgui.show("mini/t2", self.win)
+        self.wait()
+        self.wait()
+        self.assertEqual((self.said, self.app.stopped), (["It works."], []))
+
+    def test_two_agents_one_after_the_other(self):
+        """Each answer when its turn ends, the one behind with who speaks. The first is not stopped for the second:
+        OpenWhisperer says them in the order they came."""
+        self.tabs("space:work", "mini/t1", "mini/t2")
+        second = self.terms["mini/t2"] = {"status": {"app": "claude-code", "state": "idle", "msg": ""}, "turn": 7,
+                                           "labels": {}, "name": "atlas"}
+        self.by_term["t2"] = {**self.answers, "take": (0, "\U0001f50a Second.")}
+        self.dictate()
+        self.turn("working", turn=4)
+        hcgui.show("mini/t2", self.win)
+        self.dictate()
+        second["status"]["state"] = "working"
+        self.wait()
+        self.assertEqual(([address for address, _ in self.labels], sorted(self.voice.asked)),
+                         (["mini/t1", "mini/t2"], ["mini/t1", "mini/t2"]))
+        self.app.now = {"speaking": True}
+        self.turn("done")  # the first, behind by now
+        self.assertEqual(self.said, ["From work.\nIt works."])
+        second["status"]["state"], second["turn"] = "done", 8
+        self.wait()
+        self.assertEqual((self.said, self.app.stopped, self.voice.asked),
+                         (["From work.\nIt works.", "Second."], [], {}))
+        hcgui.write_voice_on(False, self.state)  # switched off: all that this window had said
+        self.wait()
+        self.assertEqual(self.app.stopped, ["id2", "id1"])
+
+    def test_the_space_is_this_windows_own(self):
+        """The file "group" is shared by all windows and holds what was picked last in any of them: with two windows
+        the wrong space was named (review, 26 Dec)."""
+        hcgui.write_atomic(self.state / "group", "space:billing\n")  # another window's
+        for tabs, names, said in (
+                (("space:web", "mini/t1"), {}, "From web.\nIt works."),
+                (("space:web", "mini/t3"), {"rig:mini": "Office"}, "From Office.\nIt works."),  # in none of its tabs:
+                (("space:web", "mini/t3"), {}, "From another agent.\nIt works."),  # opened under its server
+                (None, {"rig:mini": "Office"}, "From Office.\nIt works.")):  # no snapshot yet
+            if tabs:
+                self.tabs(*tabs)
+            else:
+                os.unlink(self.win / "tabs.json")
+            hcgui.write_atomic(self.state / "names.json", json.dumps(names))
+            hcgui.show("mini/t1", self.win)
+            self.dictate()
+            self.turn("working", turn=self.term["turn"])
+            hcgui.show("mini/t2", self.win)
+            self.turn("done")
+            self.assertEqual(self.said.pop(), said)
+
+    def test_a_server_that_does_not_answer(self):
+        """A look there takes hc's 10 seconds. Its other terminals are not looked at in the same step, and all of them
+        later, not at once: other answers, p and l wait for one look, not for one for each terminal (review, 26 Dec)."""
+        looks = []
+
+        def hc(*args, timeout=10.0):
+            if args[0] == "get" and args[1].split("/")[0] in ("far", "off"):
+                looks.append(args[1])
+                self.clock += 10.0
+                raise subprocess.TimeoutExpired("hc", 10.0)
+            return self.hc(*args, timeout=timeout)
+
+        self.voice.hc = hc
+        self.dictate()
+        self.turn("working", turn=4)
+        for address in ("far/t1", "far/t2", "far/t3", "off/t1"):  # two such machines
+            self.voice.asked[address] = hcgui.Asked(address, 1, False, self.clock)
+        self.term["status"]["state"], self.term["turn"] = "done", 5
+        start = self.clock
+        self.wait()
+        self.assertEqual(looks, ["far/t1"])  # one look, then p, l and the others come first again
+        self.voice.follow()
+        self.voice.follow()
+        self.assertEqual((self.said, looks, self.clock - start < 23), (["It works."], ["far/t1", "off/t1"], True))
+        self.wait(5)
+        self.assertEqual(len(looks), 2)  # not asked again at once
+        self.wait(10)
+        self.assertEqual(len(looks), 3)
+        hcgui.say_again(self.win)
+        self.voice.follow()
+        self.assertEqual(len(self.said), 2)
+        for _ in range(30):  # no answer for VOICE_LASTS: not waited for any more
+            before = len(looks)
+            self.wait(60)
+            self.assertLessEqual(len(looks) - before, 1)
+        self.assertEqual(self.voice.asked, {})
+
+    def test_a_fetch_that_takes_two_seconds_delays_nobody_there(self):
+        """Only a machine that does not answer is asked later; an answer that comes slowly ends the step, no more."""
+        second = self.terms["mini/t2"] = {"status": {"app": "claude-code", "state": "working", "msg": ""}, "turn": 7,
+                                           "labels": {}}
+        self.voice.asked["mini/t2"] = hcgui.Asked("mini/t2", 7, False, self.clock)
+        self.by_term["t2"] = {**self.answers, "take": (0, "\U0001f50a Second.")}
+        self.dictate()
+        self.turn("working", turn=4)
+        self.meanwhile = lambda: setattr(self, "clock", self.clock + 2.0)
+        self.turn("done")
+        self.meanwhile = lambda: None
+        second["status"]["state"], second["turn"] = "done", 8
+        self.wait()
+        self.assertEqual(len(self.said), 2)
+
+    def test_one_look_that_fails_after_a_long_turn(self):
+        """Not waited for any more only after VOICE_LASTS without an answer of its machine, not that long after the
+        dictation."""
+        self.dictate()
+        self.turn("working", turn=4)
+        self.wait(hcgui.VOICE_LASTS + 100)
+        hc = self.voice.hc
+
+        def fails(*args, timeout=10.0):
+            raise subprocess.TimeoutExpired("hc", 10.0)
+
+        self.voice.hc = fails
+        self.wait()
+        self.voice.hc = hc
+        self.turn("done")
+        self.assertEqual(self.said, ["It works."])
+
+    def test_a_terminal_that_ended_and_is_still_listed(self):
+        """Killed: herdr-core lists it as finished, without a status, and its count of turns did not move."""
+        self.dictate()
+        self.turn("working", turn=4)
+        self.term["status"] = None
+        self.wait()
+        self.assertEqual(len(self.voice.asked), 1)
+        self.wait(hcgui.VOICE_LASTS)
+        self.assertEqual(self.voice.asked, {})
+
+    def test_a_terminal_that_ended(self):
+        """Ended before its answer: herdr-core says so, and it is not asked for once a second until the window
+        closes (review, 26 Dec)."""
+        self.dictate()
+        self.turn("working", turn=4)
+        calls = []
+
+        def hc(*args, timeout=10.0):
+            calls.append(args[0])
+            raise subprocess.CalledProcessError(3, "hc", stderr='{"error":{"kind":"not_found","message":"no terminal"}}\n')
+
+        self.voice.hc = hc
+        self.wait()
+        self.wait()
+        self.assertEqual((self.voice.asked, calls, self.said), ({}, ["get"], []))
+
+    def test_read_aloud_before_the_turn_ends(self):
+        """The agent left work running, so its turn has not ended for herdr-core: p reads the answer, and the end of
+        the turn does not say it a second time (review, 26 Dec)."""
+        self.answers["again"] = self.answers["take"]  # role.sh's script gives the same message both ways
+        self.dictate()
+        self.turn("working", turn=4)
+        hcgui.say_again(self.win)
+        self.wait()
+        self.assertEqual(self.said, ["It works."])
+        self.turn("done")
+        self.assertEqual((self.said, self.scripts, self.voice.asked), (["It works."], ["again", "take"], {}))
+        self.dictate()
+        self.turn("working", turn=5)
+        self.app.now = {"muted": True}  # p that could not speak holds nothing back
+        hcgui.say_again(self.win)
+        self.wait()
+        self.app.now = {}
+        self.turn("done")
+        self.assertEqual(self.said, ["It works.", "It works."])
+        hcgui.say_again(self.win)  # nor does p for the answer before: a new one that reads the same is said
+        self.wait()
+        self.dictate()
+        self.turn("working", turn=6)
+        self.turn("done")
+        self.assertEqual(len(self.said), 4)
+
+    def test_an_answer_that_ends_while_somebody_dictates(self):
+        """Said after the dictation. Also when the key went down less than a second before the turn ended, or while the
+        answer was fetched: it was taken and then dropped without a word (review, 26 Dec)."""
+        self.tabs("space:work", "mini/t1")
+        self.dictate()
+        self.turn("working", turn=4)
+        hcgui.show("mini/t2", self.win)
+        self.app.now = {"recording": True}  # since the last look
+        self.turn("done")
+        self.wait()
+        self.assertEqual((self.said, self.scripts), ([], []))
+        self.app.now = {}
+        self.wait()
+        self.assertEqual((self.said, self.scripts, self.voice.asked), (["From work.\nIt works."], ["take"], {}))
+        for works_on in (False, True):
+            del self.said[:], self.scripts[:]
+            hcgui.show("mini/t1", self.win)
+            self.answers["take"] = (0, "\U0001f50a It works.")
+            self.dictate()
+            self.turn("working", turn=self.term["turn"])
+            hcgui.show("mini/t2", self.win)
+            self.meanwhile = lambda: setattr(self.app, "now", {"recording": True})  # while it is fetched
+            self.turn("done")
+            self.meanwhile = lambda: None
+            self.wait()
+            self.assertEqual((self.said, self.scripts), ([], ["take"]))
+            self.app.now = {}
+            if works_on:  # a typed prompt meanwhile: too late for the answer before it
+                self.answers["take"] = (4, "")
+                self.turn("working", turn=self.term["turn"])
+                self.turn("done")
+                self.assertEqual((self.said, self.voice.asked), ([], {}))
+            else:
+                self.wait()
+                self.assertEqual((self.said, self.scripts, self.voice.asked), (["From work.\nIt works."], ["take"], {}))
+
+    def test_the_listeners_look_counts_too(self):
+        """Until `listen` has seen the end of a dictation it may not have the new one in `asked`: nothing is said
+        before, although OpenWhisperer says it records no more."""
+        self.dictate()
+        self.turn("working", turn=4)
+        self.ow(recording=True)
+        self.app.now = {}  # typed by now, and `listen` has not looked since
+        self.turn("done")
+        self.assertEqual((self.said, self.scripts), ([], []))
+        self.ow()
+        self.wait()
+        self.assertEqual(self.said, ["It works."])
+
+    def test_answers_held_by_a_dictation_come_in_the_order_they_ended(self):
+        self.tabs("space:work", "mini/t1", "mini/t2")
+        second = self.terms["mini/t2"] = {"status": {"app": "claude-code", "state": "idle", "msg": ""}, "turn": 7,
+                                           "labels": {}, "name": "atlas"}
+        self.by_term["t2"] = {**self.answers, "take": (0, "\U0001f50a Second.")}
+        self.dictate()
+        self.turn("working", turn=4)
+        hcgui.show("mini/t2", self.win)
+        self.dictate()
+        second["status"]["state"] = "working"
+        self.wait()
+        hcgui.show("mini/t3", self.win)
+        self.app.now = {"recording": True}  # a long dictation to a third
+        second["status"], second["turn"] = {"app": "claude-code", "state": "done", "msg": ""}, 8
+        second["status_ms"] = int((time.time() - 40) * 1000)  # it ended first, as herdr-core has it,
+        self.term["status_ms"] = int((time.time() - 5) * 1000)
+        self.turn("done")  # and is looked at second
+        gets = []
+        hc = self.voice.hc
+        self.voice.hc = lambda *a, **k: (gets.append(a[0]), hc(*a, **k))[1]
+        for _ in range(2):
+            self.wait(0.25)
+        self.assertEqual((self.said, gets), ([], []))  # and nothing is asked of their machines meanwhile
+        self.app.now = {}
+        self.wait(0.25)
+        self.assertEqual(self.said, ["From atlas.\nSecond.", "From work.\nIt works."])
+
+    def test_the_label_comes_before_the_stops(self):
+        """Enter may follow at once: what this window had said is ended after the label is set (review, 26 Dec)."""
+        self.dictate()
+        self.turn("working", turn=4)
+        self.app.now = {"speaking": True}
+        self.turn("done")
+        events = []
+        hc = self.voice.hc
+        self.voice.hc = lambda *a, **k: (events.append(a[0]), hc(*a, **k))[1]
+        self.app.stop = lambda spoken: events.append("stop " + spoken)
+        self.dictate()
+        self.assertEqual(events, ["label", "get", "stop id1"])
+
+    def test_texts_that_are_over_are_forgotten(self):
+        """All that OpenWhisperer can hold is ended by l, 33 texts. Once it says nothing any more, nothing of this
+        window's is left to end: no call for each old id before a new label (review, 26 Dec)."""
+        self.app.now = {"speaking": True}
+        self.wait()
+        for n in range(40):
+            self.voice.say(f"Text {n}.")
+        hcgui.write_voice_on(False, self.state)
+        self.wait()
+        self.assertEqual(self.app.stopped, [f"id{n}" for n in range(40, 7, -1)])  # the last first (hush)
+        del self.app.stopped[:]
+        hcgui.write_voice_on(True, self.state)
+        self.wait()
+        self.voice.say("One.")
+        self.app.now = {}
+        self.voice.say("Two.")  # nothing is spoken by now: One is over
+        hcgui.write_voice_on(False, self.state)
+        self.wait()
+        self.assertEqual(self.app.stopped, ["id42"])
+
+    def test_a_stop_that_fails_ends_the_stops(self):
+        """OpenWhisperer does not answer: each further stop would wait for it again."""
+        self.app.now = {"speaking": True}
+        self.wait()
+        for text in ("One.", "Two.", "Three."):
+            self.voice.say(text)
+        tried = []
+
+        def stop(spoken):
+            tried.append(spoken)
+            raise OSError(hcgui.VOICE_AWAY)
+
+        self.app.stop, stop = stop, self.app.stop
+        hcgui.write_voice_on(False, self.state)
+        self.wait()
+        self.assertEqual((tried, list(self.voice.spoken)), (["id3"], ["id1", "id2", "id3"]))  # kept, in their order
+        self.app.stop = stop
+        self.voice.hush()  # the next l, or a dictation: they can still be ended
+        self.assertEqual((self.app.stopped, list(self.voice.spoken)), (["id3", "id2", "id1"], []))
+
+    def test_a_dictation_whose_stops_fail(self):
+        """The listener's stops, for a new dictation: what it could not end is kept as well, for the next l."""
+        self.app.now = {"speaking": True}
+        self.wait()
+        for text in ("One.", "Two.", "Three."):
+            self.voice.say(text)
+        stop = self.app.stop
+        self.app.stop = mock.Mock(side_effect=OSError(hcgui.VOICE_AWAY))
+        self.dictate()
+        self.assertEqual(([call.args for call in self.app.stop.call_args_list], list(self.voice.spoken)),
+                         ([("id3",)], ["id1", "id2", "id3"]))
+        self.app.stop = stop
+        hcgui.write_voice_on(False, self.state)
+        self.wait()
+        self.assertEqual(self.app.stopped, ["id3", "id2", "id1"])
+
+    def test_the_stops_begin_with_the_last(self):
+        """What waits is ended before what sounds: OpenWhisperer starts the next text as soon as the one that sounds
+        is ended, and opens the sound output for it (review, 26 Dec)."""
+        self.app.now = {"speaking": True}
+        self.wait()
+        for text in ("One.", "Two.", "Three."):
+            self.voice.say(text)
+        hcgui.write_voice_on(False, self.state)
+        self.wait()
+        self.assertEqual(self.app.stopped, ["id3", "id2", "id1"])
+
+    def test_the_switch_is_heard_without_the_follower(self):
+        """l ends what is spoken also while a look at a server that does not answer holds the follower up. And l ends
+        what p reads while voice is off (review, 26 Dec)."""
+        self.app.now = {"speaking": True}
+        self.wait()  # the follower has heard that voice is on, and no more since
+        self.voice.say("It works.")
+        hcgui.write_voice_on(False, self.state)
+        self.voice.listen()
+        self.assertEqual(self.app.stopped, ["id1"])
+        hcgui.say_again(self.win)
+        self.voice.follow()
+        self.voice.listen()  # still off: p goes on
+        self.voice.follow()
+        self.assertEqual((len(self.said), self.app.stopped), (2, ["id1"]))
+        hcgui.write_voice_on(True, self.state)
+        self.voice.listen()
+        self.assertEqual(self.app.stopped, ["id1"])  # the follower's: it hears the switch before a p that came after it
+        self.voice.follow()
+        self.assertEqual(self.app.stopped, ["id1", "id2"])
+
+    def test_the_listener_hears_the_switch_after_p(self):
+        """The listener was held up by a label on a slow machine: it hears l after the follower has, and after p read
+        something. That is not ended by it (review, 26 Dec: read for a second and a half, then cut off)."""
+        self.app.now = {"speaking": True}
+        self.wait()
+        self.voice.say("One.")
+        hcgui.write_voice_on(False, self.state)
+        self.wait()  # the follower hears l
+        self.assertEqual(self.app.stopped, ["id1"])
+        hcgui.say_again(self.win)
+        self.wait()
+        self.assertEqual(self.said, ["One.", "It works."])
+        self.voice.listen()  # only now
+        self.assertEqual((self.app.stopped, list(self.voice.spoken)), (["id1"], ["id2"]))
+
+    def test_read_aloud_right_after_the_switch(self):
+        """l, then p within the second the listener took to hear the switch: what p read was ended by it (review, 26
+        Dec)."""
+        hcgui.write_voice_on(False, self.state)
+        self.voice.listen()
+        self.wait()
+        hcgui.write_voice_on(True, self.state)
+        hcgui.say_again(self.win)
+        self.wait()  # the follower hears both, the switch first
+        self.voice.listen()
+        self.assertEqual((self.said, self.app.stopped), (["It works."], []))
+
+    def test_a_notice_names_the_agent_behind_another_tab(self):
+        """"There" would read as the shown terminal's machine (review, 26 Dec)."""
+        self.tabs("space:work", "mini/t1")
+        self.dictate()
+        self.term["labels"] = {"voice": "1"}
+        self.answers["take"] = (3, "")
+        self.turn("working", turn=4)
+        hcgui.show("mini/t2", self.win)
+        self.turn("done")
+        self.assertEqual(list(self.voice.notices), [("work: " + hcgui.VOICE_NO_HOOK, True)])
+
+    def test_each_terminal_is_looked_at_once_a_second(self):
+        for n in (2, 3):
+            self.terms[f"mini/t{n}"] = {"status": {"app": "claude-code", "state": "working", "msg": ""}, "turn": 4,
+                                        "labels": {}}
+            self.voice.asked[f"mini/t{n}"] = hcgui.Asked(f"mini/t{n}", 4, False, self.clock)
+        self.dictate()
+        self.turn("working", turn=4)
+        gets = []
+        hc = self.voice.hc
+        self.voice.hc = lambda *a, **k: (gets.append(a[1]) if a[0] == "get" else None, hc(*a, **k))[1]
+        for _ in range(20):
+            self.wait(0.25)
+        self.assertEqual([gets.count(f"mini/t{n}") for n in (1, 2, 3)], [5, 5, 5])
+
+    def test_a_name_it_cannot_say(self):
+        """OpenWhisperer judges the language of the whole text: a name in one it has no voice for can make it refuse a
+        short line. The answer alone then (review, 26 Dec)."""
+        play, refused = self.app.play, []
+
+        def choosy(text, voice="", who=""):
+            if text.startswith("From "):
+                refused.append((text, who))
+                raise OSError("no voice for Turkish")
+            return play(text, voice, who)
+
+        self.app.play = choosy
+        self.tabs("space:i\u015fler", "mini/t1")
+        self.dictate()
+        self.turn("working", turn=4)
+        hcgui.show("mini/t2", self.win)
+        self.turn("done")
+        self.assertEqual((refused, self.said, list(self.voice.notices)),
+                         ([("From i\u015fler.\nIt works.", "i\u015fler")], ["It works."], []))
+        self.assertEqual(self.app.spoke_from, ["i\u015fler"])  # who speaks goes with the second try too
+        tried = []
+        for why, tries in (("no voice for Turkish", 2), (hcgui.VOICE_MUTED, 1), (hcgui.VOICE_AWAY, 1)):
+            self.app.play = lambda text, voice="", who="": (tried.append(text), (_ for _ in ()).throw(OSError(why)))[1]
+            del tried[:]
+            self.voice.notices.clear()
+            self.voice.mute_told = False
+            hcgui.show("mini/t1", self.win)
+            self.dictate()  # refused without the name too: told once. Muted or gone since the look: no second try
+            self.turn("working", turn=self.term["turn"])
+            hcgui.show("mini/t2", self.win)
+            self.turn("done")
+            self.assertEqual((len(tried), list(self.voice.notices)), (tries, [(why, True)]))
+
+    def test_a_typed_prompt_behind_another_tab_is_not_said(self):
+        self.dictate()
+        self.answers["take"] = (4, "")  # typed over it: role.sh noted that
+        self.turn("working", turn=4)
+        hcgui.show("mini/t2", self.win)
+        self.turn("done")
+        self.assertEqual((self.said, self.voice.asked, list(self.voice.notices)), ([], {}, []))
+
+    def test_an_answer_older_than_a_minute(self):
+        for age, said in ((55, ["It works."]), (65, [])):
+            self.dictate()
+            self.turn("working", turn=self.term["turn"])
+            self.term["status_ms"] = int((time.time() - age) * 1000)
+            self.turn("done")
+            self.assertEqual((list(self.said), self.voice.asked), (said, {}), age)
+            del self.said[:]
+
+    def test_only_its_own_words_are_stopped(self):
+        hcgui.show("mini/t2", self.win)
+        self.voice.follow()
+        self.assertEqual(self.app.stopped, [])
+        hcgui.show("mini/t1", self.win)
+        self.dictate()
+        self.turn("working", turn=4)
+        self.turn("done")
+        self.assertEqual((self.said, self.app.stopped), (["It works."], []))
+        self.dictate()  # held back while somebody spoke: an old answer now
+        self.assertEqual((self.said, self.app.stopped), (["It works."], ["id1"]))
+
+    def test_an_agent_that_failed_did_not_finish(self):
+        """Claude Code's answer is then "You've hit your 5-hour limit", an API error."""
+        self.answers["take"] = (0, "You've hit your 5-hour limit \u00b7 resets 5am")
+        self.dictate()
+        self.turn("working", turn=4)
+        self.turn("error")
+        self.assertEqual((self.said, self.voice.asked), ([hcgui.VOICE_FAILED], {}))
+
+    def test_a_question_then_the_answer(self):
+        self.dictate()
+        self.turn("working", turn=4)
+        self.turn("blocked", "Claude needs your permission to use Bash")
+        self.wait()
+        self.assertEqual(self.said, ["It waits for you. Claude needs your permission to use Bash."])
+        self.turn("working", turn=5)
+        self.turn("done")
+        self.assertEqual((self.said[1:], self.scripts), (["It works."], ["look", "take"]))
+
+    def sent(self, state="working", turn=None):
+        """The prompt is sent: role.sh takes the label off."""
+        self.term["labels"] = {}
+        self.turn(state, turn=self.term["turn"] if turn is None else turn)
+
+    def test_into_a_field_or_a_question_of_hcguis_own(self):
+        for pane, name in (("%1", "side"), ("%2", "tabs")):
+            self.clients = "attached,focused,UTF-8 " + pane
+            sign = hcgui.QuestionSign(name, self.win)
+            sign.show(True)
+            self.dictate()
+            self.assertEqual((self.labels, self.voice.asked), ([], {}), name)
+            sign.show(False)
+            self.dictate()
+            self.assertEqual((len(self.labels), list(self.voice.asked)), (1, ["mini/t1"]), name)
+            self.labels.clear()
+            self.voice.asked.clear()
+
+    def test_into_a_popup(self):
+        lock = os.open(self.win / hcgui.POPUP_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, lock)
+        self.dictate()
+        self.assertEqual(len(self.labels), 1)  # the file alone says nothing
+        self.labels.clear()
+        self.voice.asked.clear()
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.dictate()
+        self.assertEqual((self.labels, self.voice.asked), ([], {}))
+
+    def test_words_the_sidebar_did_not_pass_on(self):
+        self.keeps = True
+        off = ("mini/t1", "voice=")
+        self.clients = "attached,focused,UTF-8 %1"
+        self.dictate()
+        self.wait()
+        self.assertNotIn(off, self.labels)  # they may still come
+        self.clients = "attached,focused,UTF-8 %0"  # "OK" counted as keys; a click on the terminal, to type there
+        self.wait()
+        self.assertEqual((self.labels[-1], self.voice.asked), (off, {}))
+        self.labels.clear()
+        self.clients = "attached,focused,UTF-8 %1"
+        self.dictate()
+        self.wait(hcgui.VOICE_TYPED + 1)
+        self.assertEqual((self.labels[-1], self.voice.asked), (off, {}))
+        self.labels.clear()
+        words = self.dictate()
+        with mock.patch.object(hcgui.time, "time", lambda: self.app.notes[words] + 0.01):
+            hcgui.note_words(self.win)
+        self.clients = "attached,focused,UTF-8 %0"
+        self.wait()
+        self.wait(hcgui.VOICE_TYPED + 1)
+        self.assertEqual((len(self.labels), list(self.voice.asked)), (1, ["mini/t1"]))
+
+    def test_an_answer_to_its_question_is_no_prompt(self):
+        self.keeps = True
+        self.dictate()
+        self.sent()
+        self.turn("blocked", "Which one?")
+        self.labels.clear()
+        self.dictate()
+        self.assertEqual(self.term["labels"], {"voice": ""})  # else the next typed prompt were answered aloud
+        self.turn("working", turn=5)
+        self.turn("done")
+        self.assertEqual((self.said[1:], self.voice.asked), (["It works."], {}))
+
+    def test_a_question_long_after_the_dictation(self):
+        self.keeps = True
+        self.dictate()
+        self.sent()
+        self.clock += hcgui.VOICE_LASTS + 100
+        self.turn("blocked", "Claude needs your permission")
+        self.wait()
+        self.wait(hcgui.VOICE_LASTS)
+        self.turn("working", turn=5)
+        self.turn("done")
+        self.assertEqual(self.said[1:], ["It works."])
+
+    def test_a_question_behind_another_tab(self):
+        self.tabs("space:work", "mini/t1")
+        self.keeps = True
+        self.dictate()
+        self.sent()
+        hcgui.show("mini/t2", self.win)
+        self.turn("blocked", "Claude needs your permission")
+        self.assertEqual((self.said, self.scripts),
+                         (["From work.\nIt waits for you. Claude needs your permission."], ["look"]))
+        hcgui.show("mini/t1", self.win)
+        self.wait()
+        self.turn("working", turn=5)
+        self.turn("done")
+        self.assertEqual(self.said[1:], ["It works."])
+
+    def test_the_turn_before_ends_behind_another_tab(self):
+        self.keeps = True
+        self.turn("working", turn=4)
+        self.dictate()
+        hcgui.show("mini/t2", self.win)
+        take, self.answers["take"] = self.answers["take"], (4, "")  # role.sh has not seen the dictated prompt yet
+        self.turn("done")
+        self.assertEqual((self.said, self.scripts, len(self.voice.asked)), ([], ["take"], 1))
+        hcgui.show("mini/t1", self.win)
+        self.wait()
+        self.answers["take"] = take
+        self.sent()
+        self.turn("done")
+        self.assertEqual((self.said, self.scripts), (["It works."], ["take", "take"]))
+
+    def test_another_tab_while_it_is_fetched(self):
+        self.tabs("space:work", "mini/t1")
+        self.dictate()
+        self.turn("working", turn=4)
+        self.meanwhile = lambda: hcgui.show("mini/t2", self.win)
+        self.turn("done")
+        self.assertEqual((self.said, self.voice.asked), (["From work.\nIt works."], {}))
+        hcgui.show("mini/t1", self.win)
+        hcgui.say_again(self.win)
+        self.voice.follow()
+        self.assertEqual(self.said[1:], ["It works."])  # asked for: said, whatever is shown by then
+
+    def test_an_old_answer_is_not_said_while_a_new_dictation_is_taken_in(self):
+        """The follower looks while the listener sets the label for the next prompt to the same agent. OpenWhisperer
+        has typed by then and says that nobody dictates: the answer before was said over the new prompt (review, 26
+        Dec)."""
+        self.dictate()
+        self.turn("working", turn=4)
+        self.ow(recording=True)
+        self.turn("done")  # ended while the next prompt is dictated: it waits
+        self.assertEqual((self.said, self.scripts), ([], []))
+        self.app.now = {}  # typed: nobody dictates any more
+        hc, taking = self.voice.hc, []
+
+        def meanwhile(*args, **kwargs):
+            if args[0] == "label":
+                self.clock += 1.1
+                taking.append(self.voice.recording())
+                self.voice.follow()  # the other thread
+            return hc(*args, **kwargs)
+
+        self.voice.hc = meanwhile
+        self.dictate()
+        self.voice.hc = hc
+        self.assertEqual((taking, self.voice.recording()), ([True], False))
+        self.wait()
+        self.assertEqual((self.said, self.scripts, self.app.stopped), ([], [], []))
+        self.turn("working", turn=5)
+        self.turn("done")
+        self.assertEqual((self.said, self.voice.asked), (["It works."], {}))
+        with mock.patch.object(self.voice, "dictated", side_effect=ValueError("x")), self.assertRaises(ValueError):
+            self.dictate()
+        self.assertFalse(self.voice.recording())  # whatever happens there
+
+    def test_a_new_dictation_taken_in_while_it_is_fetched(self):
+        """The fetch took so long that the listener has the next prompt in `asked` when it returns. Nobody dictates
+        then, and the answer is the one before that prompt (review, 26 Dec)."""
+        self.dictate()
+        self.turn("working", turn=4)
+        self.meanwhile = self.dictate
+        self.turn("done")
+        self.meanwhile = lambda: None
+        self.assertEqual((self.said, len(self.voice.asked)), ([], 1))
+        self.turn("working", turn=5)
+        self.turn("done")
+        self.assertEqual((self.said, self.voice.asked), (["It works."], {}))
+
+    def test_and_when_that_dictation_came_to_nothing(self):
+        """Then the answer that was fetched is said after all, without a second fetch: it is given only once."""
+        self.dictate()
+        self.turn("working", turn=4)
+        words = []
+        self.meanwhile = lambda: words.append(self.dictate())
+        self.turn("done")
+        self.meanwhile = lambda: None
+        del self.app.notes[words[0]]  # OpenWhisperer could not type it
+        self.wait()
+        self.wait()
+        self.assertEqual((self.said, self.scripts, self.voice.asked), (["It works."], ["take"], {}))
+
+    def test_the_listener_counts_as_dictating_before_it_asks(self):
+        """The turn ends and the next prompt is dictated within one second: the listener's last look at OpenWhisperer
+        was before both. The follower looks while the listener asks: the label is not set yet, and OpenWhisperer has
+        typed and says that nobody dictates (review, 26 Dec: nothing failed with `taking` set after the question)."""
+        self.dictate()
+        self.turn("working", turn=4)
+        self.term["status"]["state"], self.term["turn"] = "done", 5
+        state, asks = self.app.state, []
+
+        def asked():
+            asks.append(1)
+            if len(asks) == 1:
+                self.clock += 1.1
+                self.voice.follow()  # the other thread
+            return state()
+
+        self.app.state = asked
+        self.dictate()
+        self.app.state = state
+        self.assertEqual((self.said, self.scripts), ([], []))
+
+    def test_the_key_goes_down_just_before_it_is_said(self):
+        """After the last look at OpenWhisperer and before the text is handed over (two calls, a millisecond apart).
+        It was fetched by then, and "take" gives it once: kept, and said after the dictation (review, 26 Dec)."""
+        self.dictate()
+        self.turn("working", turn=4)
+        self.app.now = {"recording": True}
+        with mock.patch.object(self.voice, "recording", lambda: False):  # as it was at that look
+            self.turn("done")
+        self.assertEqual((self.said, self.scripts, list(self.voice.asked)), ([], ["take"], ["mini/t1"]))
+        self.wait()
+        self.assertEqual(self.said, [])  # while somebody dictates
+        self.app.now = {}
+        self.wait()
+        self.assertEqual((self.said, self.scripts, self.voice.asked), (["It works."], ["take"], {}))
+
+    def test_and_before_a_question_is_said(self):
+        self.dictate()
+        self.turn("working", turn=4)
+        self.app.now = {"recording": True}
+        with mock.patch.object(self.voice, "recording", lambda: False):
+            self.turn("blocked", "Allow it?")
+        self.assertEqual(self.said, [])
+        self.app.now = {}
+        self.wait()
+        self.assertEqual(self.said, ["It waits for you. Allow it?"])
+
+    def test_voice_is_switched_off_while_an_answer_is_fetched(self):
+        """l, heard by the listener while the follower waits for the agent's machine: not said with voice off."""
+        self.dictate()
+        self.turn("working", turn=4)
+
+        def meanwhile():
+            hcgui.write_voice_on(False, self.state)
+            self.voice.listen()  # the other thread
+
+        self.meanwhile = meanwhile
+        self.turn("done")
+        self.assertEqual((self.said, self.scripts, self.voice.asked), ([], ["take"], {}))
+
+    def two_on_one_server(self):
+        """A second terminal on the same machine, waited for too; both turns end."""
+        second = self.terms["mini/t2"] = {"status": {"app": "claude-code", "state": "working", "msg": ""}, "turn": 7,
+                                           "labels": {}}
+        self.voice.asked["mini/t2"] = hcgui.Asked("mini/t2", 7, False, self.clock)
+        self.by_term["t2"] = {**self.answers, "take": (0, "\U0001f50a Second.")}
+        self.dictate()
+        self.turn("working", turn=4)
+        self.term["status"]["state"], self.term["turn"] = "done", 5
+        second["status"]["state"], second["turn"] = "done", 8
+
+    def test_a_server_that_answers_again_is_asked_as_any_other(self):
+        """No answer once, then four seconds for each look: its agents are no longer put off. Silent is what its last
+        look was, not what it once was (review, 26 Dec)."""
+        self.two_on_one_server()
+        for term in self.terms.values():
+            term["status"]["state"] = "working"  # looks only: a fetch that is answered says so itself
+        hc, looks = self.voice.hc, []
+
+        def slow(*args, timeout=10.0):
+            looks.append(args[1])
+            if len(looks) == 1:
+                self.clock += 10.0
+                raise subprocess.TimeoutExpired("hc", 10.0)
+            self.clock += 4.0
+            return hc(*args, timeout=timeout)
+
+        self.voice.hc = slow
+        self.wait()
+        self.wait(19.0)  # both put off, by VOICE_AGAIN
+        self.assertEqual(looks, ["mini/t2"])
+        self.wait()
+        self.wait()  # the other one at the next step, not 12 seconds later
+        self.assertEqual(looks, ["mini/t2", "mini/t2", "mini/t1"])
+
+    def test_a_look_that_fails_fast_puts_nobody_off(self):
+        """Two seconds, then an error: long enough to end the step, not a machine that does not answer."""
+        self.two_on_one_server()
+        hc, calls = self.voice.hc, []
+
+        def fails(*args, timeout=10.0):
+            calls.append(args[0])
+            if len(calls) == 1:
+                self.clock += 2.0
+                raise OSError("hc")
+            return hc(*args, timeout=timeout)
+
+        self.voice.hc = fails
+        self.wait()
+        self.assertEqual((calls, self.said), (["get"], []))
+        self.wait()  # the other one, and the first again 1 s after its look
+        self.assertEqual(len(self.said), 2)
+
+    def test_twice_as_long_as_it_was_silent(self):
+        """A look that failed after 6 seconds: its machine's terminals 12 seconds later, not VOICE_AGAIN."""
+        self.two_on_one_server()
+        hc, calls = self.voice.hc, []
+
+        def fails(*args, timeout=10.0):
+            calls.append(args[0])
+            if len(calls) == 1:
+                self.clock += 6.0
+                raise OSError("hc")
+            return hc(*args, timeout=timeout)
+
+        self.voice.hc = fails
+        self.wait()
+        self.wait(11.0)
+        self.assertEqual((calls, self.said), (["get"], []))
+        self.wait()
+        self.assertEqual(len(self.said), 2)
+
+    def test_a_slow_server_that_answers_is_asked_as_any_other(self):
+        """Four seconds for each call there, and each one answered: its other agents are not put off for it. Three
+        times the step's length, again after each step: the fourth answer was 80 seconds old and dropped (review, 26
+        Dec)."""
+        second = self.terms["mini/t2"] = {"status": {"app": "claude-code", "state": "working", "msg": ""}, "turn": 7,
+                                           "labels": {}}
+        self.voice.asked["mini/t2"] = hcgui.Asked("mini/t2", 7, False, self.clock)
+        self.by_term["t2"] = {**self.answers, "take": (0, "\U0001f50a Second.")}
+        self.dictate()
+        self.turn("working", turn=4)
+        hc = self.voice.hc
+
+        def slow(*args, timeout=10.0):
+            self.clock += 4.0
+            return hc(*args, timeout=timeout)
+
+        self.voice.hc = slow
+        self.term["status"]["state"], self.term["turn"] = "done", 5
+        second["status"]["state"], second["turn"] = "done", 8
+        start = self.clock
+        self.wait()
+        self.wait()
+        self.assertEqual((sorted(self.said), self.clock - start < 19),
+                         (["From another agent.\nSecond.", "It works."], True))
+
+    def test_a_server_that_was_silent_once_is_asked_again_in_time(self):
+        """Its look took 6 seconds, the fetch got no answer in 15. The next look comes 20 seconds after that at most,
+        not 42: by then the answer was older than a minute and dropped without a word (review, 26 Dec)."""
+        self.dictate()
+        self.turn("working", turn=4)
+        hc, calls = self.voice.hc, []
+
+        def stalls(*args, timeout=10.0):
+            calls.append(args[0])
+            if calls == ["get"]:
+                self.clock += 6.0
+            elif calls == ["get", "exec"]:
+                self.clock += 15.0
+                raise subprocess.TimeoutExpired("hc", 15.0)
+            return hc(*args, timeout=timeout)
+
+        self.voice.hc = stalls
+        self.term["status"]["state"], self.term["turn"] = "done", 5
+        self.wait()
+        self.assertEqual((calls, self.said), (["get", "exec"], []))
+        self.wait(19.5)
+        self.assertEqual(len(calls), 2)  # not at once: every other answer, p and l would wait for it again
+        self.wait(1)
+        self.assertEqual((calls[2:], self.said), (["get", "exec"], ["It works."]))
+
+    def test_read_aloud_and_then_the_turn_fails(self):
+        """p read the line the agent had written, then its turn ended with an error. The fetch gives that line again
+        (a marked one goes before a later one), and "It stopped with an error" was not said (review, 26 Dec)."""
+        self.answers["again"] = self.answers["take"]
+        self.dictate()
+        self.turn("working", turn=4)
+        hcgui.say_again(self.win)
+        self.wait()
+        self.turn("error")
+        self.assertEqual((self.said, self.voice.asked), (["It works.", hcgui.VOICE_FAILED], {}))
+
+    def test_read_aloud_what_it_said_before_and_then_it_answers(self):
+        """p while it works reads the answer before this prompt: the new one is another text, and is said."""
+        self.answers["again"] = (0, "\U0001f50a Old one.")
+        self.dictate()
+        self.turn("working", turn=4)
+        hcgui.say_again(self.win)
+        self.wait()
+        self.turn("done")
+        self.assertEqual(self.said, ["Old one.", "It works."])
+
+    def test_the_second_try_is_the_same_but_for_the_name(self):
+        """In the agent's voice, also for a question, and l ends it as any other text."""
+        play = self.app.play
+
+        def choosy(text, voice="", who=""):
+            if text.startswith("From "):
+                raise OSError("no voice for Turkish")
+            return play(text, voice, who)
+
+        self.app.play = choosy
+        self.term["labels"] = {"speaker": "pocket:vera"}
+        self.tabs("space:i\u015fler", "mini/t1")
+        self.dictate()
+        self.turn("working", turn=4)
+        hcgui.show("mini/t2", self.win)
+        self.turn("blocked", "Shall I go on?")
+        self.assertEqual((self.said, self.app.spoke_as), (["It waits for you. Shall I go on?"], ["pocket:vera"]))
+        hcgui.write_voice_on(False, self.state)
+        self.wait()
+        self.assertEqual(self.app.stopped, ["id1"])
+
+    def test_a_question_is_not_kept_as_an_answer(self):
+        self.dictate()
+        self.turn("working", turn=4)
+        self.meanwhile = lambda: self.ow(recording=True)
+        self.turn("blocked", "Shall I go on?")  # asked while somebody dictates
+        self.meanwhile = lambda: None
+        self.ow(recording=False)
+        self.turn("done")  # answered on the screen meanwhile: its answer counts, not the question
+        self.assertEqual((self.said, self.scripts), (["It works."], ["look", "take"]))
+
+    def test_a_late_label_is_told_with_the_agents_name(self):
+        self.tabs("space:work", "mini/t1")
+        self.app.now = {"submits": True}
+        self.dictate()
+        self.term["labels"] = {"voice": "1"}
+        self.answers["take"] = (4, "")
+        self.turn("working", turn=4)
+        hcgui.show("mini/t2", self.win)
+        self.turn("done")
+        self.assertEqual(list(self.voice.notices), [("work: " + hcgui.VOICE_LATE, True)])
+
+    def test_a_machine_that_is_no_more(self):
+        self.dictate()
+        self.turn("working", turn=4)
+
+        def hc(*args, timeout=10.0):
+            raise subprocess.CalledProcessError(4, "hc", stderr='{"error":{"kind":"machine_unknown","message":"x"}}\n')
+
+        self.voice.hc = hc
+        self.wait()
+        self.assertEqual((self.voice.asked, self.said), ({}, []))
+
+    def test_the_right_panes_terminal_is_of_this_windows_space_too(self):
+        hcgui.write_atomic(self.win / "tabs.json", json.dumps({
+            "group": "space:web", "ts": time.time(), "tabs": [{"address": "mini/t3"}],
+            "panes": [{"address": "mini/t1"}]}))
+        self.assertEqual([self.voice.group_of(a) for a in ("mini/t1", "mini/t3", "mini/t2")],
+                         ["space:web", "space:web", "rig:mini"])
+
+    def test_a_new_dictation_while_it_is_fetched(self):
+        self.dictate()
+        self.turn("working", turn=4)
+        self.meanwhile = lambda: self.ow(recording=True)
+        self.turn("done")
+        self.meanwhile = lambda: None
+        self.assertEqual((self.said, len(self.voice.asked)), ([], 1))  # kept for after the dictation
+        self.ow(recording=False)
+        self.dictate()  # but it went to the same agent: its new answer counts
+        self.turn("working", turn=5)
+        self.turn("done")
+        self.assertEqual((self.said, self.voice.asked), (["It works."], {}))
+
+    def test_two_agents(self):
+        self.terms["mini/t2"] = {"status": {"app": "claude-code", "state": "idle", "msg": ""}, "turn": 9,
+                                 "labels": {"voice": "1"}}  # its dictated prompt is not sent
+        self.dictate()
+        self.turn("working", turn=4)
+        hcgui.show("mini/t2", self.win)
+        self.dictate()
+        self.wait()
+        hcgui.show("mini/t1", self.win)
+        self.wait()
+        self.turn("done")
+        self.assertEqual((self.said, list(self.voice.asked)), (["It works."], ["mini/t2"]))
+
+    def test_voice_off_and_read_aloud(self):
+        hcgui.write_voice_on(False, self.state)
+        self.voice.listen()
+        hcgui.say_again(self.win)
+        self.voice.follow()
+        hcgui.show("mini/t2", self.win)
+        self.voice.follow()
+        self.assertEqual((self.said, self.app.stopped), (["It works."], []))  # another tab stops nothing
+
+    def test_dictated_while_it_works(self):
+        self.turn("working", turn=4)
+        self.dictate()
+        self.term["labels"] = {"voice": "1"}  # not sent yet when the turn before ends
+        self.answers["take"] = (4, "")
+        self.turn("done")
+        self.assertTrue(self.voice.asked)
+        self.term["labels"], self.answers["take"] = {}, (0, "\U0001f50a It works.")
+        self.turn("working", turn=5)
+        self.turn("done")
+        self.assertEqual(self.said, ["It works."])
+
+    def test_muted_away_and_late(self):
+        self.dictate()
+        self.turn("working", turn=4)
+        self.ow(muted=True)
+        self.turn("done")
+        self.assertEqual((self.said, self.voice.asked), ([], {}))
+        self.ow(muted=False)
+        self.dictate()
+        self.turn("working", turn=5)
+        self.term["status_ms"] = int((time.time() - 300) * 1000)  # the Mac slept
+        self.turn("done")
+        self.assertEqual((self.said, self.voice.asked), ([], {}))
+        self.app.now = None
+        for _ in range(3):
+            self.clock += 1.1
+            self.voice.listen()
+        self.assertEqual(list(self.voice.notices), [(hcgui.VOICE_AWAY, True)])  # once
+        self.assertEqual(hcgui.read_text(self.win / "voice"), "no voice")
+        self.dictate()
+        self.assertEqual(self.voice.asked, {})
+
+    def test_dictated_on_before_the_answer(self):
+        self.dictate()
+        self.turn("working", turn=4)
+        self.ow(recording=True)
+        self.turn("done")
+        self.assertEqual((self.said, self.scripts), ([], []))  # its answer would come after the new prompt
+        self.ow(recording=False)
+        self.dictate()
+        self.turn("working", turn=5)
+        self.assertEqual((self.said, self.scripts), ([], []))
+        self.answers["take"] = (0, "\U0001f50a The second one.")
+        self.turn("done")
+        self.assertEqual((self.said, self.voice.asked), (["The second one."], {}))
+
+    def test_switched_off_meanwhile(self):
+        self.dictate()
+        self.turn("working", turn=4)
+        self.turn("done")
+        self.dictate()
+        self.turn("working", turn=5)
+        hcgui.write_voice_on(False, self.state)
+        self.turn("done")
+        self.wait()
+        self.assertEqual((self.said, self.voice.asked), (["It works."], {}))
+
+    def test_two_dictated_prompts(self):
+        self.dictate()
+        self.turn("working", turn=4)
+        self.dictate()  # the next one, while it works on the first
+        self.term["labels"] = {"voice": "1"}
+        self.turn("done")
+        self.assertEqual(self.said, ["It works."])
+        self.term["labels"], self.answers["take"] = {}, (0, "\U0001f50a The second one.")
+        self.turn("working", turn=5)
+        self.turn("done")
+        self.assertEqual((self.said, self.voice.asked), (["It works.", "The second one."], {}))
+
+    def test_not_written_yet(self):
+        self.dictate()
+        self.turn("working", turn=4)
+        self.answers["take"] = (6, "")
+        self.turn("done")
+        self.wait()
+        self.assertEqual(self.said, [])
+        self.answers["take"] = (0, "It is fixed. More.")
+        self.wait()
+        self.assertEqual(self.said, ["It is fixed."])
+        self.dictate()
+        self.answers["take"] = (6, "")
+        self.turn("working", turn=5)
+        self.turn("done")
+        for _ in range(hcgui.VOICE_TRIES):
+            self.wait()
+        self.assertEqual((self.voice.asked, len(self.said)), ({}, 1))
+
+    def test_no_hook_there(self):
+        self.dictate()
+        self.term["labels"] = {"voice": "1"}
+        self.answers["take"] = (3, "")
+        for turn in (4, 5):
+            self.turn("working", turn=turn)
+            self.turn("done")
+        self.assertEqual(list(self.voice.notices), [(hcgui.VOICE_NO_HOOK, True)])  # once
+        self.wait(hcgui.VOICE_LASTS)
+        self.assertEqual(self.voice.asked, {})
+
+    def test_no_hook_there_or_too_late(self):
+        """With Auto-Submit the first prompt of a terminal can be faster than its label: role.sh, which works, leaves
+        no note either (review, 26 Dec)."""
+        self.ow(submits=True)
+        self.dictate()
+        self.term["labels"] = {"voice": "1-x"}
+        self.answers["take"] = (3, "")
+        self.turn("working", turn=4)
+        self.turn("done")
+        self.assertEqual(list(self.voice.notices), [(hcgui.VOICE_LATE_OR_NONE, True)])
+        # the label is taken off here too: for a terminal's first dictation the same words typed later were still spoken
+        self.assertEqual((self.labels[-1], self.voice.asked, self.said), (("mini/t1", "voice="), {}, []))
+
+    def test_the_prompt_was_faster_than_the_label(self):
+        self.ow(submits=True)
+        self.dictate()
+        self.term["labels"] = {"voice": "1-x"}  # nobody takes it off
+        self.answers["take"] = (4, "")
+        self.turn("working", turn=4)
+        self.turn("done")
+        self.assertEqual((list(self.voice.notices), self.said), ([(hcgui.VOICE_LATE, True)], []))
+        # the label is taken off: the same words typed within 10 minutes would have been answered aloud (review, 26 Dec)
+        self.assertEqual((self.labels[-1], self.voice.asked), (("mini/t1", "voice="), {}))
+        ran = len(self.scripts)
+        self.turn("working", turn=5)
+        self.turn("done")
+        self.assertEqual((self.said, len(self.scripts)), ([], ran))
+
+    def test_too_late_but_dictated_again(self):
+        """The late prompt's label is not taken off once a newer dictation has put its own there."""
+        self.ow(submits=True)
+        self.dictate()
+        self.term["labels"] = {"voice": "1-x"}
+        self.answers["take"] = (4, "")
+        self.turn("working", turn=4)
+        self.meanwhile = self.dictate
+        self.turn("done")
+        self.meanwhile = lambda: None
+        self.assertNotEqual(self.labels[-1][1], "voice=")
+        self.assertEqual(len(self.voice.asked), 1)
+
+    def test_dictated_while_the_agent_works(self):
+        """Enter can come before a slow label, and while the agent works nothing shows it: the label then names the
+        words, so it never meets a later, typed prompt (review, 26 Dec). Not within VOICE_SOON: nobody is that fast."""
+        self.keeps = True
+        self.term["status"]["state"], self.term["status_ms"] = "working", int((time.time() - 60) * 1000)
+        self.dictate(ago=hcgui.VOICE_SOON / 2)
+        self.assertEqual([v.partition("-")[2] for _, v in self.labels], [""])
+        self.labels.clear()
+        words = self.dictate(ago=hcgui.VOICE_SOON * 2)
+        self.assertEqual([v.partition("-")[2] for _, v in self.labels], ["", words])
+        self.assertTrue(self.voice.asked["mini/t1"].busy)
+        self.term["status"]["state"] = "idle"  # the same wait there: the time alone
+        self.labels.clear()
+        self.dictate(ago=hcgui.VOICE_SOON * 2)
+        self.assertEqual([v.partition("-")[2] for _, v in self.labels], [""])
+        # The label is gone at the look: the prompt took it and its answer will be spoken. None is set again: it stayed,
+        # and the same words typed later were answered aloud (final review, 26 Dec).
+        self.keeps, self.term["labels"], self.term["status"]["state"] = False, {}, "working"
+        self.labels.clear()
+        self.dictate(ago=hcgui.VOICE_SOON * 2)
+        self.assertEqual([v.partition("-")[2] for _, v in self.labels], [""])
+        self.assertFalse(self.voice.asked["mini/t1"].exact)
+
+    def test_no_note_of_role_sh_after_a_late_label(self):
+        """A terminal's first dictation, its label 2 s late, enter after 1 s: role.sh ran, saw no label and left no note.
+        The notice then said that role.sh does not run there, and sent the owner to the setup (final review, 26 Dec)."""
+        self.keeps = True
+        self.dictate(ago=hcgui.VOICE_QUICK + 1)
+        self.answers["take"] = (3, "")
+        for turn in (4, 5):
+            self.turn("working", turn=turn)
+            self.turn("done")
+        self.assertEqual(list(self.voice.notices), [(hcgui.VOICE_LATE_OR_NONE, True)])  # once
+
+    def test_a_question_of_the_turn_before_is_not_its_end(self):
+        """Dictated while the agent works on a typed prompt, not sent yet; the agent stops with a question and goes on.
+        Its end is still the typed prompt's: no notice (final review, 26 Dec: "role.sh does not run there")."""
+        self.keeps = True
+        self.term["status"]["state"], self.term["status_ms"] = "working", int((time.time() - 60) * 1000)
+        self.dictate()
+        self.answers["take"] = self.answers["look"] = (3, "")
+        self.turn("blocked", "Allow?", turn=5)
+        self.assertTrue(self.voice.asked["mini/t1"].busy)
+        self.turn("working", turn=5)
+        self.turn("done", turn=6)
+        self.assertEqual((list(self.voice.notices), self.said), ([], []))
+        self.assertFalse(self.voice.asked["mini/t1"].busy)
+        self.answers["take"] = (0, "\U0001f50a It works.")  # then the dictated one is sent
+        self.term["labels"], self.term["status_ms"] = {}, int(time.time() * 1000)
+        self.turn("working", turn=6)
+        self.turn("done", turn=7)
+        self.assertEqual(self.said, ["It works."])
+
+    def test_labels_are_set_and_taken_off_under_one_lock(self):
+        """`listen` sets a new label and only then puts its entry in: meanwhile `follow` must not take that label off for
+        the entry before (final review, 26 Dec)."""
+        held, hc = [], self.voice.hc
+        self.voice.hc = lambda *a, **k: (held.append((a[0], a[-1], self.voice.marking.locked())), hc(*a, **k))[1]
+        self.ow(submits=True)
+        self.dictate()
+        self.assertEqual([(what, on) for what, _, on in held], [("label", True), ("get", True)])
+        self.term["labels"] = {"voice": "1-x"}
+        self.answers["take"] = (4, "")
+        self.turn("working", turn=4)
+        self.turn("done")
+        self.assertEqual(held[-1], ("label", "voice=", True))
+
+    def test_nothing_is_said_into_a_dictation(self):
+        """OpenWhisperer holds a text while it records and starts it when the key is let go (review, 26 Dec)."""
+        self.dictate()
+        self.turn("working", turn=4)
+        self.app.now = {"recording": True}  # since the last look
+        self.turn("done")
+        self.assertEqual((self.said, list(self.voice.spoken), list(self.voice.notices)), ([], [], []))
+        hcgui.say_again(self.win)  # asked for: said all the same
+        self.voice.follow()
+        self.assertEqual(self.said, ["It works."])
+
+    def test_switched_off_while_it_speaks(self):
+        self.dictate()
+        self.turn("working", turn=4)
+        self.turn("done")
+        hcgui.write_voice_on(False, self.state)
+        self.wait()
+        self.assertEqual((self.said, self.app.stopped, self.voice.asked), (["It works."], ["id1"], {}))
+
+    def test_read_aloud_twice(self):
+        for _ in range(2):
+            hcgui.say_again(self.win)
+            self.voice.follow()
+        self.assertEqual((len(self.said), self.app.stopped), (2, ["id1"]))
+
+    def test_each_agent_in_its_voice(self):
+        """Owner, 26 Dec: "agent roles, having a different voice?", "do tech-lead as Heart". The role's voice for a role
+        from an agent file, else the terminal's own; only an id of OpenWhisperer's form is sent."""
+        hcgui.write_role_voice("reviewer", "pocket:de:jane", self.state)
+        hcgui.write_role_voice("0architect", "", self.state)  # the voice chosen in OpenWhisperer after all
+        for labels, voice in (({}, ""), ({"role": "agent:0tech-lead"}, "pocket:heart"),
+                              ({"role": "agent:0developer"}, "pocket:alba"), ({"role": "agent:reviewer"}, "pocket:de:jane"),
+                              ({"role": "agent:0architect"}, ""), ({"role": "agent:nobody"}, ""),
+                              ({"role": "agent:0developer", "speaker": "pocket:eve"}, "pocket:alba"),
+                              ({"role": "Write the docs", "speaker": "pocket:eve"}, "pocket:eve"),
+                              ({"speaker": "pocket:Eve"}, ""), ({"speaker": "pocket:eve\", \"x\": \"y"}, ""),
+                              ({"speaker": 7, "role": 7}, "")):
+            self.term["labels"] = dict(labels)
+            self.dictate()
+            self.turn("working", turn=self.term["turn"])
+            self.turn("done")
+            self.assertEqual((len(self.said), self.app.spoke_as[-1]), (len(self.app.spoke_as), voice), labels)
+        self.term["labels"] = {"role": "agent:0developer"}
+        self.turn("working", turn=self.term["turn"])
+        self.dictate()
+        self.turn("blocked", "Allow Bash?")  # what it waits for, and a turn that failed: in its voice too
+        self.turn("working", turn=self.term["turn"])
+        self.turn("error")
+        hcgui.say_again(self.win)
+        self.voice.follow()
+        self.voice.follow()
+        self.assertEqual(list(zip(self.said, self.app.spoke_as))[-3:],
+                         [("It waits for you. Allow Bash?", "pocket:alba"), (hcgui.VOICE_FAILED, "pocket:alba"),
+                          ("It works.", "pocket:alba")])
+        (self.state / hcgui.VOICES_FILE).write_text("[1")  # not what hcGUI wrote: the roles that come with it
+        self.assertEqual(hcgui.voice_of("agent:0developer", "", self.state), "pocket:alba")
+        (self.state / hcgui.VOICES_FILE).write_text('{"0developer": 7, "x": "pocket:eve"}')
+        self.assertEqual(hcgui.read_role_voices(self.state), {"x": "pocket:eve"})
+
+    def test_read_aloud(self):
+        hcgui.write_voice_on(False, self.state)
+        self.voice.listen()
+        self.assertEqual(hcgui.say_again(self.win), "")
+        self.voice.follow()
+        self.voice.follow()
+        self.assertEqual(self.said, ["It works."])
+        self.answers["again"] = (3, "")
+        hcgui.say_again(self.win, "mini/t1")
+        self.voice.follow()
+        self.assertIn("with voice on, dictate a prompt there first", self.voice.notices.pop()[0])
+        self.answers["again"] = (0, "It works.")
+        self.app.now = {"muted": True}
+        hcgui.say_again(self.win)
+        self.voice.follow()
+        self.assertEqual((self.said, self.voice.notices.pop()[0]), (["It works."], hcgui.VOICE_MUTED))
+        self.app.now = None
+        hcgui.say_again(self.win)
+        self.voice.follow()
+        self.assertEqual(self.voice.notices.pop()[0], hcgui.VOICE_AWAY)
+        self.assertEqual(self.said, ["It works."])
+
+    def test_the_sign(self):
+        for now, sign in (({}, "voice"), ({"recording": True}, "listening"), ({"recording": False, "speaking": True}, "speaking"),
+                          ({"muted": True}, "muted")):
+            self.ow(**now)
+            self.assertEqual(hcgui.read_text(self.win / "voice"), sign)
+        hcgui.write_voice_on(False, self.state)
+        self.voice.listen()
+        self.assertEqual(hcgui.read_text(self.win / "voice"), "")
+
+    def test_the_thread_ends(self):
+        with mock.patch.object(hcgui.OpenWhisperer, "ask", side_effect=OSError(hcgui.VOICE_AWAY)):
+            voice = hcgui.Voice(self.win, self.state, self.hc)
+            thread = threading.Thread(target=voice.forever, args=(voice.listen,), daemon=True)
+            thread.start()
+            voice.stop()
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+
+
+@unittest.skipUnless(hasattr(select, "kqueue"), "kqueue: macOS")
+class WatchTests(unittest.TestCase):
+    """hcgui.Watch against real folders: OpenWhisperer's notes and hcGUI's switch are files renamed into theirs."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.notes, self.state = Path(self._tmp.name) / "voice_turns", Path(self._tmp.name) / "state"
+        self.notes.mkdir()
+        self.state.mkdir()
+        self.watch = hcgui.Watch(self.notes, self.state)
+        self.addCleanup(self.watch.close)
+
+    def waited(self, seconds, change=None, after=0.05):
+        """What a wait of `seconds` at most answers and how long it took, with `change` made `after` seconds into it."""
+        timer = threading.Timer(after, change) if change else None
+        if timer:
+            timer.start()
+            self.addCleanup(timer.cancel)
+        start = time.monotonic()
+        answer = self.watch.wait(seconds)
+        if timer:
+            timer.join()
+        return answer, time.monotonic() - start
+
+    def note(self, name="a" * 64, folder=None):
+        hcgui.write_atomic((folder or self.notes) / name, "hash\n1798294221\n")
+
+    def test_a_note_wakes_it_at_once(self):
+        answer, took = self.waited(30)
+        self.assertEqual((answer, took < 1), (True, True))  # just opened: one look with the watch on
+        answer, took = self.waited(0.1)
+        self.assertEqual((answer, 0.08 < took < 2), (False, True))  # nothing happened
+        for change in (self.note, self.note,  # the same words dictated again: the same name, a new file
+                       lambda: (self.notes / ("a" * 64)).unlink(),  # a hook took the prompt
+                       lambda: hcgui.write_voice_on(False, self.state)):  # l, in any window
+            answer, took = self.waited(30, change)
+            self.assertEqual((answer, took < 5), (True, True), change)
+            # a file written beside its place and renamed into it is two changes: a second wake may follow, no more
+            self.assertIn([self.watch.wait(0.1) for _ in range(3)][1:], ([False, False], ))
+
+    def test_a_change_between_two_waits_is_not_lost(self):
+        self.watch.wait(0)
+        self.note()  # while the listener looks, labels and asks
+        answer, took = self.waited(30)
+        self.assertEqual((answer, took < 1), (True, True))
+
+    def test_a_folder_that_is_not_there_yet(self):
+        """Nothing was dictated on this Mac yet: the caller waits its own way, and asks again."""
+        self.notes.rmdir()
+        self.assertEqual([self.watch.wait(30), self.watch.wait(30)], [None, None])
+        self.assertEqual((self.watch.fds, self.watch.queue), ([], None))  # the switch's folder is not kept open for it
+        self.notes.mkdir()
+        self.note()
+        self.assertEqual(self.watch.wait(30), True)  # opened: the note that was written before is looked for now
+        self.assertEqual(self.waited(30, lambda: self.note("b" * 64))[0], True)
+
+    def test_a_folder_that_is_removed_or_replaced(self):
+        self.watch.wait(0)
+        old = list(self.watch.fds)
+        answer, took = self.waited(30, lambda: shutil.rmtree(self.notes))
+        self.assertEqual((answer, took < 5, self.watch.fds), (True, True, []))
+        for fd in old:
+            with self.assertRaises(OSError):
+                os.fstat(fd)  # closed, not left open
+        self.assertIsNone(self.watch.wait(30))
+        self.notes.mkdir()
+        self.assertEqual(self.watch.wait(30), True)
+        self.assertEqual(self.waited(30, self.note)[0], True)
+        aside = self.notes.with_name("aside")  # moved away, another one in its place: the old one is not watched on
+        self.notes.rename(aside)
+        self.notes.mkdir()
+        self.assertEqual(self.watch.wait(30), True)
+        self.assertEqual(self.watch.wait(30), True)  # opened again
+        answer, took = self.waited(0.1, lambda: self.note(folder=aside))
+        self.assertEqual(answer, False)
+        self.assertEqual(self.waited(30, self.note)[0], True)
+
+    def test_a_file_in_place_of_a_folder(self):
+        self.notes.rmdir()
+        self.notes.write_text("x")
+        self.assertIsNone(self.watch.wait(30))
+
+    def test_without_kqueue(self):
+        with mock.patch.object(hcgui.select, "kqueue", None):
+            self.assertIsNone(self.watch.wait(30))
+
+    def test_closed_twice(self):
+        self.watch.wait(0)
+        fds = list(self.watch.fds)
+        self.assertEqual(len(fds), 2)
+        self.watch.close()
+        self.watch.close()
+        for fd in fds:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+        self.assertEqual(self.watch.wait(0), True)  # and open again
+
+
+class ListenerWaitTests(unittest.TestCase):
+    """The listener's wait between two looks (Voice.wait_note), and its thread with a real folder of notes."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.state, self.data = Path(self._tmp.name) / "state", Path(self._tmp.name) / "ow"
+        self.win = self.state / "windows" / "w1"  # as start.sh makes it: the switch is in `state`, not here
+        (self.data / "voice_turns").mkdir(parents=True)
+        self.win.mkdir(parents=True)
+        self.others = set(threading.enumerate())
+        self.labels = []
+        self.app = hcgui.OpenWhisperer(self.data)
+        self.app.ask = lambda method, path, body=None: {"app": "OpenWhisperer", "recording": False}
+        term = {"status": {"app": "claude-code", "state": "idle", "msg": ""}, "turn": 4, "labels": {}}
+
+        def tmux(*args, **kwargs):
+            return "attached,focused,UTF-8 %0" if args[0] == "list-clients" else ""
+
+        def hc(*args, **kwargs):
+            if args[0] == "label":
+                self.labels.append(args[1:])
+            return json.dumps(term) if args[0] == "get" else ""
+
+        for patcher in (mock.patch.object(hcgui, "voice_app", lambda: True), mock.patch.object(hcgui, "tmux", tmux)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        hcgui.write_atomic(self.win / "panes", PANES)
+        hcgui.write_voice_on(True, self.state)
+        hcgui.show("mini/t1", self.win)
+        self.voice = hcgui.Voice(self.win, self.state, hc, self.app)
+        self.addCleanup(self.end)
+
+    def end(self):
+        """Stop Voice and wait for its threads: one of them wrote into the folder while it was removed (1 run of 30)."""
+        self.voice.stop()
+        hcgui.write_atomic(self.state / "woken", "\n")  # the listener may wait for its watch, for up to a minute
+        for thread in set(threading.enumerate()) - self.others:
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+
+    def test_after_an_error_by_the_clock(self):
+        """A step that failed comes again a second later, whatever its watch says. What failed may have written into
+        a watched folder (the window's sign, where the window's folder is the shared one and "voice" there is
+        role.sh's folder): the listener took a whole core (review, 26 Dec)."""
+        steps, waits, pauses = [], [], []
+
+        def step():
+            steps.append(1)
+            if len(steps) == 1:
+                raise ValueError("x")
+            if len(steps) == 3:
+                self.voice.stopped.set()
+            return 0.05
+
+        with mock.patch.object(hcgui, "log_error") as logged, \
+                mock.patch.object(self.voice.stopped, "wait", pauses.append):
+            self.voice.forever(step, waits.append)
+        self.assertEqual((len(steps), waits, pauses, logged.call_count), (3, [0.05, 0.05], [1.0], 1))
+
+    def test_which_wait(self):
+        waits, pauses = [], []
+
+        class Seen:
+            answer = False
+
+            def wait(self, seconds):
+                waits.append(seconds)
+                return self.answer
+
+        self.voice.stopped = mock.Mock(wait=pauses.append)
+        self.voice.wait_note(hcgui.VOICE_NOTES)  # not started (the tests call listen by hand): as before
+        self.assertEqual((waits, pauses), ([], [0.05]))
+        self.voice.watch = Seen()
+        self.voice.wait_note(hcgui.VOICE_NOTES)  # voice on: a quarter of a second at most, for the switch and the end
+        self.voice.wait_note(1.0)  # voice off, or the step failed
+        self.assertEqual((waits, pauses), ([0.25, 1.0], [0.05]))
+        Seen.answer = None  # the folder is not there
+        self.voice.wait_note(hcgui.VOICE_NOTES)
+        self.voice.wait_note(1.0)
+        self.assertEqual((waits, pauses), ([0.25, 1.0, 0.25, 1.0], [0.05, 0.05, 1.0]))
+
+    @unittest.skipUnless(hasattr(select, "kqueue"), "kqueue: macOS")
+    def test_a_note_is_labelled_without_waiting_for_the_clock(self):
+        """With a longest wait of a minute, only the watch can have woken the listener."""
+        looks, listen = [], self.voice.listen
+        self.voice.listen = lambda: (looks.append(1), listen())[1]
+        with mock.patch.object(hcgui, "VOICE_WATCH", 60.0):
+            self.voice.start()
+            self.assertIsInstance(self.voice.watch, hcgui.Watch)
+            self.assertEqual(self.voice.watch.folders, (self.data / "voice_turns", self.state))
+            deadline = time.monotonic() + 5
+            while not (self.voice.heard and self.voice.watch.queue is not None) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIsNotNone(self.voice.watch.queue)
+            time.sleep(0.3)  # it looked once more with the watch on, and waits now
+            looked = len(looks)
+            time.sleep(0.3)
+            self.assertEqual((self.labels, len(looks)), ([], looked))  # no look while nothing changes
+            written = time.monotonic()
+            hcgui.write_atomic(self.data / "voice_turns" / ("c" * 64), "hash\n1798294221\n")
+            while not self.labels and time.monotonic() < written + 5:
+                time.sleep(0.005)
+            took = time.monotonic() - written
+            self.assertEqual(([a[0] for a in self.labels], took < 5), (["mini/t1"], True))
+            hcgui.write_voice_on(False, self.state)  # l: seen at once too
+            switched = time.monotonic()
+            while self.voice.heard and time.monotonic() < switched + 5:
+                time.sleep(0.005)
+            self.assertEqual(self.voice.heard, 0.0)
+
+    @unittest.skipUnless(hasattr(select, "kqueue"), "kqueue: macOS")
+    def test_the_watching_thread_ends(self):
+        self.voice.watch = hcgui.Watch(self.data / "voice_turns", self.state)
+        thread = threading.Thread(target=self.voice.listen_forever, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while self.voice.watch.queue is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.voice.stop()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual((self.voice.watch.fds, self.voice.watch.queue), ([], None))  # nothing left open
+
+
+class OpenWhispererTests(unittest.TestCase):
+    """The three calls and the folder of notes, against a server on this Mac that answers as OpenWhisperer does."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.data, self.asked, self.callers = Path(self._tmp.name), [], []
+        self.answers = {"/v1/state": (200, {"app": "OpenWhisperer", "version": "9", "recording": False, "speaking": True,
+                                            "muted": False, "submits": True, "focus": None}),
+                        "/v1/audio/play": (202, {"status": "accepted", "id": "7"}),
+                        "/v1/audio/stop": (200, {"status": "stopped"})}
+        outer = self
+
+        class Answer(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                outer.asked.append((self.command, self.path, self.headers["Host"].partition(":")[0], self.headers["Origin"],
+                                    json.loads(body or b"null")))
+                outer.callers.append(self.headers["User-Agent"])
+                code, out = outer.answers.get(self.path, (404, {"error": "not_found"}))
+                out = out if isinstance(out, bytes) else json.dumps(out).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            do_POST = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Answer)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        (self.data / "tts_port").write_text(f"{server.server_port}\n")
+        self.app = hcgui.OpenWhisperer(self.data)
+
+    def test_every_call_says_who_asks(self):
+        """OpenWhisperer 2.2.1 shows hcGUI as connected while calls with its name come in: the product's name, nothing
+        about the Mac, the window or the agents."""
+        self.answers["/mcp"] = (200, {"result": {"content": [{"type": "text", "text": json.dumps({"voices": []})}]}})
+        self.app.state()
+        self.app.stop(self.app.play("It works.", "pocket:heart"))
+        self.app.voices()
+        self.assertEqual((len(self.callers), set(self.callers)), (4, {"hcGUI"}))
+
+    def test_where_openwhisperer_is(self):
+        self.assertEqual(_VOICE_DATA, Path.home() / "Library/Application Support/OpenWhisperer")
+        for folder, there in ((self.data, True), (self.data / "none", False)):
+            with mock.patch.object(hcgui, "VOICE_DATA", folder):
+                self.assertEqual((hcgui.voice_app(), hcgui.OpenWhisperer().data), (there, folder))
+
+    def test_recording_and_muted(self):
+        self.answers["/v1/state"][1].update(recording=True, muted=True)
+        now = self.app.state()
+        self.assertEqual((now.recording, now.muted, now.speaking), (True, True, True))
+
+    def test_the_calls(self):
+        self.assertEqual(self.app.state(), hcgui.VoiceState(speaking=True, submits=True))
+        self.answers["/v1/state"][1]["focus"] = "Ghostty"
+        self.assertEqual((self.app.state().focus, self.app.state().target), ("Ghostty", None))
+        for told, target in (("com.apple.Notes", "com.apple.Notes"), ("", None), (7, None), (None, None)):
+            self.answers["/v1/state"][1]["target"] = told
+            self.assertEqual(self.app.state().target, target)
+        self.assertEqual(self.app.play("It w\u00f6rks."), "7")
+        self.app.stop("7")
+        self.assertEqual(self.asked[-2:], [("POST", "/v1/audio/play", "127.0.0.1", None, {"input": "It w\u00f6rks."}),
+                                          ("POST", "/v1/audio/stop", "127.0.0.1", None, {"id": "7"})])
+        # who speaks, for OpenWhisperer's window: its own field, never a part of the text here
+        self.app.play("Hi.", who="Atlas")
+        self.app.play("Hi.", "pocket:vera", "caf\u00e9 d'or")
+        self.assertEqual([call[-1] for call in self.asked[-2:]], [
+            {"input": "Hi.", "from": "Atlas"}, {"input": "Hi.", "voice": "pocket:vera", "from": "caf\u00e9 d'or"}])
+
+    def test_its_voices(self):
+        """Its tool list_voices, as agents on this Mac call it; and the voice goes with the text."""
+        listed = [{"id": "pocket:heart", "name": "Heart", "language": "English", "region": "US", "gender": "Female",
+                   "cached": True},
+                  {"id": "pocket:alba", "name": "Alba", "language": "English", "region": "", "gender": "Male", "cached": False},
+                  {"id": "pocket:de:jane", "name": "Jane", "language": "German", "region": "", "gender": "Female"},
+                  {"id": "af_heart", "name": "Old"}, {"id": "pocket:Heart", "name": "Big"}, {"id": "pocket:x", "name": " "},
+                  {"id": "pocket:esc", "name": "A\x1b[2Jb" + "c" * 30, "gender": "X" * 30}, "junk", None]
+
+        def answer(voices):
+            return 200, {"jsonrpc": "2.0", "id": 1, "result": {"isError": False, "content": [
+                {"type": "text", "text": json.dumps(voices, indent=2)}]}}
+
+        self.answers["/mcp"] = answer({"voices": listed})
+        # no voice of another language: an English line is said in the English voice whatever was picked (review, 26 Dec)
+        self.assertEqual(self.app.voices(), [hcgui.Speaker("pocket:heart", "Heart", "female, US"),
+                                             hcgui.Speaker("pocket:alba", "Alba", "male", cached=False),
+                                             hcgui.Speaker("pocket:esc", "A [2Jb" + "c" * 10, "x" * 12)])
+        self.assertEqual(self.asked[-1], ("POST", "/mcp", "127.0.0.1", None, {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_voices", "arguments": {}}}))
+        self.assertEqual(self.app.play("Hi.", "pocket:de:jane"), "7")
+        self.assertEqual(self.asked[-1][-1], {"input": "Hi.", "voice": "pocket:de:jane"})
+        for junk in (answer({"voices": 3})[1], answer([1])[1], {"result": {"content": []}}, {"error": {"code": -32601}},
+                     {"result": {"content": [{"type": "text", "text": "{"}]}}):
+            self.answers["/mcp"] = (200, junk)
+            if junk == answer({"voices": 3})[1]:
+                self.assertEqual(self.app.voices(), [])
+            else:
+                with self.assertRaisesRegex(OSError, "^" + re.escape(hcgui.VOICE_AWAY) + "$"):
+                    self.app.voices()
+
+    def test_not_said(self):
+        for answer, why in (({"status": "muted"}, hcgui.VOICE_MUTED), ({"status": "not_spoken", "message": "Still loading."},
+                                                                       "Still loading."),
+                            ({"status": "not_spoken", "message": "Not spoken: the German voice is still downloading (12 of "
+                              "227 MB). Do not retry; reply in text only."},
+                             "the German voice is still downloading (12 of 227 MB)."),
+                            ({"status": "not_spoken", "message": "Not spoken: \x1b[2J" + "x" * 300}, "[2J" + "x" * 197),
+                            ({"status": "not_spoken", "message": 7}, "OpenWhisperer could not say it"),
+                            ({"status": "x"}, "OpenWhisperer could not say it")):
+            self.answers["/v1/audio/play"] = (200, answer)
+            with self.assertRaisesRegex(OSError, "^" + re.escape(why) + "$"):
+                self.app.play("x")
+
+    def test_somebody_else_has_the_port(self):
+        """Then no text is sent. So too for one without /v1/state (2.1.2 and before)."""
+        for answer in ((404, {"error": "not_found"}), (200, {"app": "x"}), (200, [1]), (200, b"<html>"), (500, {"app": "OpenWhisperer"})):
+            self.answers["/v1/state"] = answer
+            with self.assertRaisesRegex(OSError, "^" + re.escape(hcgui.VOICE_AWAY) + "$"):
+                self.app.state()
+        (self.data / "tts_port").write_text("1024")  # nobody answers
+        with self.assertRaisesRegex(OSError, "^" + re.escape(hcgui.VOICE_AWAY) + "$"):
+            self.app.state()
+        with tempfile.TemporaryDirectory() as state:
+            hcgui.write_voice_on(True, Path(state))
+            voice = hcgui.Voice(Path(state), Path(state), lambda *a, **k: "{}", self.app)
+            voice.say("It works.", wanted=True)
+            self.assertEqual(list(voice.notices), [(hcgui.VOICE_AWAY, True)])
+        self.assertNotIn("/v1/audio/play", [path for _, path, *_ in self.asked])
+
+    def test_its_port(self):
+        for text in ("", "x", "80", "99999999"):
+            (self.data / "tts_port").write_text(text)
+            with mock.patch("http.client.HTTPConnection", side_effect=OSError) as line, self.assertRaises(OSError):
+                self.app.state()
+            self.assertEqual(line.call_args[0], ("127.0.0.1", 8000))
+
+    def test_its_notes(self):
+        self.assertEqual(self.app.newest(), (0.0, ""))
+        notes = self.data / "voice_turns"
+        notes.mkdir()
+        old, new = hashlib.sha256(b"old").hexdigest(), hashlib.sha256(b"new").hexdigest()
+        for name, at in ((old, 100), (new, 200), ("x.tmp", 300), (new + "0", 400)):
+            (notes / name).write_text("x")
+            os.utime(notes / name, (at, at))
+        self.assertEqual((self.app.newest(), self.app.noted(new), self.app.noted("0" * 64)), ((200.0, new), True, False))
+        os.utime(notes / old, (500, 500))  # the same words once more
+        self.assertEqual(self.app.newest(), (500.0, old))
+
+
+@unittest.skipUnless(JQ, "no jq on this Mac")
+class VoiceScriptTests(unittest.TestCase):
+    """VOICE_SCRIPT with a conversation as Claude Code keeps it, and role.sh's part."""
+
+    setUp0, agent, role0, told0 = (RoleScriptTests.setUp, RoleScriptTests.agent, RoleScriptTests.role,
+                                   RoleScriptTests.told)
+    HC = ('#!/bin/sh\nif [ "$1" = label ]; then echo "$2 $3" >>"$HOME/labelled"; exit; fi\n'
+          '[ "$1 $2" = "get t7" ] && [ -f "$HOME/label" ] || exit 4\n/bin/cat "$HOME/label"\n')
+
+    def setUp(self):
+        self.setUp0()
+        self.talk = self.home / "talk.jsonl"
+        self.note = self.home / ".local/state/hcgui/voice/t7"
+
+    def labels(self, **labels):
+        (self.home / "label").write_text(json.dumps({"labels": labels}))
+
+    def told(self, event="UserPromptSubmit", source="", talk=None, session="s-1", prompt="Go"):
+        return self.told0(stdin=json.dumps({"hook_event_name": event, "source": source, "session_id": session, "prompt": prompt,
+                                            "cwd": str(self.project), "transcript_path": str(talk or self.talk)}))
+
+    def write(self, *entries):
+        with self.talk.open("a") as out:
+            for kind, content, more in entries:
+                out.write(json.dumps({"type": kind, "message": {"role": kind, "content": content}, **more}) + "\n")
+
+    def read(self, how, terminal="t7"):
+        args = hcgui.exec_args("mini", hcgui.VOICE_SCRIPT)
+        out = subprocess.run([*args[args.index("/bin/sh"):], "voice", terminal, how], capture_output=True, text=True, timeout=30,
+                             env={"PATH": "/usr/bin:/bin", "HOME": str(self.home)})
+        self.assertEqual(out.stderr, "")
+        return out.returncode, out.stdout
+
+    def test_the_hook_asks_only_for_a_dictated_prompt(self):
+        self.labels()
+        self.assertEqual((self.told(), self.note.exists()), ("", False))  # no voice: nothing written
+        self.labels(voice=str(int(time.time())))
+        out = self.told()
+        self.assertIn("starting with \U0001f50a", out)
+        self.assertEqual((self.home / "labelled").read_text(), "t7 voice=\n")
+        self.assertEqual(self.note.read_text(), f"{self.talk}\nasked\n")
+        self.assertIn("\U0001f50a", self.told("SessionStart", "compact"))  # in the middle of its turn
+        self.labels()
+        self.assertEqual((self.told(), self.note.read_text()), ("", f"{self.talk}\n\n"))  # typed
+        for old in (str(int(time.time()) - 700), str(int(time.time()) + 700), "x", "9" * 30, "1; ls", "0", "000", "-5"):
+            self.labels(voice=old)
+            self.assertEqual((self.told(), self.note.read_text()), ("", f"{self.talk}\n\n"), old)
+        self.assertEqual(self.told("SessionStart", "clear", talk="/x/new.jsonl"), "")
+        self.assertEqual(self.note.read_text(), "/x/new.jsonl\n\n")
+
+    def test_a_label_for_these_words_only(self):
+        """The label may come after its prompt: then the next one, typed, takes it off and is not answered aloud."""
+        said = "Fix the \u00fc in \u201cx\u201d,\n  then stop."
+        words = hashlib.sha256(said.encode()).hexdigest()
+        now = int(time.time())
+        for prompt, label, asked in ((said, f"{now}-{words}", True), (f"\n  {said} \n", f"{now}-{words}", True),
+                                     (said + " Now", f"{now}-{words}", False), ("", f"{now}-{words}", False),
+                                     (said, f"{now - 700}-{words}", False), (said, f"{now}-{words[:-1]}", False),
+                                     (said, f"{now}-x", False), (said, f"-{words}", False), ("typed", f"{now}-", True)):
+            self.labels(voice=label)
+            out = self.told(prompt=prompt)
+            self.assertEqual(("\U0001f50a" in out, self.note.read_text()),
+                             (asked, f"{self.talk}\n{'asked' if asked else ''}\n"), (prompt, label))
+        self.assertEqual((self.home / "labelled").read_text(), "t7 voice=\n" * 9)
+
+    def test_a_turn_nobody_sent_leaves_everything_as_it_is(self):
+        """Claude Code runs the hook too when it goes on by itself: a task in the background ended, a wake-up."""
+        for source in ("system", "loop_wakeup", "schedule_wakeup"):
+            self.labels(voice=str(int(time.time())))
+            self.assertEqual((self.told(source=source), (self.home / "labelled").exists()), ("", False))
+            self.assertEqual((self.note.read_text(), self.read("take")), ("\n\n", (4, "")))  # not "role.sh does not run"
+        self.assertIn("\U0001f50a", self.told(source="user"))
+        self.labels()
+        self.assertEqual((self.told(source="system"), self.note.read_text()), ("", f"{self.talk}\nasked\n"))
+        self.assertEqual((self.told(source="user"), self.note.read_text()), ("", f"{self.talk}\n\n"))
+
+    def test_with_a_role(self):
+        for voice in ("0", "000", "x"):
+            self.labels(voice=voice, role="Review it")
+            self.assertIn("The role: Review it", self.told(session="s" + voice))
+        self.labels(voice=str(int(time.time())), role="Review it")
+        out = self.told()
+        self.assertIn("\U0001f50a", out)
+        self.assertIn("The role: Review it", out)
+
+    def test_the_answer(self):
+        self.assertEqual(self.read("take"), (3, ""))
+        self.labels(voice=str(int(time.time())))
+        self.told()
+        self.assertEqual(self.read("take"), (5, ""))
+        self.write(("user", "first", {}), ("assistant", [{"type": "text", "text": "Old \u00fc."}], {}), ("user", "now", {}))
+        self.assertEqual(self.read("take"), (6, ""))  # not the one before
+        self.assertEqual(self.read("again"), (0, "Old \u00fc."))
+        self.write(("assistant", [{"type": "text", "text": "Let me look."}], {"message": {
+            "role": "assistant", "stop_reason": "tool_use", "content": [{"type": "text", "text": "Let me look."}]}}))
+        self.assertEqual((self.read("take"), self.read("again")), ((6, ""), (0, "Let me look.")))  # more is to come
+        self.write(("assistant", [{"type": "thinking", "thinking": "hm"}], {}), ("assistant", [{"type": "tool_use", "id": "1"}], {}),
+                   ("user", [{"type": "tool_result", "content": "ok"}], {}), ("assistant", [{"type": "text", "text": "By a helper."}],
+                                                                              {"isSidechain": True}),
+                   ("assistant", [{"type": "text", "text": "Done.\n\n\U0001f50a It works."}], {}), ("user", "a note", {"isMeta": True}))
+        with self.talk.open("a") as out:
+            out.write('{"type": "system"}\n[1]\n"x"\n{"type": "assistant", "mess')  # being written
+        self.assertEqual(self.read("look"), (0, ""))
+        with self.talk.open("a") as out:
+            out.write("\n")
+        self.write(("user", "<task-notification>", {"origin": {"kind": "task-notification"}}),
+                   ("assistant", [{"type": "text", "text": "Noted."}], {}))  # a turn of its own: the line is still the answer
+        self.assertEqual(self.read("take"), (0, "Done.\n\n\U0001f50a It works."))
+        self.assertEqual((self.read("take"), self.read("look")), ((4, ""), (4, "")))  # once
+        self.assertEqual(self.read("again"), (0, "Noted."))  # asked for by hand: what is on the screen
+
+    def test_a_prompt_sent_while_it_works(self):
+        """Claude Code keeps it as an "attachment"; the line of the answer before is none to it."""
+        def queued(kind):
+            return "attachment", "", {"attachment": {"type": "queued_command", "prompt": "x", "origin": {"kind": kind}}}
+
+        text = "Done.\n\U0001f50a The first."
+        for kind, before, after in ("human", (6, ""), "Seven."), ("task-notification", (0, text), text):
+            self.talk.write_text("")
+            self.write(("user", "a", {}), ("assistant", [{"type": "text", "text": text}], {}), queued(kind))
+            for more, found in ((), before), ((("assistant", [{"type": "text", "text": "Seven."}], {}),), (0, after)):
+                self.labels(voice=str(int(time.time())))
+                self.told()
+                self.write(*more)
+                self.assertEqual(self.read("take"), found, kind)
+            self.assertEqual(self.read("again"), (0, "Seven."))
+
+
+class VoiceListTests(unittest.TestCase):
+    """"Voice" in an agent's menu (owner, 26 Dec: "on right-click, on an agent, we can 'Select voice', from those available
+    in OW"): OpenWhisperer's voices, kept for the role or on the terminal, and heard at once."""
+
+    setUp0, key = ExtrasSidebarTests.setUp, ExtrasSidebarTests.key
+    MACHINES = ExtrasSidebarTests.MACHINES
+    AGENT = hcgui.Item("agent", "space:dev", "mini/t1")
+
+    def setUp(self):
+        self.setUp0()
+        self.app = FakeOpenWhisperer()
+        for patcher in (mock.patch.object(hcgui, "voice_app", lambda: True),
+                        mock.patch.object(hcgui, "OpenWhisperer", lambda: self.app)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        hcgui.write_atomic(self.win / "panes", PANES)
+        self.tm = FakeTmux().install(self)
+
+    def labels(self):
+        return [c for c in self.hc.calls if c[0] == "label"]
+
+    def open_list(self, item=AGENT):
+        self.side.open_menu(item)
+        self.side.run_entry(next(e for e in self.side.menu.entries if e.action == "speaker"), item)
+        self.side.draw()
+
+    def entries(self):
+        return [(e.label, e.key) for e in self.side.menu.entries]
+
+    def test_in_the_menu_of_claude_code(self):
+        self.side.open_menu(self.AGENT)
+        labels = [e.label for e in self.side.menu.entries]
+        self.assertEqual(labels[labels.index("Read aloud"):][:3], ["Read aloud", "Voice", "Voice on"])
+        self.side.open_menu(hcgui.Item("agent", "space:other", "mini/t4"))  # a shell
+        self.assertNotIn("Voice", [e.label for e in self.side.menu.entries])
+
+    def test_the_list_and_a_pick_for_one_terminal(self):
+        self.open_list()
+        self.assertEqual(self.side.menu.title, "voice of atlas")
+        self.assertEqual(self.entries(), [("OpenWhisperer's own", "now"), ("Heart female, US", ""), ("Vera  female, UK ↓", ""),
+                                          ("Alba  male", ""), ("Jane  female", "")])
+        self.assertLessEqual(hcgui.menu_width(hcgui.voice_entries(
+            [hcgui.Speaker("pocket:michael", "Michael", "female, UK", cached=False)], "")), 29)  # the sidebar's 30 columns
+        self.key("v")  # a letter goes to the name
+        self.assertEqual(self.side.menu.entries[self.side.menu.selected].label, "Vera  female, UK ↓")
+        self.key(10)
+        self.assertEqual(self.labels(), [("label", "mini/t1", "speaker=pocket:vera")])
+        self.assertEqual((self.app.said, self.app.spoke_as), (["This is Vera."], ["pocket:vera"]))  # heard at once
+        self.assertIsNone(self.side.menu)
+        self.assertEqual(self.side.notice.current(), "atlas speaks as Vera, downloaded first: heard late")
+        self.assertLessEqual(len("0product-owner speaks as Michael, downloaded first: heard late"), 3 * 28)  # three lines
+        self.assertFalse((self.state / hcgui.VOICES_FILE).exists())
+        self.open_list()
+        self.assertEqual([label for label, key in self.entries() if key], ["Vera  female, UK ↓"])
+        self.key(hcgui.curses.KEY_UP, hcgui.curses.KEY_UP, 10)
+        self.assertEqual(self.labels()[-1], ("label", "mini/t1", "speaker="))
+        self.assertEqual((self.app.said[-1], self.app.spoke_as[-1]), ("This is the voice chosen in OpenWhisperer.", ""))
+        self.assertEqual(self.side.notice.current(), "atlas speaks in the voice chosen in OpenWhisperer")
+
+    def test_it_opens_on_the_voice_in_use_and_drops_what_was_typed_meanwhile(self):
+        """Final review, 26 Dec: enter right after the list opened took the role's voice away, in every window; and four
+        letters typed while it was asked for went to the shown agent as a prompt."""
+        self.hc.infos["mini/t1"]["labels"]["role"] = "agent:0developer"
+        self.scr.typed = [ord(c) for c in "vera"] + [10]  # typed while hc and OpenWhisperer were asked
+        self.open_list()
+        self.assertEqual((self.scr.typed, self.side.menu.entries[self.side.menu.selected].label), ([], "Alba  male"))
+        self.key(10)
+        self.assertEqual((hcgui.read_role_voices(self.state), self.app.spoke_as), ({"0developer": "pocket:alba"}, ["pocket:alba"]))
+        self.app.listed = [hcgui.Speaker(f"pocket:v{i}", f"V{i:02}") for i in range(12)]  # longer than the sidebar is high
+        hcgui.write_role_voice("0developer", "pocket:v10", self.state)
+        self.scr.height = 14
+        self.open_list()
+        self.assertLess(len(self.side.menu.entries), 13)  # cut, and still on that voice, not on "More…"
+        self.assertEqual(self.side.menu.entries[self.side.menu.selected].label, "V10")
+        hcgui.write_role_voice("0developer", "pocket:gone", self.state)  # one OpenWhisperer no longer has: its own speaks
+        self.open_list()
+        self.assertEqual([label for label, key in self.entries() if key], ["OpenWhisperer's own"])
+        self.side.menu = None
+        self.scr.typed = [ord("n"), 10]  # the same while the roles are looked for
+        with mock.patch.object(hcgui, "ask_roles", lambda *a: ([], True, None, "")):
+            self.side.ask_role(self.AGENT)
+        self.assertEqual(self.scr.typed, [])
+
+    def test_a_second_enter_while_the_label_is_set(self):
+        """The list is gone while hc sets the label, and what is typed meanwhile is dropped: a second enter showed the
+        row that was below the list (final review, 26 Dec)."""
+        self.open_list()
+        self.key("v")
+        seen = []
+        run = hcgui.run_hc
+
+        def slow(*args, **more):
+            if args[0] == "label":
+                seen.append((self.side.menu, self.side.notice.current(), more.get("timeout")))
+                self.scr.typed = [10]  # enter, again
+            return run(*args, **more)
+
+        with mock.patch.object(hcgui, "run_hc", slow):
+            self.key(10)
+        self.assertEqual((seen, self.scr.typed), ([(None, "setting the voice…", 5.0)], []))
+
+    def test_a_pick_for_a_role_counts_for_every_agent_of_it(self):
+        for address in ("mini/t1", "mini/t2"):
+            self.hc.infos[address]["labels"]["role"] = "agent:0developer"
+        self.open_list()
+        self.assertEqual(self.side.menu.title, "voice of 0developer")
+        self.assertEqual([label for label, key in self.entries() if key], ["Alba  male"])  # the one it comes with
+        self.key("h", 10)
+        self.assertEqual((self.labels(), hcgui.read_role_voices(self.state)), ([], {"0developer": "pocket:heart"}))
+        self.assertEqual(self.side.notice.current(), "0developer speaks as Heart")
+        self.open_list(hcgui.Item("agent", "space:dev", "mini/t2"))
+        self.assertEqual([label for label, key in self.entries() if key], ["Heart female, US"])
+        self.key("o", 10)  # OpenWhisperer's own, for a role that comes with a voice
+        self.assertEqual(hcgui.read_role_voices(self.state), {"0developer": ""})
+        self.assertEqual(hcgui.voice_of("agent:0developer", "pocket:vera", self.state), "")
+        self.open_list()
+        self.assertEqual([label for label, key in self.entries() if key], ["OpenWhisperer's own"])
+
+    def test_the_role_when_the_list_opened_counts(self):
+        self.open_list()
+        self.hc.infos["mini/t1"]["labels"]["role"] = "agent:0developer"  # set meanwhile, in another window
+        self.key("a", 10)
+        self.assertEqual(self.labels(), [("label", "mini/t1", "speaker=pocket:alba")])  # as the title said: atlas
+
+    def test_openwhisperer_is_away_muted_or_somebody_else(self):
+        self.app.now = None
+        self.open_list()
+        self.assertEqual((self.side.menu, self.side.notice.current()), (None, hcgui.VOICE_AWAY))
+        self.app.now = {}
+        self.open_list()
+        self.app.now = {"muted": True}
+        self.key("a", 10)
+        self.assertEqual(self.labels(), [("label", "mini/t1", "speaker=pocket:alba")])  # kept all the same
+        self.assertEqual(self.side.notice.current(), "atlas speaks as Alba (OpenWhisperer is muted)")
+        self.open_list()
+        self.app.now = None  # it went while the list was open: nothing is sent to whoever has its port now
+        self.key("h", 10)
+        self.assertEqual((self.app.said, self.side.notice.current()), ([], f"atlas speaks as Heart ({hcgui.VOICE_AWAY})"))
+
+    def test_a_terminal_that_cannot_be_asked_or_labelled(self):
+        with mock.patch.object(hcgui, "run_hc", mock.Mock(side_effect=hc_error("machine_unreachable", "no answer"))):
+            self.open_list()
+        self.assertEqual((self.side.menu, self.side.notice.current()), (None, "voice: no answer"))
+        self.open_list()
+        with mock.patch.object(hcgui, "run_hc", mock.Mock(side_effect=hc_error("machine_unreachable", "no answer"))):
+            self.key("a", 10)
+        self.assertEqual((self.app.said, self.side.notice.current()), ([], "voice: no answer"))  # not kept, so not heard
+
+
+class VoiceKeysTests(unittest.TestCase):
+    """l and p, their sign and their menu entries: only with OpenWhisperer on this Mac."""
+
+    setUp0, key = ExtrasSidebarTests.setUp, ExtrasSidebarTests.key
+    MACHINES = ExtrasSidebarTests.MACHINES
+
+    def lines(self):
+        self.side.draw()
+        return ExtrasSidebarTests.lines(self)
+
+    def setUp(self):
+        self.setUp0()
+        self.there = True
+        patcher = mock.patch.object(hcgui, "voice_app", lambda: self.there)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def labels(self, item):
+        self.side.open_menu(item)
+        out = [e.label for e in self.side.menu.entries]
+        self.side.menu = None
+        return out
+
+    def test_without_openwhisperer_nothing_shows(self):
+        self.there = False
+        agent = hcgui.Item("agent", "space:dev", "mini/t5")
+        self.assertFalse({"Read aloud", "Voice", "Voice on", "Voice off"} & set(self.labels(agent)))
+        self.assertEqual(hcgui.help_lines(29, 60)[-1], " " + hcgui.DOT_NOTE)
+        self.key("l")
+        self.assertEqual((self.side.notice.text, hcgui.read_voice_on(self.state)), (hcgui.VOICE_NONE, False))
+        self.key("p")
+        self.assertEqual(self.side.notice.text, hcgui.VOICE_NONE)
+        self.assertNotIn("voice", "".join(self.lines()[-1:]))
+
+    def test_the_list_of_keys_ends_with_voice(self):
+        """Below the status dots, a few rows apart (owner, 26 Dec: "it is a feature")."""
+        voice = [" voice", " l       on/off", " p       read answer aloud", " link"]
+        rows = hcgui.help_rows(29, 60)
+        self.assertEqual([r.text for r in rows[-8:]], [" " + hcgui.DOT_NOTE, "", "", ""] + voice)
+        self.assertEqual([r.dim for r in rows[-4:]], [True, False, False, False])
+        # its last line is a link (owner, 26 Dec: "the 'link' at the bottom of the voice section in (i)"), and
+        # nothing but that word ("link should be only the word link, underlined")
+        self.assertEqual([r.link for r in rows[-4:]], ["", "", "", "https://github.com/PerIPan/OpenWhisperer"])
+        self.assertFalse(any(r.link for r in rows[:-1]))
+        self.assertFalse({"l", "p"} & {key for key, _ in hcgui.help_entries()})  # not among the keys above
+        full = len(rows)
+        for height, gap in ((full, 3), (full - 1, 2), (full - 2, 1)):  # a short pane: the gap gives way first
+            lines = hcgui.help_lines(29, height)
+            self.assertEqual((len(lines), lines[-4 - gap:]), (height, [""] * gap + voice))
+        cut = hcgui.help_lines(29, full - 3)
+        self.assertEqual((len(cut), cut[-3:]), (full - 3, [" voice", " l       on/off", " …"]))
+
+    def test_a_click_on_the_link_opens_openwhisperers_page(self):
+        """Only a left press on the word itself: " link" is at columns 1 to 4 of its line."""
+        self.scr.height = 60  # room for the whole list
+        page = ["/usr/bin/open", "https://github.com/PerIPan/OpenWhisperer"]
+
+        def link_line() -> int:
+            return next(i for i, line in enumerate(self.lines()) if line.strip() == "link")
+
+        for x, up, button, opened in ((1, 0, 1, True), (4, 0, 1, True), (3, 0, 3, False), (0, 0, 1, False),
+                                      (5, 0, 1, False), (20, 0, 1, False), (3, 1, 1, False)):
+            self.key("i")
+            y = link_line() - up
+            self.side.mouse_quiet = 0.0
+            with mock.patch.object(hcgui.subprocess, "Popen") as popen, pressed(x, y, button), \
+                    mock.patch.object(hcgui, "browser_enabled", lambda: True):
+                self.side.on_key(hcgui.curses.KEY_MOUSE)
+            self.assertEqual([c[0][0] for c in popen.call_args_list], [page] if opened else [], (x, up, button))
+            self.assertFalse(self.side.help)  # any press closes the list, as before
+        for x, said in ((3, "github.com/PerIPan/OpenWhisperer"), (9, "")):  # no browser: where to go is said
+            self.side.notice.text = ""
+            self.key("i")
+            y = link_line()
+            self.side.mouse_quiet = 0.0
+            with mock.patch.object(hcgui, "browser_enabled", lambda: False), pressed(x, y, 1):
+                self.side.on_key(hcgui.curses.KEY_MOUSE)
+            self.assertEqual(self.side.notice.text, said)
+        self.side.notice.text = ""
+        self.key("i")
+        y = link_line()
+        self.side.mouse_quiet = 0.0
+        with mock.patch.object(hcgui.subprocess, "Popen", side_effect=OSError("no open")), pressed(3, y, 1), \
+                mock.patch.object(hcgui, "browser_enabled", lambda: True):
+            self.side.on_key(hcgui.curses.KEY_MOUSE)
+        self.assertEqual(self.side.notice.text, "github.com/PerIPan/OpenWhisperer")  # `open` could not start: the same
+
+    def test_only_the_word_is_underlined(self):
+        self.scr.height = 60
+        self.key("i")
+        y = next(i for i, line in enumerate(self.lines()) if line.strip() == "link")
+        under = sorted(at for at, (_, attr) in self.scr.cells.items() if attr & hcgui.curses.A_UNDERLINE)
+        self.assertEqual(under, [(y, 1), (y, 2), (y, 3), (y, 4)])  # nothing else in the list, not the space before it
+        self.assertEqual("".join(self.scr.cells[at][0] for at in under), "link")
+
+    def test_the_switch_and_its_sign(self):
+        self.assertFalse(hcgui.read_voice_on(self.state))  # a new installation
+        self.key("l")
+        self.assertTrue(hcgui.read_voice_on(self.state))
+        self.assertRegex(self.lines()[-1], r"fold +voice \(i\)$")
+        hcgui.write_atomic(self.win / "voice", "speaking\n")
+        self.assertRegex(self.lines()[-1], r"fold +speaking \(i\)$")
+        for at in (0, 7):  # its first and its last letter; the arrow before it folds
+            hcgui.write_voice_on(True, self.state)
+            y, x = len(self.lines()) - 1, self.lines()[-1].index("speaking")
+            self.side.mouse_quiet = 0.0
+            for _ in range(2):  # a double click switches once
+                self.side.handle_key(hcgui.curses.KEY_MOUSE, (x + at, y, 1))
+            self.assertEqual((hcgui.read_voice_on(self.state), self.side.mode), (False, "open"))
+            self.assertRegex(self.lines()[-1], r"fold +\(i\)$")
+
+    def test_the_menus(self):
+        agent = hcgui.Item("agent", "space:dev", "mini/t5")
+        self.assertEqual([e for e in self.labels(agent) if e in ("Read aloud", "Voice on")], ["Read aloud", "Voice on"])
+        hcgui.write_voice_on(True, self.state)
+        self.assertIn("Voice off", self.labels(agent))
+        self.assertNotIn("Read aloud", self.labels(hcgui.Item("group", "space:dev", "")))
+        self.side.run_entry(hcgui.SAY_ENTRY, agent)
+        self.assertEqual(hcgui.read_text(self.win / "voice.say"), "mini/t5")
+        self.assertIn("Read aloud", [e.label for e in hcgui.tab_menu_entries("space", aloud=True)])
+        with mock.patch.object(hcgui, "ACCOUNT_MARKS", {}):
+            self.assertLessEqual(max(map(len, hcgui.help_lines(60, 60))), 29)
+        readme = (ROOT / "README.md").read_text()
+        for text in ("| l, a click on its sign | Voice on or off", "| p | Read the shown agent's last answer aloud"):
+            self.assertIn(text, readme)
 
 
 class TypedTests(unittest.TestCase):
@@ -12308,6 +15217,7 @@ class RightPaneTests(unittest.TestCase):
         head = hcgui.RightHead.__new__(hcgui.RightHead)
         head.s = mock.Mock()
         head.s.size.return_value = (height, width)
+        head.s.scr.getch.return_value = -1  # nothing typed ahead
         head.folder, head.win = self.win / hcgui.RIGHT_DIR, self.win
         head.text, head.close_x, head.prompt, head.asked_at, head.cut = "t2", width - 3, None, 0.0, False
         hcgui.show("mini/t2", head.folder)

@@ -11,7 +11,7 @@ Everything below is for the agent. README.md, "5-hour usage", has the background
 - One line per Claude subscription at the bottom of the sidebar: `personal¹  42%`, the share of its 5-hour window used.
 - With two or more subscriptions, a mark (`¹`, `²`) after the name of each agent, and the subscription's name below the
   tabs.
-- An orange dot and `at limit` for an agent that is stopped until its subscription's limit resets.
+- A cyan dot and `at limit` for the agents of a used-up subscription, until its limit resets.
 
 After each answer, Claude Code hands its status line command these numbers. `usage.sh` is such a command: it saves them
 to `~/.local/state/hcgui/usage/<name>.json` and prints nothing. It reads no login and no token and connects to nothing.
@@ -126,7 +126,8 @@ Tell the person:
 
 - Send one message in a session of each subscription. The line shows within 10 minutes, or at once with `r` in the
   sidebar. After a change of `HCGUI_MARKS`: close every hcGUI window and start the app again.
-- `u` hides the lines and shows them again. While they are hidden, nothing is read, and `at limit` does not show.
+- `u` hides the lines and shows them again. While they are hidden, the usage is not read, and
+  only an agent that says itself that its limit is reached shows `at limit`.
 - A right click on a line renames it. That name is hcGUI's own; the files and the marks keep the name of step 3.
 - The number is the last one a session on the home machine got. Use on claude.ai or on the phone shows with the next
   answer there.
