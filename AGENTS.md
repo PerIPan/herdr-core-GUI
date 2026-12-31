@@ -57,8 +57,8 @@ Only when the person wants them (README: Role assignment), on each machine and a
 ### Voice (optional)
 
 Only when the person wants it (README: Voice). It needs OpenWhisperer 2.2.0 or newer on the Mac hcGUI runs on: the
-person installs that themselves, from its own README. The hooks are the two above; no others. On another machine
-OpenWhisperer's own hook is not needed.
+person installs that themselves, from its own README. For Claude Code the hooks are the two above; no others. On another
+machine OpenWhisperer's own hook is not needed.
 
 - Set up already for roles: only bring `role.sh` up to date on each machine (`git -C ~/.local/share/hcgui pull`).
 - An agent on the Mac hcGUI runs on that is connected in OpenWhisperer (Settings, Agents) is read aloud by OpenWhisperer, not
@@ -66,6 +66,22 @@ OpenWhisperer's own hook is not needed.
   hcGUI, and the two hooks are then needed on that Mac too.
 - Check: with voice on, one dictated prompt in a Claude Code terminal. `hc get <terminal>` shows a label `voice` until the
   prompt is sent; its answer ends with a line that starts with 🔊.
+- Pi: only when the person wants Pi to answer aloud, on each machine and account where it runs. `~/.local/share/hcgui`
+  is there (the clone, or `git pull` in it); then the one link of the README (Voice, Setup, step 3). No hook, no `jq`,
+  no setting in Pi. Tried with Pi 1.12.0 only (`pi --version`); a Pi before 1.1.0 reports no status to herdr-core
+  and is not answered aloud: tell the person.
+- Pi's folder is `~/.pi/agent`, unless `PI_CODING_AGENT_DIR` names another (in the shell, or an `export` line of
+  `~/.zshrc`): the link then goes into that folder's `extensions`.
+- A file or link `hcgui-voice.ts` already in that folder `extensions` stays as it is: tell the person. So does every
+  other file there. A folder `extensions` that holds an `index.ts`, an `index.js`, or a `package.json` whose
+  `pi.extensions` names a file that is there, loads only that, and the link beside it does nothing: tell the person,
+  change neither.
+- An extension Pi cannot load keeps Pi from starting. After the link, ask the person to start Pi once, or to type
+  `/reload` in one that runs. If Pi does not start: `pi -ne` starts it without extensions; take the link away and
+  tell the person what Pi said.
+- Check for Pi: `hc get <terminal>` of a Pi that answered shows `"app": "pi"` in `status`. With voice on, one dictated
+  prompt there: the label `voice` is gone once it is sent, and `~/.local/state/hcgui/voice/<terminal>.pi` exists on
+  that machine.
 
 ## 4. Never
 

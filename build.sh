@@ -220,7 +220,7 @@ if [ -z "$home" ]; then
     echo "  usage:  off (optional): a statusLine per Claude config folder, README: 5-hour usage"
   fi
   command -v jq >/dev/null 2>&1 || [ -x /usr/bin/jq ] || [ -x /opt/homebrew/bin/jq ] ||
-    echo "  jq:     not found; the usage lines, role assignment and voice need it"
+    echo "  jq:     not found; the usage lines, role assignment and voice with Claude Code need it"
 else
   echo "  usage:  optional, set up on $home: README: 5-hour usage"
 fi
@@ -230,6 +230,27 @@ if grep -qs "hcgui/role.sh" "$HOME/.claude/settings.json" "$HOME"/.claude-*/sett
   echo "  roles:  on for this Mac's agents (role.sh is a Claude Code hook)"
 else
   echo "  roles:  off for this Mac's agents (optional): two Claude Code hooks, README: Role assignment"
+fi
+# Pi on this Mac: is hcGUI's extension in its extensions folder, for voice? Each other machine with a Pi has its own
+# link. Pi's folder is ~/.pi/agent unless PI_CODING_AGENT_DIR names another. An index.ts, index.js or package.json
+# in the extensions folder itself makes Pi load only what that names
+pi_dir=$(setting PI_CODING_AGENT_DIR)
+case $pi_dir in  # as ~/.zshrc has it, not as a shell reads it
+'~/'*) pi_dir=$HOME/${pi_dir#'~/'} ;;
+'$HOME/'*) pi_dir=$HOME/${pi_dir#'$HOME/'} ;;
+'${HOME}/'*) pi_dir=$HOME/${pi_dir#'${HOME}/'} ;;
+esac
+pi_dir=${pi_dir:-$HOME/.pi/agent}
+if [ -d "$pi_dir" ]; then
+  if [ ! -e "$pi_dir/extensions/hcgui-voice.ts" ]; then
+    echo "  pi:     voice off for this Mac's Pi (optional): one link, README: Voice"
+  elif [ -e "$pi_dir/extensions/index.ts" ] || [ -e "$pi_dir/extensions/index.js" ] ||
+    [ -e "$pi_dir/extensions/package.json" ]; then
+    echo "  pi:     hcgui-voice.ts is in the extensions of this Mac's Pi, beside an index.ts, index.js or package.json:"
+    echo "          Pi may load only what that names (AGENTS.md: Voice)"
+  else
+    echo "  pi:     voice on for this Mac's Pi (hcgui-voice.ts is in its extensions)"
+  fi
 fi
 [ -n "$(setting HCGUI_MARKS)" ] ||
   echo "  marks:  none; only for two or more subscriptions: export HCGUI_MARKS=\"name=¹,other=²\" in ~/.zshrc"

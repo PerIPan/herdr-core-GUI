@@ -48,9 +48,9 @@ rights asked. Machines and agents in the images are made up.
   (`.claude/agents`) of its project and of its account, or written in one's own words. The agent gets it with its next prompt
   and again after `/clear` and compaction; nothing is typed into its terminal. Shown below the tabs. Needs the
   [setup below](#role-assignment). Four roles for a small team come with it: tech lead, architect, product owner, developer.
-- **Voice.** With [OpenWhisperer](https://github.com/PerIPan/OpenWhisperer) on this Mac: a dictated prompt is answered aloud, in one
-  or two sentences; a typed one never. Spoken when the agent finishes, also behind another tab: then with who speaks
-  first. Off until switched on (`l`).
+- **Voice.** With [OpenWhisperer](https://github.com/PerIPan/OpenWhisperer) on this Mac: a prompt dictated to Claude Code
+  or Pi is answered aloud, in one or two sentences; a typed one never. Spoken when the agent finishes, also behind
+  another tab: then with who speaks first. Off until switched on (`l`).
   Needs the [setup below](#voice).
 - **Menus.** A right click on a sidebar row opens its menu; a right click on another row opens that row's menu at
   once. A right click on a tab, or in the shown terminal, opens its menu at the pointer: New terminal, Split right,
@@ -123,7 +123,8 @@ show a status only when they report one.
 | herdr-core | `hc` at `~/.local/bin/hc`, machines added with `hc machine add`. Tested with 0.1.22 |
 | Python | `python3` 3.9 or newer with `curses`; the Xcode Command Line Tools' one is enough |
 | git | `xcode-select --install` |
-| jq | Only for the 5-hour usage (on the home machine), role assignment and voice (on each machine whose agents get roles or answer aloud). Part of recent macOS versions |
+| jq | Only for the 5-hour usage (on the home machine), role assignment and voice with Claude Code (on each machine whose agents get roles or answer aloud). Voice with Pi needs none. Part of recent macOS versions |
+| Pi | Only for voice with Pi. Tried with 1.12.0 only. A Pi before 1.1.0 reports no status to herdr-core and is not answered aloud |
 
 ## Install
 
@@ -148,7 +149,8 @@ Another machine that holds the files for the 5-hour usage, role assignment or vo
 `git -C ~/.local/share/hcgui pull` there.
 
 Remove: take the hooks and the status line of hcGUI out of Claude Code's `settings.json` first, if they were set up,
-then:
+and its extension out of Pi (`rm ~/.pi/agent/extensions/hcgui-voice.ts`, or the same file in the folder
+`PI_CODING_AGENT_DIR` names), then:
 
 ```sh
 rm -rf /Applications/hcGUI.app ~/Applications/hcGUI.app ~/.local/share/hcgui ~/.local/state/hcgui
@@ -302,11 +304,12 @@ OpenWhisperer was started once on this Mac there is no sign, menu entry or key o
   `speaking`, `muted` (in OpenWhisperer) or `no voice` (OpenWhisperer does not run, or is too old). A click on that word
   switches voice off.
 - **`p` reads the shown agent's last answer aloud**, also with voice off. In the menu of an agent or a tab: Read aloud. It
-  works once a prompt was dictated there with voice on.
+  works once a prompt was dictated there with voice on. Only Claude Code and Pi have an answer to read: with another
+  program in the tab, or only the shell, hcGUI says so.
 - **A voice for each agent.** In an agent's menu: Voice. The list is OpenWhisperer's English voices, read each time it
   opens, with the cursor on the one in use. A letter goes to a name, and a pick is heard at once in that voice. For an agent whose role is an agent file the pick counts for
   the role: every agent of that role speaks so, kept on this Mac. For any other agent it is kept with its terminal and ends
-  with it. The four roles that come with hcGUI start as: tech lead Heart, architect Vera, product owner Jane, developer
+  with it. Pi has no role: a pick for a Pi is its terminal's. The four roles that come with hcGUI start as: tech lead Heart, architect Vera, product owner Jane, developer
   Alba. `OpenWhisperer's own` is the voice chosen in OpenWhisperer; it also speaks for an agent without a choice. `↓` after
   a voice: not on this Mac yet. OpenWhisperer downloads it when it is first used, so its first line comes late.
 
@@ -314,9 +317,20 @@ Setup:
 
 1. OpenWhisperer 2.2.0 or newer on this Mac. The voice that speaks is the one chosen there, unless an agent has its own
    (Voice in its menu).
-2. The two hooks of [role assignment](#role-assignment), steps 1 and 2, on each machine and account whose agents should
-   answer aloud. Set up already: `git -C ~/.local/share/hcgui pull` there. Roles and voice do not need each other.
-3. `l` in the sidebar.
+2. Claude Code: the two hooks of [role assignment](#role-assignment), steps 1 and 2, on each machine and account whose
+   agents should answer aloud. Set up already: `git -C ~/.local/share/hcgui pull` there. Roles and voice do not need
+   each other.
+3. Pi: hcGUI's extension, on each machine and account whose Pi should answer aloud. The files as in
+   [role assignment](#role-assignment), step 1 (`jq` is not needed), then one link:
+
+   ```sh
+   mkdir -p ~/.pi/agent/extensions && ln -s ~/.local/share/hcgui/pi/hcgui-voice.ts ~/.pi/agent/extensions/
+   ```
+
+   Where `PI_CODING_AGENT_DIR` names another folder for Pi, the link goes into that folder's `extensions`. A Pi
+   that runs already loads it with `/reload`, or at its next start. Nothing else is set in Pi: it reports its
+   status to herdr-core by itself.
+4. `l` in the sidebar.
 
 Check: with voice on, OpenWhisperer 2.2.1 or newer shows hcGUI as Connected in its settings, under Agents, Integrations.
 
@@ -324,16 +338,38 @@ How: for each dictation OpenWhisperer leaves a file on this Mac, named after the
 names the app the words go to. hcGUI watches that folder: a new file wakes it at once. Until OpenWhisperer has made
 the folder, hcGUI looks for it 20 times a second. When a file appears, the app is Ghostty and this window is in front,
 hcGUI gives the shown
-Claude Code terminal the label `voice`. The next prompt there takes it off, and `role.sh` asks the agent for that line. When
+terminal, when Claude Code or Pi runs in it, the label `voice`. The next prompt there takes it off, and the agent is
+asked for that line: Claude Code by `role.sh`, Pi by hcGUI's extension. When
 OpenWhisperer presses enter itself (Auto-Submit, hands-free), the label holds the fingerprint, and only a prompt of exactly
 these words counts. The same when this window got the keyboard only while the words were typed, when the label took
 more than a second to arrive (0.3 seconds while the agent works), or when the agent started to work after the
 words: enter may have come first. Once the turn has ended,
-hcGUI reads the answer through `hc exec` from the file Claude Code keeps the conversation in, and hands the line to
-OpenWhisperer, with the name of who speaks in a field of its own (`from`): OpenWhisperer 2.2.0 and 2.2.1 read only
-the line and the voice. Every call names hcGUI as its sender. Paths, links
+hcGUI reads the answer through `hc exec`, Claude Code's from the file Claude Code keeps the conversation in, Pi's from
+the file the extension leaves (below), and hands the line to
+OpenWhisperer, with the name of who speaks in a field of its own (`from`): OpenWhisperer 2.3.0 shows it under its
+wave while the line is spoken ("atlas speaks"), 2.2.0 and 2.2.1 read only the line and the voice. Every call names hcGUI as its sender. Paths, links
 and commits are named instead of read out ("the file", "the link"); Markdown's marks and some symbols (`|`, `<`,
 `>`, `#` and others) are left out, in a command too.
+
+The extension for Pi (`pi/hcgui-voice.ts`) runs inside Pi, on the machine Pi runs on. With each prompt sent in Pi's
+own window it asks `hc` for its terminal's label and takes the label off; the prompt waits for `hc`, at most 2 seconds
+a call. No other program is called, no connection opened, nothing spoken. The request for the line goes to the
+model with that prompt only: not shown in Pi, not kept in its session. Once a prompt was dictated into a terminal,
+that terminal's last answer (its last 20,000 characters) is kept in `~/.local/state/hcgui/voice` there, in a file
+only its user can read; files not changed for 30 days are removed there when a prompt is dictated. When Pi starts
+in that terminal again, and with `/new` or `/resume`, the file gets the last answer of the session that is there
+then, none for a new one. Outside a herdr-core terminal, and in Pi's print, JSON and RPC modes, the extension does
+nothing: a Pi another agent starts that way has that agent's terminal, and leaves its label and its kept answer alone.
+
+Only the person's own prompts count. A message another agent sends with `hc send`, herdr-core's own note about a
+program that ended, and what another extension sends are none: the label waits for the person's prompt. Of several
+prompts Pi holds while it works, the dictated one is asked for the line, whichever Pi takes first. Once the dictated
+prompt has its answer, what Pi answers after it in the same run (such a message, or a prompt typed before the
+dictated one) is not read aloud in its place; when that later part fails, an answer that has its line is still
+read aloud. A message
+that comes before the dictated prompt has its answer shares the run: the run's last answer is read aloud. A prompt
+typed after a dictated one leaves the answer unspoken: the last prompt the person sent counts. With `notes = false`
+in herdr-core's settings another agent's message has no sign of its sender, and counts as the person's.
 
 ## Keys
 
@@ -361,8 +397,8 @@ the underlined word `link`; a click on it opens OpenWhisperer's page on GitHub i
 | r | Refresh now |
 
 Tab bar: left/right or h/l between tabs, enter or down to the terminal, `a` the shown terminal's menu, `f` its
-files, `i` or `?` for its keys. While the sidebar is hidden, `c`, `o` or a click on `› open sidebar`, the window's last
-line, brings it back. A tab dragged left or
+files, `i` or `?` for its keys. While the sidebar is hidden, `c`, `o` or a click on `›`, the tab bar's top left
+corner, brings it back. A tab dragged left or
 right keeps its new place, in every window, per space or server; the agents list follows. "Sort by name" in a tab's
 menu goes back to the names' order. The line below the tabs
 shows the space, the herdr-core id, the subscription and the key hints for a few seconds each time a terminal is
@@ -454,12 +490,32 @@ folder's name.
   machine shows with the next answer there. claude.ai subscriptions only, not API keys. Tried with Claude Code
   2.1.331, two subscriptions, one Mac mini.
 - Dictated words while the sidebar or the tab bar has the keyboard go to the shown terminal, not to hcGUI's keys: 4
-  characters or more that arrive at once. A shorter word, such as "OK", still counts as keys. An agent that waits for an
+  characters or more that arrive at once, or fewer that OpenWhisperer noted as a dictation in the 3 seconds before
+  ("No.", "OK"). From another dictation program a shorter word still counts as keys. An agent that waits for an
   answer gets none of it. Not tried with a dictation program yet.
-- Voice: Claude Code only, and the line is asked for in English only. Tried with a real Claude Code 2.1.358 and a stand-in for
+- Voice: Claude Code and Pi only, and the line is asked for in English only. Tried with a real Claude Code 2.1.358 and a stand-in for
   OpenWhisperer; with OpenWhisperer 2.2.0 itself the calls, and a dictation from microphone to spoken answer in the shown
   tab. Not tried with it yet: an answer behind another tab, several agents, two windows, the watched folder, the
-  name of who speaks, as a sentence of its own and in its field, and hcGUI shown as Connected in OpenWhisperer 2.2.1. A
+  name of who speaks, as a sentence of its own and in its field (shown by OpenWhisperer 2.3.0), and hcGUI shown as
+  Connected in OpenWhisperer 2.2.1. Nothing tried with OpenWhisperer 2.3.0.
+  Pi: tried with Pi 1.12.0 and Pi's own scripted stand-in for a model, the extension set up by its link. In a
+  herdr-core terminal on the Mac hcGUI's code ran on, with a stand-in for OpenWhisperer: a dictated prompt, a typed
+  one, `p`, a message from another agent before a dictated prompt and while Pi answered one (also one Pi's answer
+  to failed), a typed prompt kept for
+  the end of the run (alt+enter) with a dictated one after it, and Pi's editor for a prompt (ctrl+g) while Pi worked:
+  closed before the run ended, closed after it, and with dictated words still in Pi's field. With a stand-in for hc
+  too: a prompt dictated while Pi works, alone and after a typed one that waits, a run stopped with escape,
+  `/reload`, Pi started again with and without `--continue`. Not tried with Pi yet: a real model, a dictation from
+  microphone to spoken answer, an answer behind another tab, a question Pi asks, a voice chosen for a Pi, `/new` and
+  `/resume`, a Pi on another machine than hcGUI's, and a Pi on this Mac that OpenWhisperer's own extension reads
+  too. A Pi run stopped with escape before the dictated prompt has its answer is not spoken; escape while Pi waits
+  to try a failed request again is told as an error. A dictated prompt Pi gave back from its queue (escape, alt+up)
+  and that is sent again counts as typed. An answer that ends while Pi's editor for a prompt is
+  open is spoken when the editor is closed. Not spoken, and read by `p`: the answer of a run during which that
+  editor was open for more than 10 minutes, and of a Pi put in the background with ctrl+z while it worked. A Pi that
+  reports no status to herdr-core (inside tmux or screen, with `PI_PROGRAM_STATUS=0`, or before Pi 1.1.0) is not
+  answered aloud. An extension Pi cannot load keeps Pi from starting (`pi -ne` starts
+  it without extensions); a link whose file is gone is skipped. A
   dictated prompt not sent within 10 minutes counts as typed. Dictated
   words deleted again still count: the next prompt within 10 minutes is answered aloud. With Auto-Submit or hands-free the
   prompt can be faster than its label: its answer stays silent then, and the tab bar says so. When the label took more than a
@@ -469,8 +525,8 @@ folder's name.
   says so). Dictated with App Focus, only
   Ghostty as the chosen app counts. An agent on this Mac that is connected in OpenWhisperer (Settings, Agents) is read aloud
   by OpenWhisperer, not by hcGUI: typed prompts too if set so there. Disconnect there leaves it
-  to hcGUI. With hcGUI's two hooks on this Mac too, a dictated prompt changed before it is sent is read aloud by
-  hcGUI, and by both when OpenWhisperer is set to speak every answer. Typed or dictated while the terminal is
+  to hcGUI. With hcGUI's two hooks on this Mac too (for Pi: its extension), a dictated prompt changed before it is sent is
+  read aloud by hcGUI, and by both when OpenWhisperer is set to speak every answer. Typed or dictated while the terminal is
   scrolled back, words are lost, a short text as a whole: only `q`, esc or a space that reaches the end ends the
   scrolling. An
   answer that ends while a dictation is recorded is spoken after it, unless the dictation went to the same agent or the
@@ -529,8 +585,10 @@ folder's name.
 /usr/bin/python3 -m unittest discover -s tests
 ```
 
-Standard library only, under two minutes. The real `hc`, Ghostty and OpenWhisperer are never called; seven tests start the real tmux
-and are skipped without it.
+Standard library only, about three minutes. The real `hc`, Ghostty and OpenWhisperer are never called; seven tests
+start the real tmux and are skipped without it. Nine start the real Pi (1.12 or newer), with its scripted stand-in
+for a model, in a folder of the test and without the network; they are skipped without it. The tests of the
+extension for Pi run `node` (22.18 or newer) and are skipped without it.
 
 ## Licence
 

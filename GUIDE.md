@@ -12,7 +12,7 @@ The things one would not find by looking. Every key and setting: [README.md](REA
 - **The sidebar's keys work while it has the keyboard:** click a heading, such as `spaces`. A click on a row shows that
   terminal and gives the keyboard to it. `i`, or a click on `(i)` at the bottom, lists the keys.
 - **Speak, and it speaks back; type, and it stays silent.** With OpenWhisperer on this Mac, the setup in README (Voice) and voice on (`l`): the answer to a
-  dictated prompt is read aloud when the agent finishes, also behind another tab: then with who speaks first, its own
+  prompt dictated to Claude Code or Pi is read aloud when the agent finishes, also behind another tab: then with who speaks first, its own
   name or its space's. `p` reads the last answer again. Voice in an agent's menu
   picks who speaks: one voice for each role, or for one agent.
 - **Closing a window ends nothing.** Terminals and agents run on in herdr-core; the next window shows them again. Only End
@@ -30,8 +30,7 @@ The things one would not find by looking. Every key and setting: [README.md](REA
 - Four sections can be hidden, and come back by the same key: `v` servers, `g` agents, `w` dev servers, `u` usage lines.
   A hidden section's Show is also in every right-click menu.
 - `z` gives the whole window to the terminal. The line on top, `‹ back`, ends it with a click.
-- `c` folds the sidebar to a strip of dots, a second `c` hides it. `› open sidebar` on the last line of the window, or `›`
-  in the tab bar, brings it back.
+- `c` folds the sidebar to a strip of dots, a second `c` hides it. `›` in the tab bar brings it back.
 - Two windows show two terminals side by side. Names, order and hidden sections are the same in both.
 
 ## What the colours do not say

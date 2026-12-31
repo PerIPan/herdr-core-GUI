@@ -2227,7 +2227,7 @@ class SidebarLogicTests(unittest.TestCase):
         self.assertEqual(hcgui.read_text(self.win / "sidebar.pid"), "1")
 
     def test_a_sidebar_brought_back_drops_presses_at_first(self):
-        """Its "‹ fold" is where "› open sidebar" was: a slow double click there folded it again at once (review, 26 Dec)."""
+        """The second press of a slow double click on "›" lands on the new sidebar: it acts on nothing there."""
         with mock.patch.dict(os.environ, {hcgui.BACK_ENV: "1"}):
             side = hcgui.Sidebar(FakeScr(24, 30), self.state, self.win)
         side.refresh_once()
@@ -2244,8 +2244,8 @@ class SidebarLogicTests(unittest.TestCase):
         self.assertEqual((side.mode, self.side.mouse_quiet), ("strip", 0.0))  # one started with the window: none dropped
 
     def test_the_keyboard_goes_back_after_a_double_click_brought_it(self):
-        """The second press of a double click on "› open sidebar" can come before the new sidebar reads the mouse: tmux
-        still gives its pane the keyboard, and n typed next started a shell (final review, 26 Dec)."""
+        """The second press of a double click on "›" can come before the new sidebar reads the mouse: tmux still gives
+        its pane the keyboard, and n typed next started a shell (final review, 26 Dec)."""
         hcgui.write_atomic(self.win / "panes", PANES)
         tm = FakeTmux().install(self)
         self.side.give_back()
@@ -2550,32 +2550,18 @@ class TabBarLogicTests(unittest.TestCase):
         self.bar.check_opening(start + 4)
         self.assertIsNone(self.bar.opening)
 
-    def test_the_line_at_the_bottom_while_it_is_hidden(self):
-        """Owner, 26 Dec: "maybe we need one at the bottom also, where about fold is"."""
+    def test_no_line_of_tmux_while_it_is_hidden(self):
+        """The window's last line, "› open sidebar", is gone: the terminal keeps that row."""
         hcgui.write_atomic(self.win / "panes", "tabs=%2\nview=%0\n")
         tm = FakeTmux().install(self)
-        lines = lambda: [c[3] for c in tm.calls if c[:3] == ("set", "-g", "@hcgui_hidden")]  # noqa: E731
-        with mock.patch.object(hcgui.TabBar, "start_engine"), mock.patch.object(hcgui, "sidebar_alive", lambda win: self.alive):
-            for self.alive, state, told in ((True, "open", []), (False, "hidden", ["1"]), (False, "hidden", ["1"]),
-                                            (True, "open", ["1", ""])):
-                hcgui.write_sidebar_state(state, self.state)
-                self.bar.watch_sidebar(1.0)
-                self.assertEqual(lines(), told)
-            for self.alive, opened in (True, 0), (False, 1):  # a click there; one that comes late does nothing
-                hcgui.write_sidebar_state("open" if self.alive else "hidden", self.state)
-                self.bar.watch_sidebar(1.0)
-                hcgui.append_ask("sidebar", self.win)
-                self.bar.check_ask(self.snap, "t1")
-                self.assertEqual(len([c for c in tm.calls if c[0] == "split-window"]), opened)
-            # The line goes before the pane is made: a sidebar that started a row short stayed drawn wrong (review, 26 Dec).
-            order = [c[3] if c[0] == "set" else c[0] for c in tm.calls
-                     if c[0] == "split-window" or c[:3] == ("set", "-g", "@hcgui_hidden")]
-            self.assertEqual(order[-3:], ["1", "", "split-window"])
-            self.bar.watch_sidebar(1.0 + hcgui.ENGINE_GRACE + 1)  # no sidebar yet: not back while it starts
-            self.assertEqual((self.bar.alone, lines()[-1]), (True, ""))
-            self.bar.check_opening(self.bar.opening + hcgui.OPEN_TIMEOUT)  # it never ran
-            self.bar.watch_sidebar(1.0 + hcgui.ENGINE_GRACE + 2)
-            self.assertEqual(lines()[-1], "1")
+        with mock.patch.object(hcgui.TabBar, "start_engine"), \
+             mock.patch.object(hcgui, "sidebar_alive", lambda win: False):
+            hcgui.write_sidebar_state("hidden", self.state)
+            self.bar.watch_sidebar(1.0)
+            self.assertTrue(self.bar.alone)
+            hcgui.append_ask("sidebar", self.win)  # what a click on that line wrote: nothing reads it now
+            self.bar.check_ask(self.snap, "t1")
+        self.assertEqual([c for c in tm.calls if c[0] in ("set", "set-hook", "split-window")], [])
 
     def test_c_opens_too_and_a_sidebar_that_never_runs_is_reported_after_ten_seconds(self):
         hcgui.write_atomic(self.win / "panes", PANES)
@@ -3016,8 +3002,9 @@ STUB_HC = """#!/bin/sh
 # stands in for hc: "attach <t>" stays until it is ended, like the real one
 [ "$1" = attach ] || exit 0
 case "$2" in fail*) echo "no terminal $2" >&2; exit 3 ;; esac
-echo "start $2" >>"$STUB_LOG"
+# the trap first: ended between the two lines, a started attach had no end in the log, and the test waited for it
 trap 'echo "end $2" >>"$STUB_LOG"; exit 143' TERM
+echo "start $2" >>"$STUB_LOG"
 while :; do sleep 0.02; done
 """
 
@@ -5437,8 +5424,11 @@ class ScriptTests(unittest.TestCase):
         self.assertIn('"$py sidebar"', text)
         self.assertIn('"$py tabs"', text)
 
-    def setup_report(self, machines=(), zshrc="", **env):
-        """The last part of build.sh (its setup report), run alone with a stand-in hc and HOME."""
+    def setup_report(self, machines=(), zshrc="", pi=None, pi_at=".pi/agent", beside="", named=True, **env):
+        """The last part of build.sh (its setup report), run alone with a stand-in hc and HOME. `pi`: Pi is on that
+        Mac, with (True) or without hcGUI's extension; its folder is `pi_at` under HOME (another one than Pi's usual
+        is named to it as Pi takes it, PI_CODING_AGENT_DIR; `named` False: only by `zshrc`), with a file `beside` in
+        its extensions."""
         text = (ROOT / "build.sh").read_text()
         part = text[text.index("# What is set up and what is left"):]
         with tempfile.TemporaryDirectory() as home:
@@ -5448,7 +5438,15 @@ class ScriptTests(unittest.TestCase):
             hc.write_text(f"#!/bin/sh\necho '{listing}'\n")
             hc.chmod(0o755)
             (Path(home) / ".zshrc").write_text(zshrc)
+            if pi is not None:
+                (Path(home) / pi_at / "extensions").mkdir(parents=True)
+            if pi:
+                (Path(home) / pi_at / "extensions/hcgui-voice.ts").symlink_to(PI_EXTENSION)
+            if beside:
+                (Path(home) / pi_at / "extensions" / beside).write_text("{}\n")
             environ = {"PATH": "/usr/bin:/bin", "HOME": home, **env}
+            if pi_at != ".pi/agent" and named:
+                environ["PI_CODING_AGENT_DIR"] = str(Path(home) / pi_at)
             out = subprocess.run(["/bin/sh", "-c", part], env=environ, capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
         return out.stdout
@@ -5470,6 +5468,31 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("marks:", out)
         self.assertIn("home:   a (HCGUI_FIRST)", self.setup_report(["a", "b"], "export HCGUI_FIRST=b\n",
                                                                HCGUI_FIRST="a"))
+
+    def test_build_says_whether_this_macs_pi_has_the_extension(self):
+        self.assertNotIn("pi:", self.setup_report())  # no Pi on this Mac: nothing to say
+        self.assertIn("pi:     voice off for this Mac's Pi (optional): one link, README: Voice", self.setup_report(pi=False))
+        self.assertIn("pi:     voice on for this Mac's Pi", self.setup_report(pi=True))
+        # Pi's folder is where Pi is told to keep it; the usual one is then not Pi's
+        self.assertIn("pi:     voice on for this Mac's Pi", self.setup_report(pi=True, pi_at="elsewhere/pi"))
+        self.assertIn("pi:     voice off for this Mac's Pi", self.setup_report(pi=False, pi_at="elsewhere/pi"))
+        for written in ("~/elsewhere/pi", '"$HOME/elsewhere/pi"', "${HOME}/elsewhere/pi"):  # as ~/.zshrc has it
+            out = self.setup_report(pi=True, pi_at="elsewhere/pi", named=False,
+                                    zshrc=f"export PI_CODING_AGENT_DIR={written}\n")
+            self.assertIn("pi:     voice on for this Mac's Pi", out, written)
+        # an index file or a package.json of the extensions folder itself: Pi loads only what that names
+        for beside in ("index.ts", "index.js", "package.json"):
+            out = self.setup_report(pi=True, beside=beside)
+            self.assertIn("Pi may load only what that names", out, beside)
+            self.assertNotIn("voice on for this Mac's Pi", out, beside)
+        self.assertIn("pi:     voice on for this Mac's Pi", self.setup_report(pi=True, beside="web.ts"))
+        # the link of the README is the one build.sh looks for, to the file that comes with hcGUI
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn("ln -s ~/.local/share/hcgui/pi/hcgui-voice.ts ~/.pi/agent/extensions/\n", readme)
+        self.assertIn("rm ~/.pi/agent/extensions/hcgui-voice.ts", readme)
+        self.assertTrue(PI_EXTENSION.is_file())
+        gitattributes = ROOT / ".gitattributes"  # not in the public copy
+        self.assertNotIn("pi", (gitattributes.read_text() if gitattributes.exists() else "").split())
 
     def test_ai_agents_get_their_notes(self):
         """Owner, 24 Nov: an AI agent installing gets notice of the setup: AGENTS.md (CLAUDE.md loads it), linked
@@ -5678,30 +5701,34 @@ class StartScriptTests(TmuxWindowCase):
         new = hcgui.read_panes(self.win)["side"]
         self.assertNotEqual(new, side)
         self.assertTrue(wait_for(lambda: self.panes()[0][new] == (0, 0, hcgui.WIDTH, 50), 10), self.panes())
-        # hidden again: the window's last line brings it back as well, where "‹ fold" was
+        # hidden again: no line of tmux's own, the terminal keeps the window's last row
         self.assertEqual(self.t("show", "-v", "status").strip(), "off")
         # once it is drawn: a key sent before the program reads is lost (seen with tmux 3.5a)
         self.assertTrue(wait_for(lambda: "‹ fold" in self.t("capture-pane", "-p", "-t", new), 10))
         self.t("send-keys", "-t", new, "q")
-        self.assertTrue(wait_for(lambda: self.shown("status-position") == "bottom" and self.shown("status") == "on", 10))
-        self.assertTrue(wait_for(lambda: self.panes()[0][view][1] + self.panes()[0][view][3] == 49, 10), self.panes())
-        self.assertEqual(self.t("display", "-p", "#{E:status-format[0]}").strip(), "#[align=left]#[fg=terminal,bold] › open sidebar")
         self.assertTrue(wait_for(lambda: self.t("capture-pane", "-p", "-t", tabs).startswith("›"), 10))
-        self.t("resize-pane", "-Z", "-t", view)  # zoomed meanwhile: the line on top, then the one below again
-        self.assertTrue(wait_for(lambda: self.shown("status-position") == "top", 10))
+        self.assertTrue(wait_for(lambda: len(self.panes()[0]) == 2 and self.panes()[0][tabs][0] == 0, 10), self.panes())
+        time.sleep(0.6)  # the tab bar has looked by then: read at once, a line that came later was missed
+        self.assertEqual(self.shown("status"), "off")
+        self.assertEqual(self.panes()[0][view][1] + self.panes()[0][view][3], 50, self.panes())
+        self.assertNotIn("open sidebar", self.t("display", "-p", "#{E:status-format[0]}"))
+        self.t("resize-pane", "-Z", "-t", view)  # zoomed meanwhile: the line on top, and none once the panes are back
+        self.assertTrue(wait_for(lambda: self.shown("status") == "on", 10))
+        self.assertEqual(self.shown("status-position"), "top")
         self.assertIn("‹ back", self.t("display", "-p", "#{E:status-format[0]}"))
         self.click(3, 1)
-        self.assertTrue(wait_for(lambda: self.shown("status-position") == "bottom" and self.shown("status") == "on", 10))
+        self.assertTrue(wait_for(lambda: self.shown("status") == "off", 10))
         self.assertEqual(self.t("display", "-p", "#{window_zoomed_flag}").strip(), "0")
+        self.assertTrue(wait_for(lambda: self.panes()[0][tabs][1] == 0, 10), self.panes())
         time.sleep(0.4)  # else tmux takes it for the second click of a double one
-        self.click(5, 50)
+        self.click(1, 1)  # "›", the tab bar's top left corner
         self.assertTrue(wait_for(lambda: len(self.panes()[0]) == 3, 10), self.panes())
         self.assertTrue(wait_for(lambda: self.shown("status") == "off", 10))
         new = hcgui.read_panes(self.win)["side"]
         self.assertTrue(wait_for(lambda: self.panes()[0][new] == (0, 0, hcgui.WIDTH, 50), 10), self.panes())
         self.assertEqual(hcgui.read_text(self.win.parent / "sidebar"), "open")
 
-        def drawn():  # at its full height (review, 26 Dec: made while the line was there, it stayed drawn a row short)
+        def drawn():  # at its full height
             rows = self.t("capture-pane", "-p", "-t", new).splitlines()
             return len(rows) == 50 and "spaces" in rows[0] and "‹ fold" in rows[49]
 
@@ -9144,6 +9171,10 @@ class SettingsTests(unittest.TestCase):
 # ---------------------------------------------------------------------------------------------------------------
 # The 5-hour usage: usage.sh, the check, the lines at the bottom of the open sidebar
 # ---------------------------------------------------------------------------------------------------------------
+# hcGUI's extension for Pi: tried with a made-up Pi (node), and in Pi itself when it is on this Mac
+NODE = shutil.which("node") or ""
+PI = shutil.which("pi") or ""
+PI_EXTENSION = ROOT / "pi" / "hcgui-voice.ts"
 JQ = next((j for j in ("/usr/bin/jq", shutil.which("jq") or "", "/opt/homebrew/bin/jq") if j and os.access(j, os.X_OK)),
           "")
 
@@ -10527,6 +10558,32 @@ class DictatedTests(unittest.TestCase):
             self.scr.typed = [*b"words"]
             self.assertEqual((hcgui.read_words(self.scr, key), len(self.scr.typed)), ([], 5))
 
+    def test_a_short_dictation_is_no_key(self):
+        """A dictated "No." started a new terminal (n), "OK" opened the sidebar. OpenWhisperer's note of the words,
+        there before the first of them is typed, tells them from keys typed by hand."""
+        data = Path(self._tmp.name) / "ow"
+        (data / "voice_turns").mkdir(parents=True)
+        ran = lambda: [c for c in self.hc.calls if c[0] == "run"]  # noqa: E731
+        with mock.patch.object(hcgui, "VOICE_DATA", data):
+            for text in ("No.", "OK", "y", "gr\u00fc"):
+                (data / "voice_turns" / hashlib.sha256(text.encode()).hexdigest()).write_text("")
+                self.side.forward_until = 0.0
+                self.assertEqual((self.say(text), ran()), (text, []), text)
+            self.side.forward_until = 0.0
+            old = data / "voice_turns" / hashlib.sha256(b"n").hexdigest()
+            old.write_text("")
+            os.utime(old, (time.time() - 60, time.time() - 60))  # dictated a minute ago: n, by hand, is the key
+            self.assertEqual(self.say("n"), "")
+            self.assertEqual(len(ran()), 1)
+
+    def test_dictated_now(self):
+        data = Path(self._tmp.name) / "ow"
+        self.assertFalse(hcgui.dictated_now(list(b"No."), data))  # OpenWhisperer was never here
+        (data / "voice_turns").mkdir(parents=True)
+        (data / "voice_turns" / hashlib.sha256(b"No.").hexdigest()).write_text("")
+        for keys, there in ((b"No.", True), (b" No. ", True), (b"No", False), (b"no.", False), (b"", False)):
+            self.assertEqual(hcgui.dictated_now(list(keys), data), there, keys)
+
     def test_the_sidebar_passes_them_on(self):
         self.assertEqual(self.say("now run the tests"), "now run the tests")  # not: n, a new terminal; s, a space
         self.assertIsNone(self.side.prompt)
@@ -10735,7 +10792,7 @@ class VoiceTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.win = self.state = Path(self._tmp.name)
-        self.labels, self.scripts = [], []
+        self.labels, self.scripts, self.readers = [], [], []  # readers: whose script read each of `scripts`
         self.app = FakeOpenWhisperer()
         self.said = self.app.said
         self.term = {"status": {"app": "claude-code", "state": "idle", "msg": ""}, "turn": 4, "labels": {}}
@@ -10769,8 +10826,11 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual((args[0], args[args.index("--on") + 1], args[-3]), ("exec", "mini", "voice"))
         self.assertIn(args[-2], ("t1", "t2"))
         self.scripts.append(args[-1])
+        pi = hcgui.VOICE_SCRIPT_PI in args
+        self.assertEqual(hcgui.VOICE_SCRIPT in args, not pi)
+        self.readers.append("pi" if pi else "claude-code")
         self.meanwhile()
-        code, out = self.by_term.get(args[-2], self.answers)[args[-1]]
+        code, out = self.by_term.get(args[-2] + (".pi" if pi else ""), self.answers)[args[-1]]
         return json.dumps({"code": code, "stdout": base64.b64encode(out.encode()).decode(), "stderr": "", "timed_out": False})
 
     def ow(self, **now):
@@ -10787,7 +10847,7 @@ class VoiceTests(unittest.TestCase):
         return words
 
     def turn(self, state, msg="", turn=None):
-        self.term["status"] = {"app": "claude-code", "state": state, "msg": msg}
+        self.term["status"] = {"app": (self.term["status"] or {}).get("app", "claude-code"), "state": state, "msg": msg}
         self.term["turn"] = self.term["turn"] + 1 if turn is None else turn
         self.wait()
 
@@ -10823,6 +10883,259 @@ class VoiceTests(unittest.TestCase):
         self.turn("working", turn=5)
         self.turn("done")
         self.assertEqual((self.said, self.voice.asked, list(self.voice.notices)), ([], {}, []))
+
+    def test_pi_is_answered_aloud(self):
+        """A prompt dictated to Pi: marked as one to Claude Code, and read from the note of hcGUI's extension for Pi."""
+        self.term["status"]["app"] = "pi"
+        self.dictate()
+        self.assertEqual((len(self.labels), self.voice.asked["mini/t1"].app), (1, "pi"))
+        self.sent()
+        self.turn("done")
+        self.assertEqual((self.said, self.scripts, self.readers), (["It works."], ["take"], ["pi"]))
+        self.dictate()
+        self.sent(turn=5)
+        self.turn("blocked", "Sign in?")  # a question of one of its extensions
+        self.assertEqual((self.said[1:], self.scripts[1:], self.readers[1:]),
+                         (["It waits for you. Sign in?"], ["look"], ["pi"]))
+        self.turn("working", turn=6)
+        self.by_term["t1.pi"] = {"take": (0, "No model.")}  # the note of Pi's extension then holds the error's words
+        self.turn("error", "No model.")
+        self.assertEqual(self.said[2:], [hcgui.VOICE_FAILED])
+        del self.by_term["t1.pi"]
+        self.voice.again("mini/t1")  # p
+        self.assertEqual((self.said[3:], self.scripts[-1], self.readers[-1]), (["It works."], "again", "pi"))
+
+    def test_pi_without_the_extension(self):
+        """The label stays and no note is there: told once, with what to look at for Pi."""
+        self.term["status"]["app"] = "pi"
+        self.dictate()
+        self.term["labels"] = {"voice": "1"}
+        self.by_term["t1.pi"] = {"take": (3, "")}
+        for turn in (4, 5):
+            self.turn("working", turn=turn)
+            self.turn("done")
+        self.assertEqual(list(self.voice.notices), [(hcgui.VOICE_NO_EXTENSION, True)])
+        self.assertIn("extension is not loaded in Pi", hcgui.VOICE_NO_EXTENSION)
+        self.voice.notices.clear()
+        self.voice.asked.clear()
+        self.ow(submits=True)  # enter by OpenWhisperer: the prompt may have been faster than the label
+        self.dictate()
+        self.term["labels"] = {"voice": "1-x"}
+        self.turn("working", turn=6)
+        self.turn("done")
+        self.assertEqual(list(self.voice.notices), [(hcgui.VOICE_LATE_OR_NO_EXTENSION, True)])
+
+    def test_read_aloud_asks_what_runs_there(self):
+        """Claude Code quit and Pi, or only the shell, in its terminal: p read Claude Code's old answer as theirs."""
+        self.by_term["t1.pi"] = {"again": (3, "")}
+        self.term["status"] = {"app": "pi", "state": "done", "msg": ""}
+        self.voice.again("mini/t1")
+        self.assertIn("dictate a prompt there first", self.voice.notices.pop()[0])
+        self.by_term["t1.pi"] = {"again": (0, "\U0001f50a From Pi.")}
+        self.voice.again("mini/t1")
+        self.assertEqual((self.said, self.readers), (["From Pi."], ["pi", "pi"]))
+        ran = len(self.scripts)
+        for status in (None, {"app": "codex", "state": "done", "msg": ""}):  # a shell; an agent voice does not read
+            self.term["status"] = status
+            self.voice.again("mini/t1")
+            self.assertIn("neither Claude Code nor Pi", self.voice.notices.pop()[0])
+        self.assertEqual((self.said, len(self.scripts)), (["From Pi."], ran))
+        self.term["foreground"] = {"argv": ["claude"], "name": "claude"}  # typed in the shell, no status yet
+        self.term["status"] = None
+        self.voice.again("mini/t1")
+        self.assertEqual((self.said[1:], self.readers[-1]), (["It works."], "claude-code"))
+
+    def test_read_aloud_when_the_machine_does_not_say_what_runs(self):
+        """Then by what the window's own list has there."""
+        self.voice.hc = mock.Mock(side_effect=lambda *a, **k: (_ for _ in ()).throw(OSError("no")) if a[0] == "get"
+                                  else self.hc(*a, **k))
+        hcgui.write_atomic(self.win / "tabs.json", json.dumps(
+            {"group": "space:dev", "ts": time.time(), "panes": [],
+             "tabs": [{"address": "mini/t1", "agent": "pi"}, {"address": "mini/t2", "agent": "claude-code"}]}) + "\n")
+        self.voice.again("mini/t1")
+        self.voice.again("mini/t2")
+        self.assertEqual(self.readers, ["pi", "claude-code"])
+
+    def test_another_program_in_the_terminal(self):
+        """Claude Code quit before its answer was read, and Pi ended a turn there: Claude Code's line was read as
+        Pi's. A label nobody took comes off: Pi's first typed prompt would be answered aloud."""
+        self.keeps = True
+        for sent in (True, False):
+            self.term["status"] = {"app": "claude-code", "state": "idle", "msg": ""}
+            self.dictate()
+            if sent:
+                self.sent()
+            self.labels.clear()
+            for state in ("idle", "working", "done"):
+                self.term["status"] = {"app": "pi", "state": state, "msg": ""}
+                self.term["turn"] += state == "done"
+                self.wait()
+            self.assertEqual((self.said, self.scripts, self.voice.asked), ([], [], {}), sent)
+            self.assertEqual(self.labels, [] if sent else [("mini/t1", "voice=")], sent)
+
+    def test_quit_while_it_worked(self):
+        """Claude Code quit in the middle of the dictated turn: half an answer was read."""
+        self.dictate()
+        self.sent()
+        self.term["status"] = None  # the shell again
+        self.term["turn"] += 1
+        self.wait()
+        self.assertEqual((self.said, self.scripts, self.voice.asked), ([], [], {}))
+
+    def editor(self, opened=True, state="working"):
+        """Pi's editor for a prompt (ctrl+g): Pi takes its status back until it is closed; herdr-core counts a turn
+        when Pi worked, and names no program. On the way back Pi reports what it does by then; no turn for that."""
+        if opened:
+            counted = (self.term["status"] or {}).get("state") == "working"
+            self.term.update(status=None, turn=self.term["turn"] + counted, foreground={"name": "node", "argv": ["pi"]})
+        else:
+            self.term["status"] = {"app": "pi", "state": state, "msg": ""}
+        self.wait()
+
+    def test_pis_editor_for_a_prompt(self):
+        """ctrl+g in Pi while it works on a dictated prompt. Pi is still the one in front: what herdr-core counted is
+        no end, the answer is waited for, and said."""
+        self.term["status"]["app"] = "pi"
+        self.dictate()
+        self.sent()
+        self.editor()
+        for _ in range(hcgui.VOICE_TRIES + 2):
+            self.wait()
+        self.assertEqual((self.said, list(self.voice.asked), self.scripts), ([], ["mini/t1"], []))  # not looked for
+        self.editor(False)
+        self.turn("done")
+        self.assertEqual((self.said, self.voice.asked, self.scripts, self.readers),
+                         (["It works."], {}, ["take"], ["pi"]))
+        # the run ends while the editor is open: said when it is closed, where Pi reports the end
+        self.dictate()
+        self.sent(turn=self.term["turn"])
+        self.editor()
+        self.editor(False, "done")
+        self.assertEqual((self.said[1:], self.voice.asked, self.scripts[1:]), (["It works."], {}, ["take"]))
+        # open for longer than a label lasts: not waited for any more (README: Limits)
+        self.dictate()
+        self.sent(turn=self.term["turn"])
+        self.editor()
+        self.wait(hcgui.VOICE_LASTS)
+        self.assertEqual((self.said[2:], self.voice.asked), ([], {}))
+
+    def test_pis_editor_before_the_dictated_prompt_is_sent(self):
+        """The words wait in Pi's field, or are dictated into its editor, while Pi works on a typed prompt. The end of
+        that one is not the dictated prompt's: no notice that the extension is missing, and the label waits."""
+        for into_editor in (False, True):
+            self.setUp()
+            self.term["status"] = {"app": "pi", "state": "working", "msg": ""}
+            self.by_term["t1.pi"] = {"take": (3, "")}  # no note: nobody dictated there before
+            self.keeps = True
+            if into_editor:
+                self.editor()
+                self.dictate()
+            else:
+                self.dictate()
+                self.editor()
+            self.assertEqual((len(self.labels), self.voice.asked["mini/t1"].app), (1, "pi"), into_editor)
+            self.editor(False)
+            self.turn("done")  # the typed prompt's end
+            self.assertEqual((self.said, list(self.voice.notices), list(self.voice.asked), len(self.labels)),
+                             ([], [], ["mini/t1"], 1), into_editor)
+            del self.by_term["t1.pi"]
+            self.sent(turn=self.term["turn"])
+            self.turn("done")
+            self.assertEqual((self.said, self.voice.asked), (["It works."], {}), into_editor)
+
+    def test_dictated_into_pis_editor_while_a_dictated_prompt_works(self):
+        """The run ends while the editor is open: herdr-core counted its turn when the editor opened, and counts none
+        when Pi reports the end. The answer to the first prompt is said, and the second one is waited for."""
+        self.term["status"]["app"] = "pi"
+        self.keeps = True
+        self.dictate()
+        self.sent()
+        self.editor()
+        self.dictate()
+        self.assertEqual(self.voice.asked["mini/t1"].busy, True)
+        self.editor(False, "done")
+        self.assertEqual((self.said, list(self.voice.asked), self.scripts), (["It works."], ["mini/t1"], ["take"]))
+        self.answers["take"] = (0, "Done.\n\U0001f50a The second.")
+        self.sent(turn=self.term["turn"])
+        self.turn("done")
+        self.assertEqual((self.said[1:], self.voice.asked), (["The second."], {}))
+
+    def test_pi_reports_an_end_before_the_run_is_over(self):
+        """Pi's extension leaves the answer before Pi reports the end of a run: asked for and not there yet means that
+        the dictated prompt's run is still to end (the prompt came too late for the run that ended, and starts the
+        next), however long that takes. Claude Code's file is looked at VOICE_TRIES times."""
+        self.term["status"]["app"] = "pi"
+        self.dictate()
+        self.sent()
+        self.by_term["t1.pi"] = {"take": (6, "")}
+        self.turn("done")
+        for _ in range(hcgui.VOICE_TRIES + 2):
+            self.wait()
+        self.assertEqual((self.said, list(self.voice.asked), self.scripts), ([], ["mini/t1"], ["take"]))
+        del self.by_term["t1.pi"]
+        self.turn("working", turn=self.term["turn"])
+        self.turn("done")
+        self.assertEqual((self.said, self.voice.asked), (["It works."], {}))
+
+    def test_pi_failed_after_the_answer(self):
+        """The dictated prompt has its answer, and the run goes on for another agent's message, which fails: Pi reports
+        an error for the run, and the note of its extension still holds the answer. That is said. Claude Code's turn
+        has no answer when it fails."""
+        for app, said in (("pi", "It works."), ("claude-code", hcgui.VOICE_FAILED)):
+            self.setUp()
+            self.term["status"]["app"] = app
+            self.dictate()
+            self.sent()
+            self.turn("error", "Overloaded.")
+            self.assertEqual((self.said, self.voice.asked), ([said], {}), app)
+        texts = ("Done.\n\n> \U0001f50a It works.", "\U0001f50a", "Overloaded.", "", "It says \U0001f50a there.")
+        self.assertEqual([hcgui.has_line(text) for text in texts], [True, True, False, False, False])
+
+    def test_only_pi_in_front_counts(self):
+        """And only where herdr-core names no program."""
+        self.dictate()  # to Claude Code, which is quit while it works; a Pi that reports nothing is started there
+        self.sent()
+        self.term.update(status=None, turn=self.term["turn"] + 1, foreground={"name": "node", "argv": ["pi"]})
+        self.wait()
+        self.assertEqual((self.said, self.voice.asked, self.scripts), ([], {}, []))  # not waited for: not Pi's
+        for argv, app in ((["pi"], "pi"), (["/opt/x/bin/pi", "-c"], "pi"), (["pip"], ""), (["zsh"], ""), ([], ""),
+                          (None, ""), ([7], "")):
+            raw = {"status": None, "foreground": {"argv": argv}}
+            self.assertEqual(hcgui.parse_turn(json.dumps(raw)).app, app, argv)
+        raw = {"status": {"app": "claude-code", "state": "idle"}, "foreground": {"argv": ["pi"]}}
+        self.assertEqual(hcgui.parse_turn(json.dumps(raw)).app, "claude-code")
+
+    def test_an_answer_that_waited_is_said_after_the_agent_quit(self):
+        """It ended while somebody dictated, and the agent was quit by then: fetched before, said after."""
+        self.dictate()
+        self.sent()
+        self.term["status"]["state"] = "done"
+        self.term["turn"] += 1
+        self.app.now = {"recording": True}
+        self.wait()
+        self.assertEqual(self.said, [])
+        self.term["status"] = None
+        self.app.now = {}
+        self.clock += 1.1
+        self.voice.listen()
+        self.wait()
+        self.assertEqual(self.said, ["It works."])
+
+    def test_a_role_is_claude_codes(self):
+        """role.sh hands a role to Claude Code only: one left on the terminal is not Pi's, nor is its voice."""
+        raw = {"status": {"app": "pi", "state": "done"},
+               "labels": {"role": "agent:0developer", "speaker": "pocket:jane"}}
+        look = hcgui.parse_turn(json.dumps(raw))
+        self.assertEqual((look.app, look.role, hcgui.voice_of(look.role, look.speaker, self.state)),
+                         ("pi", "", "pocket:jane"))
+        raw["status"]["app"] = "claude-code"
+        look = hcgui.parse_turn(json.dumps(raw))
+        self.assertEqual((look.app, hcgui.voice_of(look.role, look.speaker, self.state)),
+                         ("claude-code", "pocket:alba"))
+        for raw, app in (({}, ""), ({"status": {"app": "codex"}}, ""), ({"status": {"app": 7}}, ""),
+                         ({"foreground": {"argv": ["claude"], "name": "claude"}}, "claude-code"),
+                         ({"status": {"app": "pi"}, "foreground": {"argv": ["claude"], "name": "claude"}}, "pi")):
+            self.assertEqual(hcgui.parse_turn(json.dumps(raw)).app, app, raw)
 
     def test_who_is_marked(self):
         self.clients = "attached,UTF-8 %0"  # another window or program is in front
@@ -12855,6 +13168,903 @@ class VoiceScriptTests(unittest.TestCase):
             self.assertEqual(self.read("again"), (0, "Seven."))
 
 
+class VoicePiScriptTests(unittest.TestCase):
+    """VOICE_SCRIPT_PI with the note hcGUI's extension for Pi leaves (pi/hcgui-voice.ts). No jq is needed."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name)
+        self.note = self.home / ".local/state/hcgui/voice/t7.pi"
+        self.note.parent.mkdir(parents=True)
+
+    def read(self, how, terminal="t7", **env):
+        args = hcgui.exec_args("mini", hcgui.VOICE_SCRIPT_PI)
+        out = subprocess.run([*args[args.index("/bin/sh"):], "voice", terminal, how], capture_output=True, text=True,
+                             timeout=30, env={"PATH": "/nowhere", "HOME": str(self.home), **env})
+        self.assertEqual(out.stderr, "")
+        return out.returncode, out.stdout
+
+    def test_no_note(self):
+        for how in ("take", "look", "again"):
+            self.assertEqual(self.read(how), (3, ""))
+        (self.note.parent / "t7").write_text("/x/talk.jsonl\nasked\n")  # Claude Code's, of the same terminal
+        self.assertEqual(self.read("take"), (3, ""))
+
+    def test_the_answer_once(self):
+        answer = "Done.\n\n\U0001f50a It works.\n"
+        self.note.write_text("asked\nnew\n" + answer)
+        self.assertEqual(self.read("look"), (0, ""))
+        self.assertEqual(self.read("take"), (0, answer))
+        self.assertEqual(self.note.read_text(), "\nnew\n" + answer)  # taken: not asked for any more
+        self.assertEqual(oct(self.note.stat().st_mode & 0o777), "0o600")  # the answer is its owner's only
+        self.assertEqual([self.read(how) for how in ("take", "look", "again")], [(4, ""), (4, ""), (0, answer)])
+        self.assertEqual([p.name for p in self.note.parent.iterdir()], ["t7.pi"])
+
+    def test_no_answer_yet(self):
+        """The prompt is sent and its run goes on: what is there answers the prompt before."""
+        self.note.write_text("asked\n\nThe answer before.")
+        self.assertEqual([self.read(how) for how in ("look", "take", "again")],
+                         [(0, ""), (6, ""), (0, "The answer before.")])
+        self.assertEqual(self.note.read_text(), "asked\n\nThe answer before.")
+        self.note.write_text("asked\nnew\n")  # it ended without a word
+        self.assertEqual([self.read(how) for how in ("take", "again")], [(6, ""), (6, "")])
+        self.note.write_text("asked\n\n")
+        self.assertEqual([self.read(how) for how in ("take", "again")], [(6, ""), (6, "")])
+
+    def test_a_typed_prompt(self):
+        self.note.write_text("\nnew\nTyped for.")
+        self.assertEqual([self.read(how) for how in ("take", "look", "again")], [(4, ""), (4, ""), (0, "Typed for.")])
+        for half in ("", "asked", "asked\n"):  # not what the extension writes
+            self.note.write_text(half)
+            self.assertIn(self.read("take")[0], (4, 6), half)
+            self.assertEqual(self.read("again"), (6, ""), half)
+
+    def test_as_it_is(self):
+        """Nothing of the answer is run or changed: quotes, dollars, backslashes, a line that starts with a dash."""
+        answer = "-n $(id) `id` \\n %s \"x\" 'y'\n\n  \U0001f50a caf\u00e9\n\n"
+        self.note.write_text("asked\nnew\n" + answer)
+        self.assertEqual(self.read("again"), (0, answer))
+        self.assertEqual(self.read("take"), (0, answer))
+        self.assertEqual(self.note.read_text(), "\nnew\n" + answer)
+
+    def test_the_state_folder(self):
+        other = self.home / "elsewhere"
+        (other / "voice").mkdir(parents=True)
+        (other / "voice" / "t9.pi").write_text("\nnew\nThere.")
+        self.assertEqual(self.read("again", "t9", HCGUI_STATE=str(other)), (0, "There."))
+        self.assertEqual(self.read("again", "t9"), (3, ""))
+
+
+SPOKEN = "Done.\n\n\U0001f50a It works."
+
+
+class PiExtensionTests(unittest.TestCase):
+    """pi/hcgui-voice.ts, hcGUI's extension for Pi, with a made-up Pi (tests/pi_voice.mjs): what it asks hc, what it
+    adds to a request and what it leaves in its note. node runs the TypeScript as it is."""
+
+    NOTE = {"note": True}
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            knows = NODE and subprocess.run([NODE, "-e", "process.exit(process.features.typescript ? 0 : 1)"],
+                                            capture_output=True, timeout=30).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            knows = False
+        if not knows:
+            raise unittest.SkipTest("no node that runs TypeScript (22.18 or newer)")
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name)
+        (self.home / "bin").mkdir()
+        (self.home / "bin" / "hc").write_text("#!/bin/sh\n")  # only to be found: the made-up Pi answers for it
+        (self.home / "bin" / "hc").chmod(0o755)
+        self.state = self.home / "state"
+        self.note = self.state / "voice" / "t7.pi"
+        self.now = str(int(time.time()))
+
+    def pi(self, *steps, **env):
+        """The steps through the extension: what each event's handler returned and each note read, in their order;
+        and all of the run (`calls`: hc as it was asked, with the note as it was then)."""
+        base = {"HOME": str(self.home), "PATH": str(self.home / "bin"), "HC_TERMINAL_ID": "t7",
+                "HCGUI_STATE": str(self.state), "NODE_NO_WARNINGS": "1"}  # some nodes warn about TypeScript
+        out = subprocess.run([NODE, str(ROOT / "tests" / "pi_voice.mjs"), str(PI_EXTENSION)], input=json.dumps(steps),
+                             capture_output=True, text=True, timeout=60,
+                             env={k: v for k, v in {**base, **env}.items() if v is not None})
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+        got = json.loads(out.stdout)
+        return got["out"], got
+
+    @staticmethod
+    def sent(text="Run the tests", **more):
+        """A prompt is sent in Pi's own window."""
+        return {"on": "input", "event": {"text": text, "source": "interactive", **more}}
+
+    @staticmethod
+    def prompt(text):
+        """A prompt as Pi keeps it: its time is the same in every request that carries it."""
+        return {"role": "user", "content": [{"type": "text", "text": text}],
+                "timestamp": int(hashlib.sha256(text.encode()).hexdigest()[:10], 16)}
+
+    @classmethod
+    def got(cls, text="Run the tests"):
+        """It reaches the model."""
+        return {"on": "message_end", "event": {"message": cls.prompt(text)}}
+
+    @staticmethod
+    def says(text, stop="stop", **more):
+        return {"on": "message_end", "event": {"message": {"role": "assistant", "stopReason": stop, **more,
+                                                           "content": [{"type": "thinking", "thinking": "Hm."},
+                                                                       {"type": "text", "text": text}]}}}
+
+    @classmethod
+    def asks(cls, *texts):
+        """A request to the model: the prompts so far, each answered but the last."""
+        messages = []
+        for text in texts:
+            messages += [cls.prompt(text), {"role": "assistant", "content": [{"type": "text", "text": "Yes."}]}]
+        return {"on": "context", "event": {"messages": messages[:-1]}}
+
+    @staticmethod
+    def starts(reason="startup", *answers):
+        """Pi starts, or another session comes: `answers` are (text, how it stopped) of the session that is there."""
+        branch = [{"type": "message", "message": {"role": "user", "content": "Go on"}}]
+        branch += [{"type": "message", "message": {"role": "assistant", "stopReason": stop,
+                                                   "content": [{"type": "text", "text": text}]}}
+                   for text, stop in answers]
+        return {"on": "session_start", "event": {"reason": reason}, "branch": branch if answers else []}
+
+    @staticmethod
+    def ends(aborted=False):
+        return {"on": "agent_settled", "event": {"aborted": aborted}}
+
+    def test_a_dictated_prompt(self):
+        out, all_ = self.pi({"label": self.now}, self.sent(), self.NOTE, self.got(),
+                            self.asks("Before", "Run the tests"), self.says("Let me look.", "toolUse"),
+                            self.asks("Run the tests"), self.says(SPOKEN), self.ends(), self.NOTE,
+                            self.asks("Run the tests", "Next"))
+        _, before, _, first, _, second, _, _, after, later = out
+        self.assertEqual((before, after), ("asked\n\n", "asked\nnew\n" + SPOKEN))
+        # hc: asked for the label, and the label taken off once the note says that an answer is waited for
+        self.assertEqual([(c["hc"], c["args"], c["note"], c["timeout"]) for c in all_["calls"]],
+                         [("hc", ["get", "t7", "--json"], None, 2000),
+                          ("hc", ["label", "t7", "voice="], "asked\n\n", 2000)])
+        # the model: the words go with the prompt, in each request of the run, and in none after it
+        words = {"type": "text", "text": all_["text"]}
+        self.assertEqual(first["messages"][-1]["content"], [{"type": "text", "text": "Run the tests"}, words])
+        self.assertEqual(first["messages"][0]["content"], [{"type": "text", "text": "Before"}])
+        self.assertEqual(second["messages"][-1]["content"][-1], words)
+        self.assertIsNone(later)
+        self.assertEqual(oct(self.note.stat().st_mode & 0o777), "0o600")
+        self.assertEqual([p.name for p in self.note.parent.iterdir()], ["t7.pi"])
+
+    def test_the_words_are_role_shs(self):
+        script = (ROOT / "role.sh").read_text()
+        words = script[script.index("cat <<'EOT'\n") + 12:script.index("\nEOT\n")]
+        self.assertIn("starting with \U0001f50a", words)
+        self.assertEqual(self.pi()[1]["text"].split(), words.split())
+
+    def test_a_typed_prompt(self):
+        out, all_ = self.pi(self.sent(), self.got(), self.asks("Run the tests"), self.says("Fine."), self.ends(),
+                            self.NOTE)
+        self.assertEqual((out, [c["args"][0] for c in all_["calls"]]), ([None] * 5 + [None], ["get"]))
+        self.assertFalse(self.state.exists())  # nobody dictated in this terminal: nothing is kept
+        # after a dictation there: the answer is kept for "Read aloud", and not asked for
+        self.note.parent.mkdir(parents=True)
+        self.note.write_text("asked\nnew\nThe answer before.")
+        out, all_ = self.pi(self.sent(), self.NOTE, self.got(), self.asks("Run the tests"), self.says("Fine."),
+                            self.ends(), self.NOTE)
+        self.assertEqual((out[1], out[3], out[-1]), ("\n\nThe answer before.", None, "\nnew\nFine."))
+        self.assertEqual([c["args"][0] for c in all_["calls"]], ["get"])
+
+    def test_the_label(self):
+        """As role.sh reads it: the time, 10 minutes each way; with the words' SHA-256 only for that prompt."""
+        said = "Fix the \u00fc in \u201cx\u201d,\n  then stop."
+        words = hashlib.sha256(said.encode()).hexdigest()
+        now = int(self.now)
+        cases = ((said, f"{now}", True), (said, f"{now - 590}", True), (said, f"{now + 590}", True),
+                 (said, f"{now - 700}", False), (said, f"{now + 700}", False), (said, "x", False), (said, "", False),
+                 (said, "9" * 11, False), (said, "0", False), (said, "007", False), (said, "-5", False),
+                 (said, "1e9", False), (said, f" {now}", False), (said, f"{now}.5", False),
+                 (said, f"{now}-{words}", True), (f"\n  {said} \n", f"{now}-{words}", True),
+                 (said + " Now", f"{now}-{words}", False), ("", f"{now}-{words}", False),
+                 (said, f"{now - 700}-{words}", False), (said, f"{now}-{words[:-1]}", False), (said, f"{now}-x", False),
+                 (said, f"-{words}", False), ("typed", f"{now}-", True))
+        out, _ = self.pi(*({"call": "dictated", "args": [label, text, now]} for text, label, _ in cases))
+        self.assertEqual(out, [asked for _, _, asked in cases])
+        # a label that does not count comes off all the same, and the prompt is a typed one
+        out, all_ = self.pi({"label": f"{now}-{words}"}, self.sent("Other words"), self.NOTE, self.got("Other words"),
+                            self.asks("Other words"), self.says(SPOKEN), self.ends(), self.NOTE)
+        self.assertEqual((out[1], out[3], out[-1]), ("\n\n", None, "\nnew\n" + SPOKEN))
+        self.assertEqual([c["args"] for c in all_["calls"]][1], ["label", "t7", "voice="])
+
+    def test_dictated_while_pi_works(self):
+        """Pi puts the prompt in its queue: the words are added from the request on that carries it. What was answered
+        before it is no answer to it."""
+        out, all_ = self.pi(self.sent("First"), self.got("First"), self.asks("First"), {"label": self.now},
+                            self.sent("Second", streamingBehavior="steer"), self.NOTE, self.asks("First"),
+                            self.says("The first is done.\n\U0001f50a Old."), self.got("Second"),
+                            self.asks("First", "Second"), self.says("Second done.\n\U0001f50a New."), self.ends(),
+                            self.NOTE)
+        self.assertEqual((out[2], out[4], out[5]), (None, "asked\n\n", None))  # not before the model has it
+        self.assertEqual(out[8]["messages"][-1]["content"][-1]["text"], all_["text"])
+        self.assertEqual(out[-1], "asked\nnew\nSecond done.\n\U0001f50a New.")
+        # both dictated, and the second answer has no line: the first one's line is not its answer
+        out, _ = self.pi({"label": self.now}, self.sent("First"), self.got("First"), {"label": self.now},
+                         self.sent("Second", streamingBehavior="steer"), self.says("One.\n\U0001f50a First works."),
+                         self.got("Second"), self.says("Second failed."), self.ends(), self.NOTE)
+        self.assertEqual(out[-1], "asked\nnew\nSecond failed.")
+
+    def test_typed_after_dictated(self):
+        """The last prompt counts: a typed one, sent while Pi works on the dictated one, ends the asking."""
+        out, _ = self.pi({"label": self.now}, self.sent("First"), self.got("First"), self.asks("First"),
+                         self.sent("Second", streamingBehavior="followUp"), self.NOTE, self.asks("First"),
+                         self.says(SPOKEN), self.got("Second"), self.says("And the second."), self.ends(), self.NOTE)
+        self.assertEqual((out[2] is None, out[4], out[5], out[-1]), (False, "\n\n", None, "\nnew\nAnd the second."))
+        # also when the dictated one still waited in Pi's queue
+        out, _ = self.pi(self.sent("Zero"), self.got("Zero"), {"label": self.now},
+                         self.sent("First", streamingBehavior="steer"), self.sent("Second", streamingBehavior="steer"),
+                         self.got("First"), self.says("One."), self.got("Second"), self.asks("Zero", "First", "Second"),
+                         self.says("Two.\n\U0001f50a Never said."), self.ends(), self.NOTE)
+        self.assertEqual((out[-4], out[-1]), (None, "\nnew\nTwo.\n\U0001f50a Never said."))
+
+    def test_the_line_before_a_later_answer(self):
+        """One dictated prompt, two answers in its run (an extension asked on): the one with the line is the answer."""
+        out, _ = self.pi({"label": self.now}, self.sent(), self.got(),
+                         self.says("A note.\n\U0001f50a Too early.", "toolUse"), self.says(SPOKEN), self.says("Noted."),
+                         self.ends(), self.NOTE)
+        self.assertEqual(out[-1], "asked\nnew\n" + SPOKEN)
+        bold = "Done.\n\n> **\U0001f50a It works.**"  # the line inside Markdown's marks
+        out, _ = self.pi({"label": self.now}, self.sent(), self.got(), self.says(bold), self.says("Noted."),
+                         self.ends(), self.NOTE)
+        self.assertEqual(out[-1], "asked\nnew\n" + bold)
+        out, _ = self.pi(self.sent(), self.got(), self.says(SPOKEN), self.says("Noted."), self.ends(), self.NOTE)
+        self.assertEqual(out[-1], "\nnew\nNoted.")  # typed: what it said last
+
+    def test_stopped_and_failed(self):
+        self.note.parent.mkdir(parents=True)
+        self.note.write_text("\nnew\nThe answer before.")
+        out, _ = self.pi({"label": self.now}, self.sent(), self.got(), self.says("Half an ans", "aborted"),
+                         self.ends(aborted=True), self.NOTE)
+        self.assertEqual(out[-1], "\n\nThe answer before.")  # escape: nothing is read aloud
+        for said in (self.says(SPOKEN, "toolUse"), self.says("", "error", errorMessage="Busy.")):
+            out, _ = self.pi({"label": self.now}, self.sent(), self.got(), said, self.ends(aborted=True), self.NOTE)
+            self.assertEqual(out[-1], "\n\nThe answer before.", said)  # escape in a tool, or before the next try
+        out, _ = self.pi({"label": self.now}, self.sent(), self.got(), self.says("Let me look.", "toolUse"),
+                         self.says(""), self.ends(), self.NOTE)
+        self.assertEqual(out[-1], "\n\nThe answer before.")  # a text before a tool call is no answer
+        # what one run left is not the next one's answer: a run nobody sent, without a word
+        out, _ = self.pi(self.sent(), self.got(), self.says("Fine."), self.ends(), self.NOTE,
+                         self.says("", "toolUse"), self.ends(), self.NOTE)
+        self.assertEqual((out[4], out[-1]), ("\nnew\nFine.", "\n\nFine."))
+        out, _ = self.pi({"label": self.now}, self.sent(), self.got(), self.says("", "error", errorMessage="No model."),
+                         self.ends(), self.NOTE)
+        self.assertEqual(out[-1], "asked\nnew\nNo model.")  # hcGUI says that it failed
+        out, _ = self.pi({"label": self.now}, self.sent(), self.got(), self.says("", "error", errorMessage="Busy."),
+                         self.says(SPOKEN), self.ends(), self.NOTE)
+        self.assertEqual(out[-1], "asked\nnew\n" + SPOKEN)  # tried again, and it worked
+        out, _ = self.pi({"label": self.now}, self.sent(), self.got(), self.says("", "error"), self.ends(), self.NOTE)
+        self.assertEqual(out[-1], "asked\nnew\nIt failed.")
+        out, _ = self.pi({"label": self.now}, self.sent(), self.got(), self.says(""), self.ends(), self.NOTE)
+        self.assertEqual(out[-1], "\n\nIt failed.")  # no word in the answer: nothing to read
+
+    def test_only_in_pis_own_window(self):
+        """A Pi another agent starts (print, json, rpc) has that agent's terminal id: its label and its note are left,
+        also the note of a prompt that is being answered there."""
+        child = (self.sent(), self.got(), self.asks("Run the tests"), self.says("A child's answer."), self.ends(),
+                 self.starts("startup", ("A child's session.", "stop")))
+        for mode in ("print", "json", "rpc"):
+            for before in (None, "\nnew\nThe person's answer.", "asked\n\nThe answer before.", "asked\nnew\n" + SPOKEN):
+                self.note.parent.mkdir(parents=True, exist_ok=True)
+                self.note.unlink() if before is None and self.note.exists() else None
+                self.note.write_text(before) if before is not None else None
+                out, all_ = self.pi({"label": self.now}, *({**step, "mode": mode} for step in child), self.NOTE)
+                self.assertEqual((out, all_["calls"]), ([None] * 6 + [before], []), (mode, before))
+
+    def test_another_agents_message(self):
+        """hc send from another agent, herdr-core's own note about a child and a prompt another extension sends are no
+        prompts of the person: the label waits for theirs, and an answer to a dictated prompt is still asked for."""
+        letter = '<hc from="t3 lead">Review x.rs</hc>'
+        notice = "<hc>t9 build exited (exit 0). Last lines:\nok</hc>"
+        others = self.sent(letter), self.sent("  " + letter), self.sent(notice), self.sent("Go on", source="extension")
+        for other in others:
+            self.note.unlink() if self.note.exists() else None
+            # the label stays; an empty note says that the extension is here (hcGUI: nothing to tell)
+            out, all_ = self.pi({"label": self.now}, other, self.NOTE, other, self.NOTE)
+            self.assertEqual((out, [c["args"] for c in all_["calls"]]), ([None, "\n\n", None, "\n\n"],
+                                                                         [["get", "t7", "--json"]]), other)
+            self.note.unlink()
+            out, all_ = self.pi(other, self.NOTE)  # no label: nothing is kept
+            self.assertEqual((out, len(all_["calls"])), ([None, None], 1), other)
+        words = self.pi()[1]["text"]
+        for text, how in ((letter, {}), (notice, {}), ("Go on", {"source": "extension"})):
+            # it comes before the answer: the words stay with the person's prompt, and the answer is theirs
+            out, _ = self.pi({"label": self.now}, self.sent(), self.got(),
+                             self.sent(text, streamingBehavior="steer", **how), self.got(text),
+                             self.asks("Run the tests", text), self.says(SPOKEN), self.ends(), self.NOTE)
+            asked = out[4]["messages"]
+            self.assertEqual((asked[0]["content"][-1]["text"], asked[-1]["content"], out[-1]),
+                             (words, [{"type": "text", "text": text}], "asked\nnew\n" + SPOKEN), text)
+            # it comes after the answer, in the same run: the answer to it is not the person's, and has no line asked
+            steps = ({"label": self.now}, self.sent(), self.got(), self.says(SPOKEN),
+                     self.sent(text, streamingBehavior="followUp", **how), self.got(text),
+                     self.asks("Run the tests", text),
+                     self.says("Told.\n\U0001f50a I told the lead."))
+            for stopped in (False, True):
+                out, _ = self.pi(*steps, self.ends(aborted=stopped), self.NOTE)
+                self.assertEqual((out[5], out[-1]), (None, "asked\nnew\n" + SPOKEN), (text, stopped))
+        # a typed prompt: what Pi said last is for "Read aloud", to whomever
+        self.note.write_text("\n\nThe answer before.")
+        out, _ = self.pi(self.sent(), self.got(), self.says("Fine."), self.sent(letter, streamingBehavior="followUp"),
+                         self.got(letter), self.says("Told."), self.ends(), self.NOTE)
+        self.assertEqual(out[-1], "\nnew\nTold.")
+
+    def test_typed_before_dictated_in_pis_queue(self):
+        """Pi holds several prompts while it works, and gives them to the model in an order of its own: the words go
+        with the dictated one, whichever comes first."""
+        # both wait their turn: the typed one first
+        out, all_ = self.pi(self.sent("Zero"), self.got("Zero"), self.sent("Typed", streamingBehavior="steer"),
+                            {"label": self.now}, self.sent("Dictated", streamingBehavior="steer"), self.got("Typed"),
+                            self.asks("Zero", "Typed"), self.says("For the typed one."), self.got("Dictated"),
+                            self.asks("Zero", "Typed", "Dictated"), self.says("Second.\n\U0001f50a The dictated one."),
+                            self.ends(), self.NOTE)
+        asked = out[8]["messages"]
+        self.assertEqual((out[5], asked[2]["content"], asked[4]["content"][-1]["text"], out[-1]),
+                         (None, [{"type": "text", "text": "Typed"}], all_["text"],
+                          "asked\nnew\nSecond.\n\U0001f50a The dictated one."))
+        # the typed one waits for the end of the run (alt+enter), the dictated one is taken at once: it has its
+        # answer when the typed one comes, and the answer to that is not read aloud in its place
+        out, _ = self.pi(self.sent("Zero"), self.got("Zero"), self.sent("Typed", streamingBehavior="followUp"),
+                         {"label": self.now}, self.sent("Dictated", streamingBehavior="steer"), self.got("Dictated"),
+                         self.says("First.\n\U0001f50a The dictated one."), self.got("Typed"),
+                         self.asks("Zero", "Dictated", "Typed"),
+                         self.says("For the typed one.\n\U0001f50a Never said."), self.ends(), self.NOTE)
+        self.assertEqual((out[-4], out[-1]), (None, "asked\nnew\nFirst.\n\U0001f50a The dictated one."))
+        # a picture with the dictated one, which Pi sends on with a hint after its words: still that prompt
+        hint = "Dictated\n\n[Image: original 3000x2000, displayed at 2000x1333.]"
+        out, all_ = self.pi(self.sent("Zero"), self.got("Zero"), self.sent("Typed", streamingBehavior="followUp"),
+                            {"label": self.now}, self.sent("Dictated", streamingBehavior="steer"), self.got(hint),
+                            self.asks("Zero", hint), self.says(SPOKEN), self.ends(), self.NOTE)
+        self.assertEqual((out[-4]["messages"][-1]["content"][-1]["text"], out[-1]),
+                         (all_["text"], "asked\nnew\n" + SPOKEN))
+        # an extension's prompt taken before the dictated one that waits: not asked for the line, the dictated one is
+        out, all_ = self.pi(self.sent("Zero"), self.got("Zero"), {"label": self.now},
+                            self.sent("/skill:review it", streamingBehavior="followUp"),
+                            self.sent("Go on", source="extension", streamingBehavior="steer"), self.got("Go on"),
+                            self.asks("Zero", "Go on"), self.says("On."),
+                            self.got("<skill>Read it twice.</skill>\n\nit"),
+                            self.asks("Zero", "Go on", "<skill>Read it twice.</skill>\n\nit"), self.says(SPOKEN),
+                            self.ends(), self.NOTE)
+        self.assertEqual((out[6], out[-4]["messages"][-1]["content"][-1]["text"], out[-1]),
+                         (None, all_["text"], "asked\nnew\n" + SPOKEN))
+        # sent just as the run before ends, and too late for it: the note goes on saying that an answer is waited
+        # for, and the run the prompt starts brings it
+        out, all_ = self.pi(self.sent("Zero"), self.got("Zero"), self.says("Zero's."), {"label": self.now},
+                            self.sent("Dictated", streamingBehavior="steer"), self.ends(), self.NOTE,
+                            self.got("Dictated"), self.asks("Zero", "Dictated"), self.says(SPOKEN), self.ends(),
+                            self.NOTE)
+        self.assertEqual((out[5].split("\n")[:2], out[-4]["messages"][-1]["content"][-1]["text"], out[-1]),
+                         (["asked", ""], all_["text"], "asked\nnew\n" + SPOKEN))
+        # what was said before a typed prompt is no answer to it
+        out, _ = self.pi({"note": True}, self.sent("One"), self.got("One"), self.says("Fine."),
+                         self.sent("Two", streamingBehavior="steer"), self.got("Two"), self.says(""), self.ends(),
+                         self.NOTE)
+        self.assertNotIn("Fine.", out[-1])
+        # a run that goes on after something that is no message to answer (Pi made the session shorter): its answer
+        shorter = {"on": "message_end", "event": {"message": {"role": "compactionSummary", "summary": "Short."}}}
+        out, _ = self.pi({"label": self.now}, self.sent(), self.got(), self.says("So far.\n\U0001f50a Half."), shorter,
+                         self.says("All.\n\U0001f50a Whole."), self.ends(), self.NOTE)
+        self.assertEqual(out[-1], "asked\nnew\nAll.\n\U0001f50a Whole.")
+
+    def test_prompts_pi_gives_back(self):
+        """alt+up takes the prompts Pi holds back into its field, and no event tells of it: their records stay for
+        one more end of a run, and never stand in for a dictated prompt."""
+        # the same words: sent while Pi works, taken back, sent again; dictated later, while Pi rests
+        skill = '<skill name="review" location="/opt/x/review.md">\nRead it twice.\n</skill>\n\nthe login page'
+        out, all_ = self.pi(self.sent("Zero"), self.got("Zero"), self.sent(streamingBehavior="steer"),
+                            self.sent(streamingBehavior="steer"), self.got(), self.says("Ran."), self.ends(),
+                            {"label": self.now}, self.sent(), self.got(), self.asks("Run the tests"), self.says(SPOKEN),
+                            self.ends(), self.NOTE)
+        self.assertEqual((out[-4]["messages"][-1]["content"][-1]["text"], out[-1]),
+                         (all_["text"], "asked\nnew\n" + SPOKEN))
+        # other words taken back for good: gone after one more run, and not the prompt a skill stands for later
+        out, all_ = self.pi(self.sent("Zero"), self.got("Zero"), self.sent("Fix teh tests", streamingBehavior="steer"),
+                            self.says("Done."), self.ends(), self.sent("One"), self.got("One"), self.says("Yes."),
+                            self.ends(), {"label": self.now}, self.sent("/skill:review the login page"),
+                            self.got(skill), self.asks(skill), self.says(SPOKEN), self.ends(), self.NOTE)
+        self.assertEqual((out[-4]["messages"][-1]["content"][-1]["text"], out[-1]),
+                         (all_["text"], "asked\nnew\n" + SPOKEN))
+        # a typed prompt that waits for the end of the run, and a dictated one with a skill, which Pi takes first:
+        # the skill stands for the prompt that starts with "/", not for the oldest
+        out, all_ = self.pi(self.sent("Zero"), self.got("Zero"),
+                            self.sent("Write the changelog", streamingBehavior="followUp"), {"label": self.now},
+                            self.sent("/skill:review the login page", streamingBehavior="steer"), self.got(skill),
+                            self.asks("Zero", skill), self.says(SPOKEN), self.got("Write the changelog"),
+                            self.asks("Zero", skill, "Write the changelog"),
+                            self.says("Written.\n\U0001f50a Never said."), self.ends(), self.NOTE)
+        self.assertEqual((out[5]["messages"][-1]["content"][-1]["text"], out[-4], out[-1]),
+                         (all_["text"], None, "asked\nnew\n" + SPOKEN))
+        # a dictated prompt taken back for good: the note says "asked" for one end, with that run's answer for `p`;
+        # the next run nobody typed puts it right
+        letter = '<hc from="t3 lead">Free?</hc>'
+        out, _ = self.pi({"note": True}, self.sent("Zero"), self.got("Zero"), {"label": self.now},
+                         self.sent("Do it", streamingBehavior="steer"), self.says("Zero's."), self.ends(), self.NOTE,
+                         self.sent(letter), self.got(letter), self.says("Told."), self.ends(), self.NOTE)
+        self.assertEqual((out[6], out[-1]), ("asked\n\nZero's.", "\nnew\nTold."))
+        # escape while the extension still asks hc about a dictated prompt: Pi does not have it yet, gives nothing
+        # back, and starts a run with it
+        late = self.sent("Dictated", streamingBehavior="steer")
+        out, all_ = self.pi(self.sent("Zero"), self.got("Zero"), {"label": self.now},
+                            {**late, "during": self.ends(aborted=True)}, self.got("Dictated"), self.asks("Dictated"),
+                            self.says(SPOKEN), self.ends(), self.NOTE)
+        self.assertEqual((out[-4]["messages"][-1]["content"][-1]["text"], out[-1]),
+                         (all_["text"], "asked\nnew\n" + SPOKEN))
+
+    def test_what_another_extension_sends(self):
+        """A message that wakes the model (pi.sendMessage) and a prompt with a picture, which Pi sends on with a hint
+        after its words: neither is the person's. And a prompt of the person after one counts again."""
+        woke = {"on": "message_end", "event": {"message": {"role": "custom", "customType": "job", "timestamp": 7,
+                                                            "content": "Job 7 ended."}}}
+        shot = self.sent("Look at this", source="extension", streamingBehavior="followUp")
+        hint = "Look at this\n\n[Image: original 3000x2000, displayed at 2000x1333.]"
+        for other in ((woke,), (shot, self.got(hint))):
+            out, _ = self.pi({"label": self.now}, self.sent(), self.got(), self.says(SPOKEN), *other,
+                             self.asks("Run the tests", hint), self.says("Noted.\n\U0001f50a The job has ended."),
+                             self.ends(), self.NOTE)
+            self.assertEqual((out[-4], out[-1]), (None, "asked\nnew\n" + SPOKEN), other)
+        # before the answer (as OpenWhisperer's own extension sends one at the start of a run): nothing changes
+        out, all_ = self.pi({"label": self.now}, self.sent(), self.got(), woke, self.asks("Run the tests"),
+                            self.says(SPOKEN), self.ends(), self.NOTE)
+        self.assertEqual((out[3]["messages"][-1]["content"][-1]["text"], out[-1]),
+                         (all_["text"], "asked\nnew\n" + SPOKEN))
+        # the person dictates again in the same run: that prompt is asked for the line, and its answer is kept
+        letter = '<hc from="t3 lead">Free?</hc>'
+        out, all_ = self.pi({"label": self.now}, self.sent(), self.got(), self.says(SPOKEN),
+                            self.sent(letter, streamingBehavior="steer"), self.got(letter), self.says("Told."),
+                            {"label": self.now}, self.sent("And now?", streamingBehavior="steer"), self.got("And now?"),
+                            self.asks("Run the tests", letter, "And now?"), self.says("Now.\n\U0001f50a The second."),
+                            self.ends(), self.NOTE)
+        self.assertEqual((out[-4]["messages"][-1]["content"][-1]["text"], out[-1]),
+                         (all_["text"], "asked\nnew\nNow.\n\U0001f50a The second."))
+        # an extension's prompt is known once: the same words dictated later are the person's
+        out, all_ = self.pi(self.sent("Go on", source="extension"), self.got("Go on"), self.says("On."), self.ends(),
+                            {"label": self.now}, self.sent("Go on"), self.got("Go on"), self.asks("Go on"),
+                            self.says(SPOKEN), self.ends(), self.NOTE)
+        self.assertEqual((out[-4]["messages"][-1]["content"][-1]["text"], out[-1]),
+                         (all_["text"], "asked\nnew\n" + SPOKEN))
+        # the same words from an extension after the dictated prompt has its answer, in the same run: not that prompt
+        out, _ = self.pi(self.sent("Zero"), self.got("Zero"), {"label": self.now},
+                         self.sent("Go on", streamingBehavior="steer"), self.got("Go on"), self.says(SPOKEN),
+                         self.sent("Go on", source="extension", streamingBehavior="steer"), self.got("Go on"),
+                         self.asks("Zero", "Go on"), self.says("On.\n\U0001f50a Never said."), self.ends(), self.NOTE)
+        self.assertEqual((out[-4], out[-1]), (None, "asked\nnew\n" + SPOKEN))
+        # another extension changed the dictated words on their way: still the person's prompt
+        out, all_ = self.pi({"label": self.now}, self.sent("Fix it"), self.got("Fix it, and say why."),
+                            self.asks("Fix it, and say why."), self.says(SPOKEN), self.ends(), self.NOTE)
+        self.assertEqual((out[-4]["messages"][-1]["content"][-1]["text"], out[-1]),
+                         (all_["text"], "asked\nnew\n" + SPOKEN))
+        # escape gives a dictated prompt Pi held back to the person: the same words from an extension are not it
+        out, _ = self.pi(self.sent("Zero"), self.got("Zero"), {"label": self.now},
+                         self.sent("Go on", streamingBehavior="steer"), self.ends(aborted=True),
+                         self.sent("Go on", source="extension"), self.got("Go on"), self.asks("Go on"),
+                         self.says("On."), self.ends(), self.NOTE)
+        self.assertEqual((out[-4], out[-1]), (None, "\nnew\nOn."))
+        # a skill or a template Pi put in the place of the dictated words: still the person's prompt
+        skill = '<skill name="review" location="/opt/x/review.md">\nRead it twice.\n</skill>\n\nthe last change'
+        out, all_ = self.pi({"label": self.now}, self.sent("/skill:review the last change"), self.got(skill),
+                            self.asks(skill), self.says(SPOKEN), self.ends(), self.NOTE)
+        self.assertEqual((out[-4]["messages"][-1]["content"][-1]["text"], out[-1]),
+                         (all_["text"], "asked\nnew\n" + SPOKEN))
+        # typed after the answer to another agent's message, in the same run: its answer is the one `p` reads
+        out, _ = self.pi({"label": self.now}, self.sent(), self.got(), self.says(SPOKEN),
+                         self.sent(letter, streamingBehavior="steer"), self.got(letter), self.says("Told."),
+                         self.sent("And this?", streamingBehavior="steer"), self.got("And this?"),
+                         self.asks("Run the tests", letter, "And this?"), self.says("Typed for."), self.ends(),
+                         self.NOTE)
+        self.assertEqual((out[-4], out[-1]), (None, "\nnew\nTyped for."))
+
+    def test_a_dictated_prompt_pi_refuses(self):
+        """No model, no login: Pi takes the prompt and starts nothing. The next run, of a message that is not the
+        person's, is not asked for the line and not read aloud."""
+        letter = '<hc from="t3 lead">Free?</hc>'
+        out, _ = self.pi({"label": self.now}, self.sent(), self.NOTE, self.sent(letter), self.got(letter),
+                         self.asks(letter), self.says("Told.\n\U0001f50a Told the lead."), self.ends(), self.NOTE,
+                         self.sent("Again"), self.got("Again"), self.asks("Again"))
+        self.assertEqual((out[1], out[4], out[7], out[-1]),
+                         ("asked\n\n", None, "\nnew\nTold.\n\U0001f50a Told the lead.", None))
+
+    def test_another_session(self):
+        """Pi quit and started again, /new, /resume: the note's answer was the session's before. In its place what
+        the session that is there answered last; none for a new one."""
+        last = (("An old one.", "stop"), ("Then this.", "length"), ("Let me look.", "toolUse"),
+                ("Half an ans", "aborted"), ("", "error"))
+        cases = (("startup", (), "\n\n"), ("new", (), "\n\n"), ("startup", last, "\n\nThen this."),
+                 ("resume", last, "\n\nThen this."), ("fork", last[:1], "\n\nAn old one."),
+                 ("reload", (), "asked\nnew\n" + SPOKEN))  # reload: the same session
+        for reason, answers, after in cases:
+            self.note.parent.mkdir(parents=True, exist_ok=True)
+            self.note.write_text("asked\nnew\n" + SPOKEN)
+            out, all_ = self.pi(self.starts(reason, *answers), self.NOTE)
+            self.assertEqual((out, all_["calls"]), ([None, after], []), (reason, answers))
+        self.note.unlink()
+        out, _ = self.pi(self.starts("startup", *last), self.NOTE)
+        self.assertEqual(out, [None, None])  # nobody dictated in this terminal: nothing is kept
+
+    def test_no_terminal_of_herdr_core(self):
+        for value in (None, "", "t 7", "../x", "t7;ls", "x" * 65):
+            out, all_ = self.pi({"label": self.now}, self.sent(), self.NOTE, HC_TERMINAL_ID=value)
+            self.assertEqual((all_["handlers"], out, all_["calls"]), ([], [None, None], []), value)
+        self.assertEqual(self.pi()[1]["handlers"],
+                         ["agent_settled", "context", "input", "message_end", "session_start"])
+
+    def test_without_hc(self):
+        """No hc, or one that does not answer: a typed prompt. Never in the way of the prompt."""
+        self.note.parent.mkdir(parents=True)
+        self.note.write_text("asked\nnew\nThe answer before.")
+        out, all_ = self.pi({"label": self.now}, self.sent(), self.NOTE, PATH=str(self.home / "nowhere"))
+        self.assertEqual((out, all_["calls"]), ([None, "\n\nThe answer before."], []))
+        out, all_ = self.pi({"label": self.now}, {"hc": 1}, self.sent(), self.NOTE)
+        self.assertEqual((out, len(all_["calls"])), ([None, "\n\nThe answer before."], 1))
+        own = self.home / ".local" / "bin"  # where herdr-core puts it, when the shell's path has none
+        own.mkdir(parents=True)
+        shutil.copy(self.home / "bin" / "hc", own / "hc")
+        out, all_ = self.pi({"label": self.now}, self.sent(), self.NOTE, PATH=str(self.home / "nowhere"))
+        self.assertEqual((out[-1], [c["args"][0] for c in all_["calls"]]),
+                         ("asked\n\nThe answer before.", ["get", "label"]))
+
+    def test_an_answer_that_waits_is_kept(self):
+        """A run nobody sent (an extension's own) ends before hcGUI took the answer to the dictated prompt."""
+        self.note.parent.mkdir(parents=True)
+        self.note.write_text("asked\nnew\n" + SPOKEN)
+        out, _ = self.pi(self.says("By the way."), self.ends(), self.NOTE)
+        self.assertEqual(out[-1], "asked\nnew\n" + SPOKEN)
+        self.note.write_text("\nnew\n" + SPOKEN)  # taken: what it said last is for "Read aloud"
+        out, _ = self.pi(self.says("By the way."), self.ends(), self.NOTE)
+        self.assertEqual(out[-1], "\nnew\nBy the way.")
+
+    def test_a_request_as_it_may_come(self):
+        plain = {**self.prompt("Plain"), "content": "Plain"}
+        shown = {**self.prompt("Plain"),
+                 "content": [{"type": "text", "text": "Plain"}, {"type": "image", "data": "eA=="}]}
+        # a long run: Pi put a summary in place of the prompt. The words then come last, as a message of their own
+        summary = [{"role": "compactionSummary", "summary": "So far.", "timestamp": 1},
+                   {"role": "assistant",
+                    "content": [{"type": "toolCall", "id": "c1", "name": "read", "arguments": {}}]},
+                   {"role": "toolResult", "toolCallId": "c1", "content": [{"type": "text", "text": "x"}]}]
+        asks = [{"on": "context", "event": {"messages": messages}} for messages in ([plain], [shown], summary)]
+        out, all_ = self.pi({"label": self.now}, self.sent("Plain"), asks[0], self.got("Plain"), *asks)
+        words = {"type": "text", "text": all_["text"]}
+        self.assertIsNone(out[1])  # not before the model has the prompt
+        self.assertEqual(out[3]["messages"], [{**plain, "content": [{"type": "text", "text": "Plain"}, words]}])
+        self.assertEqual(out[4]["messages"], [{**shown, "content": [*shown["content"], words]}])
+        self.assertEqual((out[5]["messages"][:3], out[5]["messages"][3]["role"], out[5]["messages"][3]["content"]),
+                         (summary, "user", [words]))
+
+    def test_a_long_answer_and_old_notes(self):
+        long = "x" * 30000 + "\n\U0001f50a The end."
+        folder = self.note.parent
+        folder.mkdir(parents=True)
+        for name, days in (("t1", 31), ("t2.pi", 31), ("t3.pi", 29)):
+            (folder / name).write_text("\n\n")
+            os.utime(folder / name, (time.time() - days * 86400,) * 2)
+        out, _ = self.pi({"label": self.now}, self.sent(), self.got(), self.says(long), self.ends(), self.NOTE)
+        self.assertEqual(out[-1], "asked\nnew\n" + long[-20000:])
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["t3.pi", "t7.pi"])  # as role.sh: 30 days
+
+
+class PiEndToEndTests(unittest.TestCase):
+    """pi/hcgui-voice.ts in Pi itself, when Pi is on this Mac: its own window in a pseudo-terminal, Pi's scripted model
+    (no network, no real model), settings and sessions in a folder of the test, a made-up hc. The extension is there
+    as the README sets it up: a link in the extensions folder. It shows that Pi 1.12 calls the extension as the
+    made-up Pi of PiExtensionTests does; and that Pi starts with it at all."""
+
+    WRITTEN_FOR = (1, 12)  # Pi's version: an older one has other events, or none of these options
+
+    FAUX = """import { appendFileSync } from "node:fs";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+export default function (pi: any) {
+  const slow = Number(process.env.SLOW || 0);
+  const faux = fauxProvider(slow ? { tokensPerSecond: slow } : {});
+  const answers: string[] = JSON.parse(process.env.ANSWERS || "[]");
+  faux.setResponses(answers.map((text) => (context: any) => {
+    appendFileSync(process.env.SEEN!, JSON.stringify(context.messages) + "\\n");
+    return fauxAssistantMessage(text);
+  }));
+  pi.registerProvider(faux.provider);
+}
+"""
+    # its line in the log once it has answered: a test that waits for the line may change the label then
+    HC = ('#!/bin/sh\ncase $1 in get) /bin/cat "$HC_GET" ;; label) printf \'{"labels":{}}\' >"$HC_GET" ;; esac\n'
+          'echo "$*" >>"$HC_LOG"\n')
+    REPORT = rb"\x1b\]7501;state=%s:app=pi"
+
+    # pi is a script of node: node's folder too, when it is not Pi's own
+    PATH = ":".join(dict.fromkeys(str(Path(p).parent) for p in (PI, NODE) if p)) + ":/usr/bin:/bin"
+
+    @classmethod
+    def setUpClass(cls):
+        if not PI:
+            raise unittest.SkipTest("no pi on this Mac")
+        try:
+            out = subprocess.run([PI, "--version"], env={"PATH": cls.PATH, "HOME": "/nonexistent", "PI_OFFLINE": "1"},
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            found = re.search(r"(\d+)\.(\d+)", out.stdout + out.stderr) if out.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            found = None
+        if not found or tuple(map(int, found.groups())) < cls.WRITTEN_FOR:
+            raise unittest.SkipTest("no pi that starts here, or one before 1.12")
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.top = Path(self._tmp.name).resolve()
+        for name in ("agent/extensions", "home", "work", "sessions", "bin"):
+            (self.top / name).mkdir(parents=True)
+        (self.top / "agent" / "extensions" / "hcgui-voice.ts").symlink_to(PI_EXTENSION)  # README: Voice, Setup
+        (self.top / "faux.ts").write_text(self.FAUX)
+        (self.top / "bin" / "hc").write_text(self.HC)
+        (self.top / "bin" / "hc").chmod(0o755)
+        self.note = self.top / "state" / "voice" / "t9.pi"
+        self.label("")
+        self.fd, self.pid, self.screen = -1, 0, b""
+
+    def label(self, value):
+        (self.top / "hcget.json").write_text(json.dumps({"labels": {"voice": value} if value else {}}))
+
+    def command(self, answers, slow=0, *more):
+        """Pi with only the scripted model and hcGUI's extension, and nothing of the Mac's own Pi."""
+        env = {"HOME": str(self.top / "home"), "PATH": f"{self.top / 'bin'}:{self.PATH}",
+               "HC_TERMINAL_ID": "t9", "HCGUI_STATE": str(self.top / "state"), "SEEN": str(self.top / "seen"),
+               "HC_LOG": str(self.top / "hc.log"), "HC_GET": str(self.top / "hcget.json"), "PI_OFFLINE": "1",
+               "PI_PROGRAM_STATUS": "1", "TERM": "xterm-256color", "ANSWERS": json.dumps(answers), "SLOW": str(slow)}
+        args = [PI, "--agent-dir", str(self.top / "agent"), "--session-dir", str(self.top / "sessions"),
+                "-e", str(self.top / "faux.ts"), "--model", "faux/faux-1", "-ns", "-np", "-nc",
+                "--no-themes", "--no-tools", *more]
+        return args, env
+
+    def start(self, answers, slow=0, *more):
+        import pty
+        args, env = self.command(answers, slow, *more)
+        self.screen = b""
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.chdir(self.top / "work")
+            os.execve(args[0], args, env)
+        self.addCleanup(self.stop)
+        self.assertTrue(self.wait(self.REPORT % b"idle"), self.screen[-300:])
+
+    def stop(self):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.kill(self.pid, sig)
+                for _ in range(40):
+                    if os.waitpid(self.pid, os.WNOHANG)[0]:
+                        break
+                    self.wait(rb"never shown", 1, 0.05)  # read: a program cannot end while its window is not read
+                else:
+                    continue
+                break
+            except OSError:
+                break
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+    def wait(self, pattern, count=1, seconds=60.0):
+        """Until Pi's window has shown `pattern` `count` times."""
+        end = time.monotonic() + seconds
+        while len(re.findall(pattern, self.screen)) < count:
+            if time.monotonic() > end:
+                return False
+            if select.select([self.fd], [], [], 0.05)[0]:
+                try:
+                    self.screen += os.read(self.fd, 65536)
+                except OSError:
+                    return False
+        return True
+
+    def send(self, text, pattern, count):
+        """Type a prompt and press enter until Pi shows `pattern` `count` times: right after its start an enter can
+        come before its field takes one."""
+        os.write(self.fd, text.encode())
+        self.wait(re.escape(text.encode()[-6:]), len(re.findall(re.escape(text.encode()[-6:]), self.screen)) + 1, 10)
+        for _ in range(30):
+            os.write(self.fd, b"\r")
+            if self.wait(pattern, count, 1):
+                return
+        self.fail(f"{text!r} was not sent: {self.screen[-300:]!r}")
+
+    def read(self):
+        try:
+            return self.note.read_text()
+        except OSError:
+            return None
+
+    def seen(self):
+        """What the model got with each request: (who, the texts) of each message."""
+        out = []
+        for line in (self.top / "seen").read_text().splitlines():
+            out.append([(m["role"], [part["text"] for part in m["content"] if part["type"] == "text"])
+                        for m in json.loads(line) if m["role"] != "system"])
+        return out
+
+    def calls(self):
+        log = self.top / "hc.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def test_pi_starts_with_it_and_print_mode_is_left_alone(self):
+        """An extension Pi cannot load ends Pi with an error, in every mode. And `pi -p` is how another agent starts
+        Pi, with that agent's terminal id: its label and its note are not touched."""
+        self.label(str(int(time.time())))
+        args, env = self.command([SPOKEN])
+        out = subprocess.run([*args, "-p", "hello"], env=env, cwd=self.top / "work", stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, timeout=120)
+        self.assertEqual((out.returncode, out.stdout.strip(), out.stderr), (0, SPOKEN, ""))
+        self.assertEqual((self.calls(), self.read()), ([], None))
+        self.assertEqual(self.seen(), [[("user", ["hello"])]])
+
+    def test_a_dictated_and_a_typed_prompt(self):
+        self.start([SPOKEN, "Typed for."])
+        self.label(str(int(time.time())))
+        self.send("hello there", self.REPORT % b"done", 1)
+        # Pi reports "done" only after the extension has left the answer: hcGUI finds it at its first look
+        self.assertEqual(self.read(), "asked\nnew\n" + SPOKEN)
+        self.assertEqual(oct(self.note.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(self.calls(), ["get t9 --json", "label t9 voice="])
+        self.send("and again", self.REPORT % b"done", 2)
+        self.assertEqual(self.read(), "\nnew\nTyped for.")
+        first, second = self.seen()
+        words = first[-1][1][-1]
+        self.assertIn("starting with \U0001f50a", words)
+        self.assertEqual(first, [("user", ["hello there", words])])
+        # not kept in the session: the next request has the prompt as it was typed
+        self.assertEqual(second, [("user", ["hello there"]), ("assistant", [SPOKEN]), ("user", ["and again"])])
+        self.assertEqual(self.calls()[2:], ["get t9 --json"])
+        self.assertEqual(re.findall(rb"7501;state=(\w+):app=pi", self.screen),
+                         [b"idle", b"working", b"done", b"working", b"done"])
+
+    def test_dictated_while_pi_works(self):
+        """Pi takes a prompt sent while it works into the same run: only the event `input` tells of it."""
+        # the first answer takes some 8 seconds: time enough for the second prompt, also on a busy Mac
+        self.start(["word " * 100 + "end of the first.", "Second.\n\n\U0001f50a The second works."], slow=15)
+        self.send("first prompt", self.REPORT % b"working", 1)
+        self.label(str(int(time.time())))
+        os.write(self.fd, b"second prompt")
+        self.wait(rb"second prompt", 1, 10)
+        os.write(self.fd, b"\r")
+        self.assertTrue(self.wait(self.REPORT % b"done"), self.screen[-300:])
+        self.assertEqual(self.read(), "asked\nnew\nSecond.\n\n\U0001f50a The second works.")
+        self.assertEqual(self.calls(), ["get t9 --json", "get t9 --json", "label t9 voice="])
+        first, second = self.seen()
+        self.assertEqual(first, [("user", ["first prompt"])])
+        self.assertEqual([who for who, _ in second], ["user", "assistant", "user"])
+        self.assertEqual((second[0][1], second[2][1][0], len(second[2][1])), (["first prompt"], "second prompt", 2))
+        self.assertEqual(re.findall(rb"7501;state=(\w+):app=pi", self.screen), [b"idle", b"working", b"done"])
+
+    def held(self, text, enter=b"\r"):
+        """Type a prompt while Pi works, and send it: Pi holds it until the model takes it."""
+        asked = len(self.calls())
+        os.write(self.fd, text.encode())
+        self.wait(re.escape(text.encode()), 1, 10)
+        os.write(self.fd, enter)
+        for _ in range(200):  # the extension has asked hc about it: Pi has it
+            if len(self.calls()) > asked:
+                return
+            self.wait(rb"never shown", 1, 0.05)
+        self.fail(f"{text!r} was not sent: {self.screen[-300:]!r}")
+
+    def test_typed_then_dictated_while_pi_works(self):
+        """Pi holds both, and the model gets the typed one first or both at once: the words go with the dictated one."""
+        last = "Last.\n\n\U0001f50a The dictated one."
+        self.start(["word " * 100 + "end of the first.", last, last], slow=15)  # some 8 seconds for the first
+        self.send("first prompt", self.REPORT % b"working", 1)
+        self.held("typed one")
+        self.label(str(int(time.time())))
+        self.held("dictated one")
+        self.assertTrue(self.wait(self.REPORT % b"done"), self.screen[-300:])
+        self.assertEqual(self.read(), "asked\nnew\n" + last)
+        self.assertEqual(self.calls(), ["get t9 --json"] * 3 + ["label t9 voice="])
+        prompts = [parts for request in self.seen() for who, parts in request if who == "user"]
+        self.assertEqual({(parts[0], len(parts)) for parts in prompts},
+                         {("first prompt", 1), ("typed one", 1), ("dictated one", 2)})
+        self.assertIn("starting with \U0001f50a", [parts for parts in prompts if len(parts) == 2][0][1])
+
+    def test_dictated_before_a_typed_one_that_waits_for_the_end(self):
+        """alt+enter keeps a prompt for the end of the run, enter hands one over at once: the dictated prompt has its
+        answer when the typed one comes, and the answer to that is not the one read aloud."""
+        mine = "Mine.\n\n\U0001f50a The dictated one."
+        self.start(["word " * 100 + "end of the first.", mine, "For the typed one."], slow=15)
+        self.send("first prompt", self.REPORT % b"working", 1)
+        self.held("typed one", b"\x1b\r")
+        self.label(str(int(time.time())))
+        self.held("dictated one")
+        self.assertTrue(self.wait(self.REPORT % b"done"), self.screen[-300:])
+        self.assertEqual(self.read(), "asked\nnew\n" + mine)
+        _, second, third = self.seen()
+        self.assertEqual([(parts[0], len(parts)) for who, parts in second if who == "user"],
+                         [("first prompt", 1), ("dictated one", 2)])
+        self.assertEqual([(parts[0], len(parts)) for who, parts in third if who == "user"],
+                         [("first prompt", 1), ("dictated one", 1), ("typed one", 1)])
+
+    def test_escape(self):
+        """A stopped run: Pi reports "idle", and nothing is left to be read aloud."""
+        self.start(["word " * 200 + "never the end."], slow=20)
+        self.label(str(int(time.time())))
+        self.send("a long one", self.REPORT % b"working", 1)
+        for _ in range(100):
+            if self.read() is not None:
+                break
+            self.wait(rb"never shown", 1, 0.05)
+        self.assertEqual(self.read(), "asked\n\n")
+        os.write(self.fd, b"\x1b")
+        self.assertTrue(self.wait(self.REPORT % b"idle", 2), self.screen[-300:])
+        self.assertEqual(self.read(), "\n\n")
+
+    def until(self, note, seconds=30.0):
+        """The note, once it is `note`: Pi goes on starting after its window is there."""
+        end = time.monotonic() + seconds
+        while self.read() != note and time.monotonic() < end:
+            self.wait(rb"never shown", 1, 0.1)
+        return self.read()
+
+    def test_another_agents_message_after_the_answer(self):
+        """Typed in while Pi writes the answer to a dictated prompt, as `hc send` types it: Pi answers it in the same
+        run. The note keeps the answer to the person, and the answer to the agent is not asked for the line."""
+        mine = "word " * 100 + "\n\n\U0001f50a The person's answer."
+        self.start([mine, "Told.\n\n\U0001f50a I told the lead."], slow=15)  # some 8 seconds for the first
+        self.label(str(int(time.time())))
+        self.send("a dictated one", self.REPORT % b"working", 1)
+        letter = '<hc from="t3 lead">Is port 80 free?</hc>'
+        os.write(self.fd, letter.encode())
+        self.wait(rb"port 80 free", 1, 10)
+        os.write(self.fd, b"\r")
+        self.assertTrue(self.wait(self.REPORT % b"done"), self.screen[-300:])
+        self.assertEqual(self.read(), "asked\nnew\n" + mine)
+        first, second = self.seen()
+        self.assertEqual((len(first[0][1]), second),
+                         (2, [("user", ["a dictated one"]), ("assistant", [mine]), ("user", [letter])]))
+        self.assertEqual(self.calls(), ["get t9 --json", "label t9 voice="])
+        self.assertEqual(re.findall(rb"7501;state=(\w+):app=pi", self.screen),
+                         [b"idle", b"working", b"done"])  # one run
+
+    def test_another_session(self):
+        """Pi quit and started again in the terminal: "Read aloud" has what the session that is there answered last,
+        none for a new one. Not the answer of the session before."""
+        self.start([SPOKEN])
+        self.label(str(int(time.time())))
+        self.send("hello there", self.REPORT % b"done", 1)
+        self.assertEqual(self.read(), "asked\nnew\n" + SPOKEN)
+        self.stop()
+        self.start(["Never asked."], 0, "--continue")
+        self.assertEqual(self.until("\n\n" + SPOKEN), "\n\n" + SPOKEN)
+        self.stop()
+        self.start(["Never asked."])
+        self.assertEqual(self.until("\n\n"), "\n\n")
+
+    def test_reload_loads_it(self):
+        """README, Setup: a Pi that runs already loads the extension with /reload."""
+        link = self.top / "agent" / "extensions" / "hcgui-voice.ts"
+        link.unlink()
+        self.start(["Typed for."])
+        self.label(str(int(time.time())))
+        self.send("without it", self.REPORT % b"done", 1)
+        self.assertEqual((self.read(), self.calls()), (None, []))
+        link.symlink_to(PI_EXTENSION)
+        os.write(self.fd, b"/reload")
+        self.wait(rb"/reload", 1, 10)
+        os.write(self.fd, b"\r")
+        self.assertTrue(self.wait(rb"hcgui-voice\.ts", 1, 30), self.screen[-300:])  # Pi lists what it loaded
+        self.send("and with it", self.REPORT % b"done", 2)
+        # the scripted model is loaded anew too, and starts over
+        self.assertEqual((self.read(), self.calls()), ("asked\nnew\nTyped for.", ["get t9 --json", "label t9 voice="]))
+        self.assertEqual(self.seen()[-1][-1][1][0], "and with it")
+        self.assertEqual(len(self.seen()[-1][-1][1]), 2)  # the prompt and the words
+
+
 class VoiceListTests(unittest.TestCase):
     """"Voice" in an agent's menu (owner, 26 Dec: "on right-click, on an agent, we can 'Select voice', from those available
     in OW"): OpenWhisperer's voices, kept for the role or on the terminal, and heard at once."""
@@ -13114,6 +14324,22 @@ class VoiceKeysTests(unittest.TestCase):
                 self.side.handle_key(hcgui.curses.KEY_MOUSE, (x + at, y, 1))
             self.assertEqual((hcgui.read_voice_on(self.state), self.side.mode), (False, "open"))
             self.assertRegex(self.lines()[-1], r"fold +\(i\)$")
+
+    def test_pi_has_the_voice_entries_and_no_role(self):
+        agent = hcgui.Item("agent", "space:dev", "mini/t5")
+        pi = dataclasses.replace(self.side.term_of("mini/t5"), agent="pi")
+        other = dataclasses.replace(pi, agent="codex")
+        with mock.patch.object(self.side, "term_of", lambda address: pi):
+            labels = self.labels(agent)
+            self.assertEqual([e for e in labels if e in ("Read aloud", "Voice", "Voice on", "Role assignment")],
+                             ["Read aloud", "Voice", "Voice on"])
+        with mock.patch.object(self.side, "term_of", lambda address: other):
+            self.assertFalse({"Read aloud", "Voice", "Voice on", "Role assignment"} & set(self.labels(agent)))
+        snap = {"kind": "space", "tabs": [{"address": "mini/t1", "agent": "pi"}, {"address": "mini/t2", "agent": "zsh"},
+                                          {"address": "mini/t3", "agent": "claude-code"}], "panes": []}
+        self.assertEqual(["Read aloud" in [e.label for e in hcgui.tab_entries(snap, a)]
+                          for a in ("mini/t1", "mini/t2", "mini/t3")], [True, False, True])
+        self.assertEqual(hcgui.tab_info({"agent": "pi", "cwd": "", "status": "working"}).split(" ")[0], "Pi")
 
     def test_the_menus(self):
         agent = hcgui.Item("agent", "space:dev", "mini/t5")

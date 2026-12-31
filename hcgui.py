@@ -79,7 +79,7 @@ click on a tab (or in the view: the shown terminal) its menu (New terminal, Rena
 asks for "y"; Sort by name while the tabs were dragged), clicks only: keys typed then go on to the view; a tab dragged
 left or right keeps its place (order.json, TabDrag);
 a paste (a dropped file) in the sidebar or the tab bar goes on to the view too; without a sidebar, c or o (also a
-click on "›" at its left edge, or on the window's last line, "› open sidebar") brings it back, open. z gives the whole window to the shown terminal (tmux's zoom); a click on the line it shows on top
+click on "›" at its left edge) brings it back, open. z gives the whole window to the shown terminal (tmux's zoom); a click on the line it shows on top
 ("‹ back") brings the panes back.
 
 The separator (the line between the upper part and the agents) can be moved: a press on it, the pointer moved with
@@ -119,6 +119,7 @@ import curses
 import datetime
 import errno
 import fcntl
+import hashlib
 import json
 import locale
 import math
@@ -175,6 +176,10 @@ PLAIN_PROGRAMS = ("zsh", "bash", "sh", "fish", "login")
 # hc's word for Claude Code: only its terminals get an account mark, the tab bar names it "Claude Code", and a shell
 # with Claude Code in front (typed there: hc names the shell) counts as one (with_foreground)
 CLAUDE_AGENT = "claude-code"
+# hc's word for Pi (its status says app=pi). Voice works with these two: role.sh is Claude Code's hook, and
+# pi/hcgui-voice.ts Pi's extension
+PI_AGENT = "pi"
+VOICE_AGENTS = (CLAUDE_AGENT, PI_AGENT)
 # A shell started from a tab's "New terminal on the right": a child of that tab's terminal with the label pane=right,
 # shown in a pane right of the view while its parent is shown, never as a tab of its own (owner, 26 Nov: herdr's
 # small pane beside an agent, a terminal the agent can see). Its pane: tmux's @hcgui_role "right", RIGHT_SHARE of
@@ -243,8 +248,8 @@ ENGINE_GRACE = 3.0
 # A double click is two presses: after a press opened, closed or used the menu or the list of keys, or folded or
 # opened the sidebar, presses are dropped for this long, so the second one never acts on what is under it now.
 MOUSE_QUIET = 0.4
-# A sidebar brought back by a click drops presses for this long: its "‹ fold" is where "› open sidebar" was, and the
-# second press of a slow double click folded it again at once.
+# A sidebar brought back by a click drops presses for this long: the second press of a slow double click on "›" lands
+# on the new sidebar, and must not act on what is drawn there.
 BACK_QUIET = 0.6
 BACK_ENV = "HCGUI_BACK"  # set for such a sidebar (split_sidebar)
 # A drag of the separator with no mouse event for this long: the next move is taken for the press of a new click whose
@@ -437,6 +442,15 @@ def parse_foreground(value: object) -> str:
     if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
         return ""
     return CLAUDE_AGENT if claude_argv(argv) else ""
+
+
+def pi_in_front(value: object) -> bool:
+    """Is Pi the program in front (the "foreground" of `hc get`)? It names itself "pi". Asked only where herdr-core
+    names no program: Pi takes its status back while its editor for a prompt is open (ctrl+g), and herdr-core then
+    counts a turn; or it reports none at all (PI_PROGRAM_STATUS=0)."""
+    argv = value.get("argv") if isinstance(value, dict) else None
+    return (isinstance(argv, list) and bool(argv) and isinstance(argv[0], str)
+            and argv[0].rsplit("/", 1)[-1] == PI_AGENT)
 
 
 def parse_info(raw: str, address: str) -> Info:
@@ -2057,7 +2071,8 @@ def menu_entries(item: Item, group: Optional[Group], first: str = FIRST, servers
     A usage line's own menu (usage_item, a right click on one) has only "Rename" (that subscription's display name),
     "Refresh" (the same as r) and "Hide usage". HCGUI_USAGE=0: the caller passes `usage` True (no entry). `claude`:
     the row's terminal runs Claude Code (ROLE). `team`: the row is a space or an agent of one (TEAM). `voice`: is voice
-    on (its switch, "Read aloud" and "Voice", for Claude Code)? None: OpenWhisperer is not on this Mac."""
+    on (its switch, "Read aloud" and "Voice")? None: no entries, the row is no agent voice works with (VOICE_AGENTS), or
+    OpenWhisperer is not on this Mac."""
     if item.kind == USAGE_KIND:
         return [USAGE_RENAME, USAGE_REFRESH, usage_switch(True)]
     section = menu_section(item, group)
@@ -2065,7 +2080,7 @@ def menu_entries(item: Item, group: Optional[Group], first: str = FIRST, servers
                                     ("devs", devs_entry(True), devs)) if name == section and shown]
     hidden = [e for e, shown in ((servers_entry(False), servers), (agents_entry(False), agents),
                                  (devs_entry(False), devs), (usage_switch(False), usage)) if not shown]
-    aloud = [SAY_ENTRY, SPEAKER, voice_entry(voice)] if claude and voice is not None else []
+    aloud = [SAY_ENTRY, SPEAKER, voice_entry(voice)] if voice is not None else []
     return menu_actions(item, group, first, claude, team) + aloud + own + hidden
 
 
@@ -2938,7 +2953,7 @@ def short_folder(cwd: str) -> str:
 
 # hc's program words drawn as the product's own name in the line about the shown terminal (tab_info); others as hc
 # gives them ("zsh", "node")
-PROGRAM_NAMES = {CLAUDE_AGENT: "Claude Code"}
+PROGRAM_NAMES = {CLAUDE_AGENT: "Claude Code", PI_AGENT: "Pi"}
 
 
 def tab_info(tab: Mapping[str, object], room: int = 200, with_id: bool = False) -> str:
@@ -3056,7 +3071,7 @@ def tab_menu_entries(kind: str, ordered: bool = False, right: bool = False, alou
     folder), Rename, Move to space (only in a space), Close, and "Sort by name" while the tabs were dragged into an
     order of their own (`ordered`). Clicks pick; the keys are the sidebar's for the same actions, kept only to match
     its entries (the tab menu takes no keys). The right pane's shell has no menu: its header asks Close (RightHead).
-    `aloud`: "Read aloud" too (Claude Code, OpenWhisperer on this Mac)."""
+    `aloud`: "Read aloud" too (Claude Code or Pi, OpenWhisperer on this Mac)."""
     entries = [Entry("new", "New terminal", "n")] + ([Entry("right", "Split right", "")] if right else [])
     entries += [Entry("files", "Files", "f"), Entry("rename", "Rename", "e")]
     if kind == "space":
@@ -3096,7 +3111,7 @@ def menu_entry_at(segs: Sequence[Seg], x: int) -> Optional[int]:
 
 def tab_entries(snap: Mapping[str, object], address: str) -> List[Entry]:
     """The menu entries of the tab at `address` as the snapshot has it now (tab_menu_entries)."""
-    aloud = (tab_of(snap, address) or {}).get("agent") == CLAUDE_AGENT and voice_app()
+    aloud = (tab_of(snap, address) or {}).get("agent") in VOICE_AGENTS and voice_app()
     return tab_menu_entries(str(snap.get("kind") or ""), bool(snap.get("ordered")), right=not right_of(snap, address),
                             aloud=aloud)
 
@@ -4100,13 +4115,6 @@ def focus_view(win: Path = WINDOW) -> None:
     focus_pane("view", win)
 
 
-def hidden_line(shown: bool) -> None:
-    """The window's last line, "› open sidebar", while the sidebar is hidden: tmux's status line, which a click there
-    turns into the line "sidebar" of the request file "ask" (hcgui.tmux.conf). Owner, 26 Dec: the "›" on top "is not
-    super visible", "maybe we need one at the bottom also, where about fold is"."""
-    tmux("set", "-g", "@hcgui_hidden", "1" if shown else "", ";", "set-hook", "-R", "window-layout-changed")
-
-
 def zoom_view(win: Path = WINDOW) -> str:
     """The "z" key: the whole window for the shown terminal (tmux's zoom). A line on top, "‹ back", brings the panes
     back on a click (hcgui.tmux.conf). Returns a notice instead when nothing is shown (no target, or the view is
@@ -4217,11 +4225,23 @@ def typed_on(scr: "curses.window", key: int) -> List[int]:
     return rest_of_words(scr, keys) if len(keys) > 3 else keys
 
 
+def dictated_now(keys: Sequence[int], data: Optional[Path] = None) -> bool:
+    """Did OpenWhisperer type exactly these characters just now? It leaves the note of a dictation, named after the
+    SHA-256 of its words, before it types the first of them: a short one ("No.", "OK") is told from keys by that. A
+    lower count of characters would not do: keys typed ahead by hand ("ne") also arrive at once."""
+    try:
+        note = (data or VOICE_DATA) / "voice_turns" / hashlib.sha256(bytes(keys).strip()).hexdigest()
+        return abs(time.time() - note.stat().st_mtime) < VOICE_TYPED
+    except (OSError, ValueError):
+        return False
+
+
 def read_words(scr: "curses.window", key: int, question: bool = False) -> List[int]:
     """`key` and the characters that came with it at once, when they are words a dictation program typed (it types
     many characters in one go; a hand does not), else []: keys read to tell are given back. Words: 4 characters or
-    more, 3 of them different, so never a key held down (jjjj). `question`: one key would answer a question here;
-    any two characters at once are no answer then."""
+    more, 3 of them different, so never a key held down (jjjj); or fewer that OpenWhisperer has just noted as a
+    dictation (dictated_now: "No." was n, a new terminal). `question`: one key would answer a question here; any two
+    characters at once are no answer then."""
     if not 32 <= key < 256 or key == 127:
         return []
     keys = [key]
@@ -4232,7 +4252,7 @@ def read_words(scr: "curses.window", key: int, question: bool = False) -> List[i
             if 32 <= more < 256 and more != 127:
                 keys.append(more)
                 continue
-            if question and len(keys) > 1 or len(keys) > 3 and len(set(keys)) > 2:
+            if question and len(keys) > 1 or len(keys) > 3 and len(set(keys)) > 2 or dictated_now(keys):
                 back, words = [more] if more != -1 else [], keys
             else:
                 back, words = keys[1:] + ([more] if more != -1 else []), []
@@ -4993,9 +5013,11 @@ def autoopen_enabled() -> bool:
 # front, and its server on 127.0.0.1 says a text. Owner, 26 Dec: "keep the voice feature, we are going to use
 # openwhisperer"; before that: "everything on the laptop", "so [it] would speak-out only if I spoke-in, right?". One round:
 #   1. OpenWhisperer types a dictation while this window is in front, and leaves a note of it (a file named after the
-#      SHA-256 of the words): the shown Claude Code terminal gets the label "voice" (the time).
-#   2. The prompt is sent: role.sh, the hook, sees the label, takes it off, notes in ~/.local/state/hcgui/voice/<id> on
-#      that machine where the conversation is kept, and asks for a last line that starts with VOICE_MARK.
+#      SHA-256 of the words): the shown terminal, when Claude Code or Pi runs in it, gets the label "voice" (the time).
+#   2. The prompt is sent: role.sh, Claude Code's hook, sees the label, takes it off, notes in
+#      ~/.local/state/hcgui/voice/<id> on that machine where the conversation is kept, and asks for a last line that
+#      starts with VOICE_MARK. For Pi its extension pi/hcgui-voice.ts does the same, and at the end of the run leaves
+#      the answer itself in voice/<id>.pi.
 #   3. The turn ends, whichever tab is shown: that line (none: the answer's first sentence) goes to OpenWhisperer.
 # A typed prompt has no label, so nothing is said. An answer is said when its turn ends, whichever tab is shown then
 # (owner, 26 Dec; until then only the shown terminal's, and another tab stopped the voice): from a terminal that is not
@@ -5044,6 +5066,9 @@ VOICE_AWAY = "OpenWhisperer does not run, or is too old for voice (README)"
 VOICE_NO_HOOK = "not read aloud: role.sh does not run there (README: Voice, Setup)"
 VOICE_LATE = "not read aloud: the prompt was sent before its label"
 VOICE_LATE_OR_NONE = "not read aloud: sent before its label, or role.sh does not run there"
+VOICE_NO_EXTENSION = "not read aloud: hcGUI's extension is not loaded in Pi there (README: Voice, Setup)"
+VOICE_LATE_OR_NO_EXTENSION = "not read aloud: sent before its label, or hcGUI's extension is not loaded in Pi there"
+VOICE_NO_AGENT = "nothing to read aloud: neither Claude Code nor Pi is seen there"
 VOICE_ID = re.compile(r"pocket:(?:[a-z]{2}:)?[a-z0-9_-]{1,32}")  # OpenWhisperer's ids: pocket:heart, pocket:de:jane
 VOICES_FILE = "voices.json"  # in the state folder: {an agent file's name: a voice's id, "" for OpenWhisperer's own}
 SPEAKER_LABEL = "speaker"  # a terminal's own voice ("voice" is the mark of a dictated prompt)
@@ -5079,6 +5104,17 @@ VOICE_SCRIPT = ('f=${HCGUI_STATE:-$HOME/.local/state/hcgui}/voice/$1; [ -f "$f" 
                 '(if $how == "take" then {} else . end) else . end) '
                 '| (if $how == "take" then .marked else null end) // .last // "" | .[-20000:]\'); '
                 '[ -n "$t" ] || exit 6; [ "$2" != take ] || printf "%s\\n\\n" "$p" >"$f"; printf "%s" "$t"')
+# The same for Pi, from the note its extension leaves (pi/hcgui-voice.ts), with the answer in it: line 1 "asked" while
+# the answer to a dictated prompt waits, line 2 "new" when the text below answers the last prompt (else it is the
+# answer before, kept for "again"), then the text. No "drop", no jq. Exit 3: no note (the extension is not loaded
+# there, or nobody dictated to this terminal yet); 4: the last prompt was typed; 6: no answer yet. "take" writes the
+# note anew without "asked", beside it and then over it, for its owner only: it holds an answer.
+VOICE_SCRIPT_PI = ('f=${HCGUI_STATE:-$HOME/.local/state/hcgui}/voice/$1.pi; [ -f "$f" ] || exit 3; '
+                   '{ IFS= read -r a; IFS= read -r n; } <"$f"; [ "$2" = again ] || [ "$a" = asked ] || exit 4; '
+                   '[ "$2" != look ] || exit 0; [ "$2" = again ] || [ "$n" = new ] || exit 6; '
+                   't=$(/usr/bin/tail -n +3 "$f"); [ -n "$t" ] || exit 6; '
+                   '[ "$2" != take ] || { umask 077; { printf "\\n%s\\n" "$n"; /usr/bin/tail -n +3 "$f"; } >"$f.take" '
+                   '&& /bin/mv -f "$f.take" "$f"; } 2>/dev/null; /usr/bin/tail -n +3 "$f"')
 
 
 def voice_app() -> bool:
@@ -5315,6 +5351,12 @@ def spoken_line(answer: str) -> str:
     return said
 
 
+def has_line(answer: str) -> bool:
+    """Does `answer` hold a line that starts with VOICE_MARK: the line asked for?"""
+    lines = (line.strip().lstrip("> *_-") for line in answer.splitlines())
+    return any(line[0] in VOICE_MARKS for line in lines if line)
+
+
 def not_spoken(message: Any) -> str:
     """Why OpenWhisperer did not say a text, for a person: its message is written for an agent ("Not spoken: the German
     voice is still downloading (12 of 227 MB). Do not retry; reply in text only.")."""
@@ -5379,8 +5421,8 @@ class OpenWhisperer:
 
     def play(self, text: str, voice: str = "", who: str = "") -> str:
         """Say `text` in `voice` ("": the one chosen in OpenWhisperer); its id, for `stop`. `who`: the name of who
-        speaks, for OpenWhisperer's window (its field "from"); it never says it, `text` holds what is said. 2.2.0 and
-        2.2.1 read only the text and the voice."""
+        speaks, for OpenWhisperer's window (its field "from"); it never says it, `text` holds what is said. 2.3.0
+        shows it; 2.2.0 and 2.2.1 read only the text and the voice."""
         data = self.ask("POST", "/v1/audio/play", {"input": text, **({"voice": voice} if voice else {}),
                                                    **({"from": who} if who else {})})
         if data.get("status") != "accepted":
@@ -5489,13 +5531,14 @@ class Watch:
 
 @dataclass(frozen=True)
 class TurnLook:
-    """One terminal as `hc get` has it now: its status, hc's count of ended turns, what the status says, does it run
-    Claude Code, does it still carry the label "voice" (no prompt was sent since), and since when it has the status."""
+    """One terminal as `hc get` has it now: its status, hc's count of ended turns, what the status says, the agent
+    voice works with that runs there (one of VOICE_AGENTS; "": none of them), does it still carry the label "voice" (no
+    prompt was sent since), and since when it has the status."""
 
     status: str
     turn: int
     message: str
-    claude: bool
+    app: str
     marked: bool
     at: float = 0.0  # seconds since 1970; 0: not known
     role: str = ""  # its label "role"
@@ -5512,10 +5555,20 @@ def parse_turn(raw: str) -> TurnLook:
     turn, at = data.get("turn"), data.get("status_ms")
     role, speaker, name = (v if isinstance(v, str) else ""
                            for v in (labels.get("role"), labels.get(SPEAKER_LABEL), data.get("name")))
+    app, front = status.get("app"), data.get("foreground")
+    if not isinstance(app, str) or app not in VOICE_AGENTS:
+        app = parse_foreground(front) or (PI_AGENT if pi_in_front(front) else "")
+    if app == PI_AGENT:
+        role = ""  # role.sh hands a role to Claude Code only: one left on the terminal is not Pi's, nor is its voice
     return TurnLook(str(status.get("state") or ""), turn if isinstance(turn, int) else 0,
-                    str(status.get("msg") or ""),
-                    status.get("app") == CLAUDE_AGENT or parse_foreground(data.get("foreground")) == CLAUDE_AGENT,
+                    str(status.get("msg") or ""), app,
                     bool(labels.get(VOICE_LABEL)), at / 1000 if isinstance(at, int) else 0.0, role, speaker, name)
+
+
+def unknown(look: TurnLook, asked: "Asked") -> bool:
+    """Pi, dictated to, is in front and reports no status: its editor for a prompt is open, and what it does is not
+    known until that is closed."""
+    return not look.status and look.app == asked.app == PI_AGENT
 
 
 @dataclass
@@ -5539,8 +5592,9 @@ class Asked:
     tries: int = 0
     silent: bool = False  # its machine gave no answer at the last look or fetch
     group: str = ""  # the group this window showed it in then ("space:dev"): to say who speaks (Voice.group_of)
-    told: bool = False  # that role.sh does not run there
+    told: bool = False  # that role.sh does not run there (Pi: its extension)
     exact: bool = False  # the label names the words: it may have come after the prompt
+    app: str = CLAUDE_AGENT  # what ran there then (one of VOICE_AGENTS): its script reads the answer (Voice.read)
 
 
 class Voice:
@@ -5720,7 +5774,7 @@ class Voice:
         try:
             return parse_turn(self.hc("get", address, "--json"))
         except subprocess.CalledProcessError as exc:
-            return TurnLook("gone", 0, "", False, False) if error_kind(exc) in ("not_found", "machine_unknown") else None
+            return TurnLook("gone", 0, "", "", False) if error_kind(exc) in ("not_found", "machine_unknown") else None
         except (OSError, ValueError, subprocess.SubprocessError):
             return None
 
@@ -5744,8 +5798,9 @@ class Voice:
         return now is not None and now.recording
 
     def dictated(self, words: str, at: float, now: VoiceState) -> None:
-        """`words` (their note's name) are typed since `at`: the shown terminal, when Claude Code runs in it, gets the
-        label for role.sh. First of all, because enter follows at once when OpenWhisperer presses it. The time alone
+        """`words` (their note's name) are typed since `at`: the shown terminal, when Claude Code or Pi runs in it, gets
+        the label for role.sh, or for Pi's extension. First of all, because enter follows at once when OpenWhisperer
+        presses it. The time alone
         marks the next prompt, whatever the person changes in it; with the words' SHA-256 only that prompt counts: when
         it may be gone already, the label must never meet a later, typed one."""
         shown, (pane, waited) = current_target(self.win), self.typed_into(now)
@@ -5758,7 +5813,7 @@ class Voice:
             if not self.label(shown, exact if first else when):
                 return
             look = self.look(shown)
-            if look is None or not look.claude or look.status == "blocked":  # an answer to its question is no new
+            if look is None or not look.app or look.status == "blocked":  # an answer to its question is no new
                 self.label(shown, "")  # prompt: role.sh would not run, and the label would wait for a typed one
                 return
             sent = look.status == "working" and look.at >= at
@@ -5771,8 +5826,12 @@ class Voice:
             if before is not None:
                 before.before = None
             self.read_out.pop(shown, None)  # the answer to this prompt is a new one, also when it reads the same
-            self.asked[shown] = Asked(shown, look.turn, look.status == "working" and not sent, time.monotonic(), words,
-                                      at, pane, before, now.submits, group=self.group_of(shown), exact=named)
+            # Pi in front without a status (its editor for a prompt is open): it may work. herdr-core counted that
+            # run's turn when the editor opened: when Pi reports its end on the way back, no other one comes
+            hidden = look.app == PI_AGENT and not look.status
+            busy = look.status == "working" and not sent or hidden
+            self.asked[shown] = Asked(shown, look.turn - hidden, busy, time.monotonic(), words, at, pane, before,
+                                      now.submits, group=self.group_of(shown), exact=named, app=look.app)
 
     def label(self, address: str, value: str) -> bool:
         try:
@@ -5866,10 +5925,24 @@ class Voice:
         if look is not None and look.status == "gone":  # ended before its answer
             self.forget(asked)
             return
-        if look is None or not look.status and not asked.ended and look.turn == asked.turn:
-            # Its machine does not answer; or the terminal ended and is still listed, without a status: not for ever
+        if look is None or not look.status and not asked.ended and (look.turn == asked.turn or unknown(look, asked)):
+            # Its machine does not answer; or the terminal ended and is still listed, without a status; or Pi's editor
+            # for a prompt is open (ctrl+g): Pi takes its status back, and what herdr-core counts then is no end of
+            # its run. Pi says what it does when the editor is closed. Not for ever
             if now - max(asked.seen, asked.since) > VOICE_LASTS:
                 self.forget(asked)
+            return
+        if look.app != asked.app and (look.status == "working" or not asked.ended):
+            # Another program runs there now, or the shell again: what ends there is no answer to that prompt, and the
+            # note still names the one that has gone (Claude Code quit, Pi ended a turn there: Claude Code's line was
+            # read as Pi's; quit while it worked: half an answer). An answer that had ended, and waits for a dictation
+            # to end, is still said. A label nobody took comes off: the next program's first typed prompt would be
+            # answered aloud. Not the label of a dictation that `listen` is setting right now.
+            with self.marking:
+                if self.asked.get(asked.address) is asked:
+                    self.asked.pop(asked.address, None)
+                    if look.marked:
+                        self.label(asked.address, "")
             return
         asked.seen = now
         if look.status == "working":  # also when its last answer was not said yet: too late for that one
@@ -5884,9 +5957,11 @@ class Voice:
         if not self.recording():  # somebody dictates: it would be said after the new prompt. After the dictation (follow)
             self.answer(asked, look)
 
-    def read(self, address: str, how: str) -> Tuple[Optional[int], str]:
-        """VOICE_SCRIPT on the terminal's machine: (exit code, the answer); None when the machine did not answer."""
-        args = [*exec_args(machine_of(address), VOICE_SCRIPT), "voice", address.rsplit("/", 1)[-1], how]
+    def read(self, address: str, how: str, app: str = CLAUDE_AGENT) -> Tuple[Optional[int], str]:
+        """VOICE_SCRIPT on the terminal's machine, for Pi (`app`) VOICE_SCRIPT_PI: (exit code, the answer); None when
+        the machine did not answer."""
+        script = VOICE_SCRIPT_PI if app == PI_AGENT else VOICE_SCRIPT
+        args = [*exec_args(machine_of(address), script), "voice", address.rsplit("/", 1)[-1], how]
         try:
             code, out, _, timed_out = exec_result(self.hc(*args, timeout=15.0))
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -5900,7 +5975,7 @@ class Voice:
         if asked.held is not None and not waits:
             code, text = 0, asked.held  # fetched before, and kept while somebody dictated
         else:
-            code, text = self.read(asked.address, "look" if waits else "take")
+            code, text = self.read(asked.address, "look" if waits else "take", asked.app)
             asked.silent = code is None
         asked.tries += 1
         if code == 0 and (self.recording() or self.asked.get(asked.address) is not asked):
@@ -5909,6 +5984,8 @@ class Voice:
             asked.held = None if waits else text
             return
         asked.held = None
+        none, late_or_none = ((VOICE_NO_EXTENSION, VOICE_LATE_OR_NO_EXTENSION) if asked.app == PI_AGENT
+                              else (VOICE_NO_HOOK, VOICE_LATE_OR_NONE))
         skip = bool(look.at) and time.time() - look.at > VOICE_STALE  # not said: old
         voice = voice_of(look.role, look.speaker, self.state)
         if code == 0 and waits and not skip:
@@ -5917,8 +5994,12 @@ class Voice:
                 return  # the key went down after the look above: once more after the dictation
         elif code == 0 and not waits:
             read = self.read_out.pop(asked.address, None) == text  # p read it aloud already: not a second time. But
-            if not skip and (not read or look.status == "error"):  # that it failed since then is news
-                said = VOICE_FAILED if look.status == "error" else spoken_line(text)
+            # that it failed since then is news. Pi's note holds the error's own words when the answer to that prompt
+            # failed: with the line asked for it had its answer, and what failed came after it in the same run (another
+            # agent's message, a prompt sent before it)
+            failed = look.status == "error" and not (asked.app == PI_AGENT and has_line(text))
+            if not skip and (not read or failed):
+                said = VOICE_FAILED if failed else spoken_line(text)
                 if self.say(self.named(asked, look, said), voice=voice, bare=said,
                             who=self.name_of(asked, look)) is None:
                     asked.held = text  # the key went down after the look above: "take" gives the text only once
@@ -5926,6 +6007,10 @@ class Voice:
             if not look.marked:
                 self.forget(asked)
                 return  # else: the next prompt is dictated already, and not sent yet
+        elif code == 6 and asked.app == PI_AGENT:
+            # Pi's extension leaves the answer before Pi reports the end of a run: what ended was not the dictated
+            # prompt's run (the prompt came too late for it, and starts the next). On to the next end
+            pass
         elif code in (None, 6) and asked.tries < VOICE_TRIES:
             return  # not written yet, or the machine was slow: once more
         elif code != 0 and not look.marked:  # sent, and not to be read aloud: typed after all, or nothing to read
@@ -5934,7 +6019,7 @@ class Voice:
         elif code in (3, 4) and asked.submits and not asked.busy:
             # role.sh ran before the label was there (3: it leaves no note for a terminal's first prompt; or it does not
             # run there), and the label waits: off, or the same words typed later would count
-            self.tell(asked, look, VOICE_LATE if code == 4 else VOICE_LATE_OR_NONE)
+            self.tell(asked, look, VOICE_LATE if code == 4 else late_or_none)
             with self.marking:  # not the label of a dictation that `listen` is setting right now
                 if self.asked.get(asked.address) is asked:
                     self.label(asked.address, "")
@@ -5944,7 +6029,7 @@ class Voice:
             # No note of role.sh: it does not run there. Or, for a terminal's first dictation, it saw no label: only a
             # label that names the words can have come after the prompt.
             asked.told = True
-            self.tell(asked, look, VOICE_LATE_OR_NONE if asked.exact else VOICE_NO_HOOK)
+            self.tell(asked, look, late_or_none if asked.exact else none)
         # What ended was another turn, or a part of this one: on to the next end. The turn before goes on after a question.
         asked.turn, asked.busy, asked.ended, asked.tries = look.turn, asked.busy and waits, False, 0
 
@@ -5972,17 +6057,23 @@ class Voice:
 
     def again(self, address: str) -> None:
         """p, "Read aloud": what the agent at `address` answered last, to a typed or a dictated prompt, in place of
-        what this window had said."""
+        what this window had said. First what runs there now: the note of an agent that has gone is not this one's
+        answer (Claude Code quit, Pi or the shell in its terminal: Claude Code's old answer was read). When the machine
+        does not say, by what this window's list has there."""
         if not address:
             self.notices.append(("nothing shown", False))
             return
-        code, text = self.read(address, "again")
+        look = self.look(address)
+        if look is not None and not look.app:
+            self.notices.append((VOICE_NO_AGENT, False))
+            return
+        listed = (tab_of(read_snapshot(self.win), address) or {}).get("agent")
+        code, text = self.read(address, "again", look.app if look else PI_AGENT if listed == PI_AGENT else CLAUDE_AGENT)
         said = spoken_line(text) if code == 0 else ""
         if not said:
             self.notices.append(("nothing to read aloud: with voice on, dictate a prompt there first" if code in (3, 5)
                                  else "its last answer could not be read", False))
             return
-        look = self.look(address)
         name = voice_name(address, look.name if look else "", self.group_of(address), read_names(self.state))
         if self.say(said, wanted=True, voice=voice_of(look.role, look.speaker, self.state) if look else "",
                     who=name or VOICE_OTHER):
@@ -7318,7 +7409,8 @@ class Sidebar(Engine):
                                                    read_agents_shown(self.state), read_devs_shown(self.state), usage,
                                                    term is not None and term.agent == CLAUDE_AGENT,
                                                    self.team_of(item) is not None,
-                                                   read_voice_on(self.state) if voice_app() else None),
+                                                   read_voice_on(self.state) if term is not None
+                                                   and term.agent in VOICE_AGENTS and voice_app() else None),
                          by_mouse=by_mouse)
 
     def run_entry(self, entry: Entry, item: Item) -> None:
@@ -8145,7 +8237,7 @@ class Sidebar(Engine):
         elif key == curses.KEY_MOUSE:
             click = click if click is not None else read_mouse()
             if click is not None and time.monotonic() < self.back_until:
-                focus_view(self.win)  # a double click on "› open sidebar": tmux gave this pane the keyboard for its second press
+                focus_view(self.win)  # a double click on "›": tmux gave this pane the keyboard for its second press
             if click is None or time.monotonic() < self.mouse_quiet:
                 return True
             # the item that was drawn on that line, not a new lookup
@@ -8183,7 +8275,7 @@ class Sidebar(Engine):
         return True
 
     def give_back(self) -> None:
-        """BACK_QUIET after this sidebar was brought back: the second press of a double click on "› open sidebar" landed
+        """BACK_QUIET after this sidebar was brought back: the second press of a double click on "›" landed
         on its pane, and tmux gave it the keyboard for that, also before this program read the mouse. The split never
         does (-d). Back to the view: what was typed next acted here, n started a shell (final review, 26 Dec)."""
         pane = own_pane()
@@ -8393,7 +8485,6 @@ class TabBar:
         self.engine: Optional[Engine] = None  # this tab bar's own engine, while the window has no sidebar
         self.missing_since: Optional[float] = None  # since when no live sidebar was seen (None: one runs)
         self.alone = False  # no sidebar: the engine runs here and "›" is drawn
-        self.line_shown = False  # the window's last line, "› open sidebar" (hidden_line)
         self.opening: Optional[float] = None  # after "›": when the sidebar's pane was made (until it runs)
         self.pane_title = PaneTitle()  # this pane's window title (tabs_title)
         self.menu: Optional[TabMenu] = None  # a tab's menu (a right click on it), drawn on the row below the tabs
@@ -8770,9 +8861,8 @@ class TabBar:
     def check_ask(self, snap: Optional[dict], shown: str) -> None:
         """The window's request file "ask", read once (take_ask). A line "menu <x> <y>", a right click in the view
         (hcgui.tmux.conf writes it): the shown terminal's tab menu, here, with the keyboard, as a right click on its
-        tab, and at the pointer (parse_menu_ask); "menu key" (Shift+F10 there): that menu picked with ←→. "sidebar":
-        a click on "› open sidebar" (hidden_line). A line "pick <action> <address>": a choice in the popup (run_pick). A
-        line "notice <text>" (the view relay,
+        tab, and at the pointer (parse_menu_ask); "menu key" (Shift+F10 there): that menu picked with ←→. A line
+        "pick <action> <address>": a choice in the popup (run_pick). A line "notice <text>" (the view relay,
         ask_notice: a drop that was not sent) or "info <text>" (a drop being sent, or sent after the tab bar said so): the last of them as a notice, an error or not, after the
         menu, so the menu does not clear it."""
         if not (self.win / "ask").exists():
@@ -8787,8 +8877,6 @@ class TabBar:
                 at = (asked[1][0], asked[1][1] + 1) if asked[1] else None  # just below the pointer
                 if not self.open_tab_menu(snap, shown, keys=asked[0] == "key", at=at):
                     focus_pane("tabs", self.win)  # the row below the tabs takes the keyboard
-        if "sidebar" in lines and self.alone:
-            self.open_sidebar(time.monotonic())
         pick = parse_pick(lines)
         if pick is not None:
             self.run_pick(pick[0], pick[1], snap)
@@ -9140,10 +9228,6 @@ class TabBar:
             self.start_engine()
         elif not self.alone and self.engine is not None:
             self.stop_engine()
-        line = self.alone and self.opening is None  # back by itself when the sidebar does not start
-        if line != self.line_shown:
-            self.line_shown = line
-            hidden_line(line)
 
     def start_engine(self) -> None:
         engine = Engine(self.state, self.win)
@@ -9162,9 +9246,6 @@ class TabBar:
         nothing, so a double click makes one sidebar."""
         if self.opening is not None:
             return
-        if self.line_shown:  # first: a pane made a row short drew its sidebar wrong for good (review, 26 Dec)
-            self.line_shown = False
-            hidden_line(False)
         write_sidebar_state("open", self.state)
         if not split_sidebar(self.win, BASE, hcgui_env(os.environ), read_open_width(self.state)):
             write_sidebar_state("hidden", self.state)
