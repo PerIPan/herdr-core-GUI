@@ -56,16 +56,28 @@ if [ "$width" -lt 10 ] || [ "$width" -gt 200 ]; then width=30; fi
 
 sock="hcgui-$(basename "$win")"
 t() { "$tmux" -L "$sock" "$@"; }
+# A window is already open in this folder (a start typed in a shell that carries that window's HCGUI_WINDOW): this
+# one gets a folder and a tmux of its own. In the same folder it could not start, and its end would end the open
+# window's tmux.
+if t has-session -t hcGUI >/dev/null 2>&1; then
+  win=$(mktemp -d "$shared/w-XXXXXX") || {
+    sock=""
+    fail "cannot make a window folder in $shared"
+  }
+  export HCGUI_WINDOW="$win"
+  sock="hcgui-$(basename "$win")"
+fi
 # The window closed before the attach below set destroy-unattached: end this window's tmux here.
 trap 't kill-server 2>/dev/null; exit 129' HUP TERM INT
 # hcGUI's own panes get a terminal type with SGR mouse codes (hcgui.terminfo), so a click far right in a wide window
 # keeps its column. Compiled with macOS's own tic, in the format macOS's curses reads (a newer tic first in PATH may
-# write another), and tried with the python3 that runs the panes. Else: tmux's screen-256color.
+# write another), and tried with the python3 that runs the panes (-I: it takes no curses.py from the folder this was
+# started in). Else: tmux's screen-256color.
 term=""
 tic=/usr/bin/tic
 [ -x "$tic" ] || tic=$(command -v tic 2>/dev/null || true)
 if [ -n "$tic" ] && "$tic" -x -o "$win/terminfo" "$here/hcgui.terminfo" 2>/dev/null &&
-  TERM=xterm-hcgui TERMINFO="$win/terminfo" python3 -c 'import curses; curses.setupterm()' >/dev/null 2>&1; then
+  TERM=xterm-hcgui TERMINFO="$win/terminfo" python3 -I -c 'import curses; curses.setupterm()' >/dev/null 2>&1; then
   term="env TERM=xterm-hcgui TERMINFO=$(q "$win/terminfo") "
 fi
 py="exec ${term}python3 $(q "$here/hcgui.py")"

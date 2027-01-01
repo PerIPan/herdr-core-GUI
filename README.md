@@ -26,9 +26,11 @@ rights asked. Machines and agents in the images are made up.
 ## Features
 
 - **Spaces.** The home machine's terminals, grouped by project.
-- **Servers.** Every machine `hc machine ls` knows, as `user@host`. Hidden until shown (`v`).
+- **Servers.** Every machine `hc machine ls` knows, as `user@host`. Hidden until shown (`v`), and with them the
+  agents of every machine but the home machine, also this Mac's when a server is the home machine: such an agent
+  is then listed only under Needs you, while it needs you.
 - **Agents with live status.** `idle`, `working`, `at limit`, `done`, `blocked`, `error`, each a coloured dot (no word on the
-  row), read every 2 seconds. Listed by space and server: a heading only for two or more agents; a single agent on one row, with its
+  row), read every 2 seconds. Listed by space, and by server while the servers are shown: a heading only for two or more agents; a single agent on one row, with its
   space dim after its name (`notes² · docs`). One blank row between two groups.
 - **Needs you.** A section below the dev servers for agents `blocked`, in `error`, or `done` and not shown since.
   Present only while it has a row; the rows above it never move. Such an agent leaves the agents list until it no longer needs you. `option+space` shows the next one from anywhere in the window.
@@ -40,7 +42,10 @@ rights asked. Machines and agents in the images are made up.
   5-hour window used (`work²  71%`). Red from 95%. Read every 10 minutes. Needs the
   [setup below](#5-hour-usage).
 - **Keychain warning.** One red line while the home machine's login keychain is locked: Claude Code there cannot
-  read its login and bills the API instead. Read-only: the keychain is never unlocked, no password is asked for.
+  read its login and bills the API instead. Checked at the start, then every 4 hours, and at once on `r`; while
+  locked, every minute. Read-only: hcGUI never unlocks the keychain and never asks for a password. A click on the
+  line shows the home machine's terminal named `unlock`, whatever runs in it, or starts a shell of that name
+  there. Nothing is typed into it: `security unlock-keychain` typed there asks for the password itself.
 - **Dev servers.** Pages served on the home machine, one row per port: by `node`, and by any program whose port
   `tailscale serve --tcp` opens to your Tailscale network. Checked every 60 seconds: a page that stops leaves the
   list. A click opens the page.
@@ -56,7 +61,7 @@ rights asked. Machines and agents in the images are made up.
   once. A right click on a tab, or in the shown terminal, opens its menu at the pointer: New terminal, Split right,
   Files, Rename, Move to space, Close.
   `shift+F10` opens the menu of whatever has the keyboard, as a right click there. A row's menu hides only its own
-  section (Hide agents on an agent); a hidden section's Show is in every menu.
+  section (Hide agents on an agent); a hidden section's Show is in the menu of every sidebar row.
 - **Active folder.** The line below the tabs names the folder the shown terminal's program runs in, not the one it
   was started in, and follows a `cd` within a few seconds. Split right opens there too. A space does not change with
   it.
@@ -82,14 +87,17 @@ rights asked. Machines and agents in the images are made up.
 - **Questions in orange.** What a key does (`y closes`, `enter saves`) and the answer being typed; a new space's
   or server's name also on its `+` row.
 - **Safe deletes.** Delete space and End terminal list everything that ends and end it on `y`, taken only after
-  half a second; any other key cancels. Forget server asks for the server's name to be typed first.
+  half a second; any other key cancels. A tab's Close asked from the menu opened with `a` or `shift+F10` waits
+  the same half second; asked by a right click, it takes `y` at once. Forget server asks for the server's name to
+  be typed first.
 - **Drops.** A file dropped on the window reaches the shown terminal as its path. A terminal on another machine
   gets the file itself, copied with `hc put` over herdr-core's own connection; images over 8 MB go as a smaller
   JPEG.
 - **One click, fast switching.** A click acts in any pane at once. 18 ms from a click to the new terminal's first
   byte on one machine; network time comes on top.
 - **Display names.** Spaces, servers, terminals and subscriptions can be renamed in hcGUI; the names in `hc`
-  stay. Kept in `names.json`.
+  stay. Kept in `names.json`. A `names.json` that cannot be understood (after an edit by hand) is kept as
+  `names.json.bad` when a name is next saved or removed.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/tabmenu-dark.png">
@@ -135,9 +143,10 @@ git clone https://github.com/PerIPan/herdr-core-GUI ~/.local/share/hcgui && sh ~
 Installed by an AI agent: point it to [AGENTS.md](AGENTS.md) first. What is not obvious once it runs, and what your agents
 can do in it: [GUIDE.md](GUIDE.md).
 
-`build.sh` checks the requirements, then builds `hcGUI.app` in `/Applications` (in `~/Applications` when that
-needs admin rights). Each start of the app opens one new Ghostty window. The app runs the files in
-`~/.local/share/hcgui`, so the clone stays there.
+`build.sh` checks that Ghostty 1.3.0 or newer, tmux 3.5 or newer, `python3` 3.9 or newer with `curses` and `hc` are
+there; the version of herdr-core is not checked. Then it builds `hcGUI.app` in `/Applications` (in
+`~/Applications` when that needs admin rights). Each start of the app opens one new Ghostty window. The app runs
+the files in `~/.local/share/hcgui`, so the clone stays there.
 
 Update, then close every hcGUI window and start the app again:
 
@@ -172,10 +181,16 @@ Most setups need none. `build.sh` ends with what is set and what is left.
 |------|-------------|
 | Status dots and Needs you | Agents in herdr-core terminals (`hc`, or `claude` typed in one; `hc run` is not needed), Claude Code 2.1.295 or newer, `CLAUDE_CODE_DISABLE_TERMINAL_TITLE` unset: [Status needs agents that report it](#status-needs-agents-that-report-it) |
 | Only this Mac | Nothing |
-| This Mac and one server (`hc machine add`) | Nothing: the server is the home machine |
+| This Mac and one server (`hc machine add`) | Nothing: the server is the home machine while a terminal runs there |
+| One server, this Mac stays the home machine | `export HCGUI_FIRST="this Mac"` in `~/.zshrc` |
 | Several servers | `export HCGUI_FIRST=<name>` in `~/.zshrc`: the machine whose terminals become spaces |
 | 5-hour usage lines | A `statusLine` per Claude config folder on the home machine: [5-hour usage](#5-hour-usage) |
 | Two or more subscriptions | The same `statusLine`, one name per subscription. Marks after agent names: `export HCGUI_MARKS="personal=¹,work=²"`, same names |
+
+A server is the home machine only while a terminal runs there; with none, this Mac is, and its terminals are the
+spaces. A new space (`s`) starts on the home server also while nothing runs there; when that server does not answer,
+the sidebar says so and nothing is started. From its first terminal on, the server's terminals are the spaces and
+this Mac's are listed under Servers.
 
 One subscription gets no mark and no name under the tabs: there is nothing to tell apart. Settings are read when a
 window opens: close the windows and start the app again after a change. Every setting: [Settings](#settings).
@@ -275,8 +290,9 @@ three are told to take a brief only from a terminal with the role `agent:0tech-l
 mkdir -p ~/.claude/agents && cp -n ~/.local/share/hcgui/roles/*.md ~/.claude/agents/
 ```
 
-The role is the file's text only: its model and its tools do not apply. Of a file over 9,000 bytes the agent gets the
-description and the path. The whole text is given once per session, and again after `/clear` and compaction; each
+The role is the file's text only: its model and its tools do not apply. Of a file whose text, without the head
+between its two `---` lines, is over 9,000 bytes, the agent gets the description and the path. The whole text is
+given once per session, and again after `/clear` and compaction; each
 other prompt gets one line that names the role. A changed or removed role comes with the next prompt.
 By hand: `hc label <terminal> role=agent:<name>`, `role="<words>"`, or `role=` for none.
 
@@ -445,12 +461,12 @@ Environment variables, read at start; an `export` in `~/.zshrc` applies.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `HCGUI_FIRST` | the only machine in `hc machine ls`, else this Mac | The home machine: its terminals become spaces; keychain, dev server and usage checks run there |
+| `HCGUI_FIRST` | the only machine in `hc machine ls`, else this Mac | The home machine: its terminals become spaces; keychain, dev server and usage checks run there. A server only while a terminal runs there: [Setup](#setup) |
 | `HCGUI_MARKS` | none | Account marks, `label=mark` pairs: `personal=¹,work=²`. An unlisted label gets `³` |
 | `HCGUI_SHARED_USER` | none | An ssh user whose unlabelled Claude Code sessions get `HCGUI_SHARED_MARK` (`³`) |
 | `HCGUI_WIDTH` / `HCGUI_NARROW` | `30` / `6` | Sidebar width, open / folded, until dragged |
 | `HCGUI_HC` | `~/.local/bin/hc` | The `hc` program |
-| `HCGUI_STATE` | `~/.local/state/hcgui` | The shared state folder |
+| `HCGUI_STATE` | `~/.local/state/hcgui` | The shared state folder: names, order and choices. Not moved by it: the window folders of `hcGUI.app`, made in the default folder and, with this set, never removed; and the usage files, which hcGUI reads only from the default folder on the home machine, while `usage.sh` writes where this points |
 | `HCGUI_DEV_PROGRAM` | `node` | The program whose ports are dev servers; ports opened with `tailscale serve --tcp` are listed for any program |
 | `HCGUI_AUTOSIZE=0`, `HCGUI_AUTOOPEN=0`, `HCGUI_BROWSER=0` | on | No pane resizing / nothing shown until picked / no browser |
 | `HCGUI_KEYCHAIN=0`, `HCGUI_USAGE=0` | on | No keychain check / no usage lines |
@@ -462,7 +478,9 @@ off). Without `usage.sh`, `hc label my-server/t3 account=work` gives that termin
 
 `start.sh` runs a tmux server of the window's own (`hcgui.tmux.conf` only) with three panes, all `hcgui.py`:
 the sidebar (`hc ls`, `hc get`, the checks through `hc exec`), the tab bar, and the view, a relay around
-`hc attach` that passes every byte unchanged; only a drop for another machine is rewritten. The panes share files
+`hc attach` that passes on what is typed and drawn unchanged, with three exceptions: a drop for another machine is
+rewritten, `option+space` is hcGUI's own key, and what a terminal has not taken yet is dropped when another one is
+picked. The panes share files
 in `~/.local/state/hcgui`, one folder per window, so two windows never switch each other's view. Closing a window
 ends its panes; the terminals in herdr-core keep running.
 
@@ -474,17 +492,37 @@ folder's name.
 - A server too busy to answer herdr-core within 3 seconds is left out of its list without an error. hcGUI then asks
   for its terminals: those that run stay listed; they go once the server has not answered for 20 seconds (seen at the
   next check, up to 10 seconds later).
+- While the tab bar starts, moves or closes a terminal it says so ("starting a shell…", "moving…",
+  "closing 2 terminals…"), and what is typed, pasted or clicked in it meanwhile is dropped, a paste whole. The
+  same in the sidebar while it moves an agent, saves a role, ends terminals or forgets a server, and in the right
+  pane's header while its Close waits. In the sidebar, while a new shell starts (`n`, `s`, add server, the
+  keychain line), clicks are dropped, and so are single keys: fewer than four characters in a row, or one key
+  held down. A paste goes to the new shell. So do four or more characters in a row, three of them different, also
+  when typed by hand one after another: all of them, with what is typed after them, enter included. All of it is
+  dropped when no shell started, when the shell cannot be shown (a full disk), and when another terminal was
+  picked while it started. A short command typed ahead (`ls`) is lost. Typed on while the new shell appears, a
+  command can reach it with its letters out of order. A paste made while it starts can be lost, or arrive
+  without its start and then as plain typing, each line with its enter. A terminal picked in the tab bar while a
+  new one starts stays shown: the new one is listed, and a notice names it ("started mini/t7, not shown").
+- What is typed or pasted while no terminal is shown, or while the shown one takes nothing, is dropped when
+  another terminal is picked, up to 1 MB. Of a paste over 1 MB the rest is typed into the terminal picked next.
+- Delete space, End terminal and Close on a server that gives no answer wait for it once, up to 25 seconds: the
+  server's other terminals are then not tried and count as failed, and a notice says how many. A terminal that
+  could not be ended keeps its display name, and stays shown when it was.
 - macOS only. Built against herdr-core 0.1.21's output, tested with 0.1.22; other versions untested.
 - herdr-core 0.1.22 cannot rename a terminal: a rename is a display name in hcGUI only.
-- Keychain check and dev servers expect the home machine to be a Mac. Dev servers: only the home account's own,
-  only ports reachable from other machines.
+- Keychain check and dev servers expect the home machine to be a Mac. On another system no keychain line is shown.
+  Dev servers: only the home account's own, only ports reachable from other machines.
 - Dev servers opened by Tailscale: every `tailscale serve --tcp` port with a program behind it is listed, a web page
   or not; Tailscale's https pages are not. Such a page opens only when the home machine's address in
   `hc machine ls` is its Tailscale name or address and this Mac is on the same Tailscale network. Needs the
   `tailscale` command on the home machine.
 - Drops to another machine: only programs that ask for bracketed paste (Claude Code does); others get the path on
-  this Mac. At most 8 MB per file. Hidden files and `~/Library` are never sent, except iCloud Drive and the cloud
-  storage folders there. A paste made only of file paths on this Mac counts as a drop. A drop not sent within 60
+  this Mac. At most 8 MB per file. Hidden files, files in hidden folders and `~/Library` are never sent,
+  except iCloud Drive and the cloud storage folders there. A link to a hidden file or folder, or to something
+  inside `~/Library`, is not recognised: what it leads to is sent. A paste made only of file paths on this Mac counts as a drop. Words typed while a file is
+  being sent go only into the terminal shown when they were typed: after a pick of another one they are dropped
+  with the paste, without a notice of their own. A drop not sent within 60
   seconds is pasted unchanged.
 - 5-hour usage: the last number a session on the home machine saw; use on claude.ai, the phone apps or another
   machine shows with the next answer there. claude.ai subscriptions only, not API keys. Tried with Claude Code
@@ -507,8 +545,10 @@ folder's name.
   too: a prompt dictated while Pi works, alone and after a typed one that waits, a run stopped with escape,
   `/reload`, Pi started again with and without `--continue`. Not tried with Pi yet: a real model, a dictation from
   microphone to spoken answer, an answer behind another tab, a question Pi asks, a voice chosen for a Pi, `/new` and
-  `/resume`, a Pi on another machine than hcGUI's, and a Pi on this Mac that OpenWhisperer's own extension reads
-  too. A Pi run stopped with escape before the dictated prompt has its answer is not spoken; escape while Pi waits
+  `/resume`, and a Pi on another machine than hcGUI's. A Pi on this Mac with OpenWhisperer's own extension beside
+  hcGUI's: tried with both extension files as they are, Pi 1.12.0's own classes and a scripted model, with
+  stand-ins for OpenWhisperer's app and for `hc`; not with a real model, the app itself or sound.
+  A Pi run stopped with escape before the dictated prompt has its answer is not spoken; escape while Pi waits
   to try a failed request again is told as an error. A dictated prompt Pi gave back from its queue (escape, alt+up)
   and that is sent again counts as typed. An answer that ends while Pi's editor for a prompt is
   open is spoken when the editor is closed. Not spoken, and read by `p`: the answer of a run during which that
@@ -524,9 +564,25 @@ folder's name.
   without a notice; so does one sent before such a label arrived (for a terminal's first dictation the tab bar
   says so). Dictated with App Focus, only
   Ghostty as the chosen app counts. An agent on this Mac that is connected in OpenWhisperer (Settings, Agents) is read aloud
-  by OpenWhisperer, not by hcGUI: typed prompts too if set so there. Disconnect there leaves it
-  to hcGUI. With hcGUI's two hooks on this Mac too (for Pi: its extension), a dictated prompt changed before it is sent is
-  read aloud by hcGUI, and by both when OpenWhisperer is set to speak every answer. Typed or dictated while the terminal is
+  by OpenWhisperer, not by hcGUI: typed prompts too if set so there. For a connected Pi that holds only for a prompt
+  sent unchanged while Pi is idle; what OpenWhisperer then leaves unspoken (replies muted, or "Only when I'm
+  needed" with nothing needed) is not read aloud by hcGUI either. A prompt sent while Pi works is not seen by
+  OpenWhisperer's extension: dictated, it is read aloud by hcGUI; typed, by nobody, also with "On every turn" set
+  there. Disconnect there leaves the agent to hcGUI; a Pi that runs keeps OpenWhisperer's extension until `/reload`
+  or its next start. With hcGUI's two hooks on this Mac too (for Pi: its extension), a dictated prompt changed
+  before it is sent is read aloud by hcGUI, and by both when OpenWhisperer is set to "On every turn"; a Pi's also
+  when set to "Only when I'm needed" and Pi ends its turn needing the person. An answer OpenWhisperer reads aloud
+  is not read a second time by hcGUI, also when the next prompt is dictated while the agent still works: hcGUI
+  says nothing of that turn, a question of the agent neither. Read aloud by both all the same: a prompt that is
+  hcGUI's to read (changed by hand; for a Pi also one sent while Pi works) sent while the agent works on one
+  OpenWhisperer reads; the next prompt dictated in another hcGUI window; a window closed, or hcGUI started again,
+  during such a turn, at a later end with a dictated prompt waiting; a prompt dictated before voice was switched
+  off and sent after it, when voice is on again and the next prompt is dictated before its turn ends; for Claude
+  Code, hcGUI's hook more than half a second slower than OpenWhisperer's. Tried with stand-ins for both programs' hooks, not with a real Claude
+  Code connected in OpenWhisperer. With Auto-Submit, a dictation sent
+  to a connected Pi behind words typed first is read aloud by nobody while OpenWhisperer is set to "Only when I
+  dictate" (its default): the prompt is then not the dictated words alone. Set to "On every turn", OpenWhisperer
+  alone reads it. Typed or dictated while the terminal is
   scrolled back, words are lost, a short text as a whole: only `q`, esc or a space that reaches the end ends the
   scrolling. An
   answer that ends while a dictation is recorded is spoken after it, unless the dictation went to the same agent or the
@@ -566,7 +622,12 @@ folder's name.
   Tried with Claude Code 2.1.358.
 - Files: at most 5,000 entries of one folder are listed. A name with a line break or another control character in it is
   listed but never copied: pasted into a shell, the rest of it would run as a command. The same for a path that is not
-  valid text (UTF-8). A folder the account cannot read says so. A swipe to the side on a trackpad can scroll the list
+  valid text (UTF-8). A path with `$`, a backtick, `;`, `&`, `|`, `<`, `>`, `(`, `)` or `!` in it is copied with a
+  backslash before each special character, as a dropped file is pasted, and the notice says so
+  ("path copied, escaped for a shell"): pasted into a shell it names the file and runs nothing (tried with sh, zsh
+  and bash; `!` not tried). Such a path is right in a shell only: anywhere else (an editor's open box, Finder's Go
+  to Folder) the backslashes have to be taken out by hand; a folder such as `app/(marketing)` is among them. A
+  path with a space and none of these is copied as it is: pasted after a command, it is read as several words. A folder the account cannot read says so. A swipe to the side on a trackpad can scroll the list
   up or down: macOS's Python takes it for the wheel.
 - Team: spaces only, a server has none. An agent of another space in the same folder is not counted there. The time is since the agent's last change of status or message, as herdr-core
   tells it; an agent that sends messages while it works shows `working` without a time. Branch and changes are read
@@ -575,7 +636,18 @@ folder's name.
   settings shows only its branch: counting would run that program.
 - Active folder: while herdr-core does not tell it (a program with admin rights, such as `top`), the last one it told,
   else the folder the terminal was started in.
+- A full disk, or a state folder that cannot be written: the sidebar and the tab bar stay open, and the sidebar
+  says "cannot save:" with the system's reason ("No space left on device"). Until there is room again no other
+  terminal can be shown, a rename or a choice is not saved, and after 20 seconds the tab bar shows no tabs
+  ("waiting for the sidebar…"). A shell started meanwhile (`n`, "+", Split right) runs and is listed once there
+  is room. One of Split right is then shown beside its terminal. One of `n` or "+" is not shown, and each further
+  `n` or "+" starts one more. What was typed or pasted in the sidebar while it started is dropped. The voice sign
+  in the sidebar keeps its last word. Tried with a write that fails, not with a disk that is full.
 - tmux sits between Ghostty and the terminal: Ghostty's scrollback and search see what tmux draws.
+- Clipboard: a program in a shown terminal can set it, and gets no answer when it asks what is on it; one that
+  pastes by asking the terminal for the clipboard gets nothing. That needs tmux 3.7 or newer (tried with 3.8).
+  tmux 3.5 and 3.6 have no such setting: by tmux's manual they answer with the text copied last in the hcGUI
+  window. Not tried.
 - Not tried in Ghostty itself: Show team, `option+space`, drops, and the keychain warning with a really locked
   keychain. The tests use a stand-in `hc`.
 
@@ -585,7 +657,7 @@ folder's name.
 /usr/bin/python3 -m unittest discover -s tests
 ```
 
-Standard library only, about three minutes. The real `hc`, Ghostty and OpenWhisperer are never called; seven tests
+Standard library only, about three minutes. The real `hc`, Ghostty and OpenWhisperer are never called; seventeen tests
 start the real tmux and are skipped without it. Nine start the real Pi (1.12 or newer), with its scripted stand-in
 for a model, in a folder of the test and without the network; they are skipped without it. The tests of the
 extension for Pi run `node` (22.18 or newer) and are skipped without it.

@@ -59,7 +59,8 @@ display name too). "+ new space" and "+ add server" are the last rows of their s
 `hc machine add` in a new terminal on this Mac, where its questions can be answered. Deleting a space ends and
 removes its terminals (end_steps), ending an agent does the same for one, each after the list of what ends and "y"
 (as the tab bar's Close; a y within DELETE_HOLD of the d is not taken, so a word typed into the sidebar ends
-nothing); forgetting a server is `hc machine rm`, only after its name was typed. A question asked from a right-click
+nothing, nor one typed into the tab bar: a opens its menu, d is Close); forgetting a server is `hc machine rm`, only
+after its name was typed. A question asked from a right-click
 menu gives the keyboard back to the view once a key answered or cancelled it.
 
 Keys. Sidebar: up/down (j/k), enter, a the menu of the row (also a right click: Open, New terminal here, Rename,
@@ -172,7 +173,10 @@ SNAPSHOT_BEAT = 5.0  # wall clock, as read_snapshot ages the file by it (a slept
 # The extras' timers (keychain, usage, dev servers): a clock that keeps counting while the Mac sleeps. On macOS
 # time.monotonic() stops then (mach_absolute_time), so a check due overnight came hours after waking.
 STEADY_CLOCK = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
-PLAIN_PROGRAMS = ("zsh", "bash", "sh", "fish", "login")
+# The shells (and login, which starts one): no agent while they report no status (Term.is_agent), and Claude Code
+# typed in one is found behind them (with_foreground). hc lists a terminal by the program it was started with: zsh
+# by default, another of these where its setting names one (shell = ["nu"])
+PLAIN_PROGRAMS = ("zsh", "bash", "sh", "fish", "login", "nu", "dash", "ksh", "tcsh", "csh", "elvish", "xonsh", "pwsh")
 # hc's word for Claude Code: only its terminals get an account mark, the tab bar names it "Claude Code", and a shell
 # with Claude Code in front (typed there: hc names the shell) counts as one (with_foreground)
 CLAUDE_AGENT = "claude-code"
@@ -1070,8 +1074,8 @@ def needs_text(name: str, mark: str, server: str, room: int) -> str:
 KEYCHAIN_SCRIPT = 'exec /usr/bin/security show-keychain-info "$HOME/Library/Keychains/login.keychain-db"'
 KEYCHAIN_SECONDS = 4 * 3600.0  # at the start, then every 4 hours
 KEYCHAIN_LOCKED_SECONDS = 60.0  # only while locked (the red line is up): so it goes soon after the unlock
-# the check could not run (machine asleep, not connected, an hc without exec): again in 5 minutes, then twice as
-# long after each failure in a row, up to the 4 hours; never a call every 5 minutes for good
+# the check could not run (machine asleep, not connected, an hc without exec, no Mac): again in 5 minutes, then
+# twice as long after each failure in a row, up to the 4 hours; never a call every 5 minutes for good
 KEYCHAIN_FAILED_SECONDS = 300.0
 EXEC_TIMEOUT = 20  # seconds hc lets the program run
 KEYCHAIN_TEXTS = (" keychain locked: sessions bill the API", " keychain locked: API billing", " keychain locked",
@@ -1112,8 +1116,9 @@ def exec_result(raw: str) -> Tuple[Optional[int], str, str, bool]:
 
 def parse_keychain(raw: str) -> str:
     """"unlocked", "locked" or "failed" from the keychain check's `hc exec --json` answer. Exit 0: unlocked. No
-    login keychain there ("could not be found"), a signal or a timeout: failed (nothing is drawn). Any other exit
-    of security: locked."""
+    login keychain there ("could not be found"), a signal or a timeout: failed (nothing is drawn). So are exit 126
+    and 127: the shell's own answer where there is no `security` to run (the home machine is no Mac), and nothing
+    is locked there. Any other exit of security: locked."""
     try:
         code, _, err, timed_out = exec_result(raw)
     except ValueError:
@@ -1122,7 +1127,7 @@ def parse_keychain(raw: str) -> str:
         return "failed"
     if code == 0:
         return "unlocked"
-    return "failed" if "could not be found" in err else "locked"
+    return "failed" if code in (126, 127) or "could not be found" in err else "locked"
 
 
 # The roles a terminal can get by name: the agent files of its project (.claude/agents in its folder, $1, or one above
@@ -1654,11 +1659,14 @@ def dev_program(setting: str) -> str:
 
 
 DEV_CWD, DEV_PAGE, DEV_SERVE = "--cwd", "--page", "--serve"  # the marker lines of DEV_SCRIPT's output
+# For the lsof and the ps that print folders: a core started without a locale (no LANG) runs them in the C locale,
+# where lsof writes the "é" of a folder as "\xc3\xa9" and ps as "M-CM-)", and the row would show that
+DEV_LOCALE = "LC_ALL=en_US.UTF-8"
 DEV_SCRIPT = (  # the sh script `hc exec` runs on the home machine: read-only
     'l=$(/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -a -F pcn 2>/dev/null); printf "%s\\n" "$l"; '
     'p=$(printf "%s\\n" "$l" | /usr/bin/sed -n "s/^p//p" | /usr/bin/paste -sd, -); '
-    f'echo {DEV_CWD}; if [ -n "$p" ]; then /usr/sbin/lsof -a -p "$p" -d cwd -Fpn 2>/dev/null; fi; '
-    f'echo {DEV_PAGE}; if [ -n "$p" ]; then /bin/ps -ww -o pid=,command= -p "$p" 2>/dev/null | '
+    f'echo {DEV_CWD}; if [ -n "$p" ]; then {DEV_LOCALE} /usr/sbin/lsof -a -p "$p" -d cwd -Fpn 2>/dev/null; fi; '
+    f'echo {DEV_PAGE}; if [ -n "$p" ]; then {DEV_LOCALE} /bin/ps -ww -o pid=,command= -p "$p" 2>/dev/null | '
     'LC_ALL=C /usr/bin/sed -nE '
     "'s/^ *([0-9]+) [^ ]*[Pp]ython[0-9.]* (-[A-Za-z]+ )*-m http\\.server( .*)? (-d|--directory)[ =](.*)$/\\1 \\5/p'; "
     'fi; '
@@ -2258,7 +2266,8 @@ def forget_args(machine: str) -> Tuple[str, ...]:
 
 def ending(terms: Sequence[Term], everything: Sequence[Term], infos: Mapping[str, Info]) -> List[Term]:
     """What ends: `terms`, then the child terminals that end with them (their parent's end ends them too, unless
-    started with --outlive-parent), children of children included. Only the home machine's parents are known."""
+    started with --outlive-parent), children of children included, on every machine (`infos` holds the parent of
+    each listed terminal: Engine.refresh_once)."""
     out = list(terms)
     seen = {t.address for t in out}
     at = 0
@@ -2287,6 +2296,17 @@ def confirm_matches(typed: str, accepted: Sequence[str]) -> bool:
     """Forget server goes ahead only on exactly one of the accepted names (spaces at the ends do not count)."""
     typed = typed.strip()
     return bool(typed) and typed in accepted
+
+
+def agent_row(item: Item, items: Sequence[Item]) -> Optional[int]:
+    """Where the agent of the row `item` is in `items` once that row itself is not: it changed space, or went from
+    "agents" to "needs you" or back (it finished or blocked; it works again or is shown now). None: `item` is no
+    agent's row, or that agent has no row any more."""
+    if item.kind in ("agent", "needs"):
+        for i, other in enumerate(items):
+            if other.kind in ("agent", "needs") and other.address == item.address:
+                return i
+    return None
 
 
 def neighbour(before: Sequence[Item], index: int, after: Sequence[Item]) -> Optional[Item]:
@@ -2492,8 +2512,10 @@ def keychain_line(height: int, strip: bool, keychain: bool) -> int:
     return left - 1 if keychain and left >= 2 else -1
 
 
-def wrap_words(text: str, width: int) -> List[str]:
-    """`text` in lines of at most `width` screen columns, broken at spaces; a word longer than a line is cut."""
+def wrap_words(text: str, width: int, whole: bool = False) -> List[str]:
+    """`text` in lines of at most `width` screen columns, broken at spaces; a word longer than a line is cut. With
+    `whole` it goes on over the next lines instead (a question that one key answers: every name of what ends is
+    on screen to its end, also two long names that differ only there)."""
     lines: List[str] = []
     line = ""
     for word in text.split():
@@ -2503,18 +2525,23 @@ def wrap_words(text: str, width: int) -> List[str]:
             continue
         if line:
             lines.append(line)
+        while whole and text_width(word) > width:
+            part = fit_columns(word, width) or word[:1]  # no room for one character: it gets a line all the same
+            lines.append(part)
+            word = word[len(part):]
         line = clip(word, width) if text_width(word) > width else word
     if line:
         lines.append(line)
     return lines
 
 
-def prompt_lines(title: str, ask: str, width: int, room: int) -> List[str]:
+def prompt_lines(title: str, ask: str, width: int, room: int, whole: bool = False) -> List[str]:
     """The question of a prompt in `room` lines: the title wrapped, then `ask` (what to type). When it does not all
-    fit the end of the title goes (marked "…"), never `ask`: without it nobody would know what to type."""
+    fit the end of the title goes (marked "…"), never `ask`: without it nobody would know what to type. `whole`:
+    no word of the title is cut (wrap_words)."""
     if room <= 0:
         return []
-    head, tail = wrap_words(title, width), wrap_words(ask, width) if ask else []
+    head, tail = wrap_words(title, width, whole), wrap_words(ask, width) if ask else []
     if len(head) + len(tail) <= room:
         return head + tail
     tail = tail[-room:]
@@ -2527,8 +2554,8 @@ def prompt_lines(title: str, ask: str, width: int, room: int) -> List[str]:
 def yes_height(title: str, ask: str, width: int) -> int:
     """The lines a one-key question of the sidebar needs to be on screen whole: its title (what ends) and `ask` (its
     keys), wrapped. Unlike a typed question it has no PROMPT_TITLE_MAX: sidebar_frame gives it all of them, up to
-    the last two lines of the list."""
-    return len(wrap_words(title, width)) + len(wrap_words(ask, width))
+    the last two lines of the list. A name longer than a line takes the lines it needs (wrap_words' `whole`)."""
+    return len(wrap_words(title, width, True)) + len(wrap_words(ask, width))
 
 
 def yes_lines(title: str, ask: str, width: int, room: int) -> Tuple[List[str], bool]:
@@ -2537,8 +2564,8 @@ def yes_lines(title: str, ask: str, width: int, room: int) -> Tuple[List[str], b
     place of `ask`, True). A cut question does not take CLOSE_YES, as the tab bar's Close: nothing ends that was not
     on screen."""
     if yes_height(title, ask, width) <= room:
-        return prompt_lines(title, ask, width, room), False
-    return prompt_lines(title, DELETE_CUT, width, room), True
+        return prompt_lines(title, ask, width, room, True), False
+    return prompt_lines(title, DELETE_CUT, width, room, True), True
 
 
 def line_label(arrow: str, word: str, room: int) -> str:
@@ -3049,6 +3076,8 @@ TAB_ASK = {"rename": "enter saves · empty: own name · esc cancels", "move": "e
            "close": f"{CLOSE_YES} closes · any other key cancels"}
 # in place of TAB_ASK["close"] while Close's list is cut: CLOSE_YES does nothing then, every other key cancels
 CLOSE_CUT = "the list is cut: widen the window, or end it in the sidebar · any other key cancels"
+# the same in the right pane's header (RightHead), on its last rows, in place of the names that do not fit and the key
+HEAD_CUT = "the list is cut: widen the pane · any other key cancels"
 # The sidebar's d on a space or an agent asks as Close does (owner, 24 Nov: y is enough, no name typed again): the
 # list of what ends, then CLOSE_YES (Sidebar.answer_delete). Forget server still asks for the server's typed name: the
 # one-key request was for spaces, and forgetting ends nothing.
@@ -3060,7 +3089,9 @@ DELETE_CUT = "the list is cut: widen the sidebar · any other key cancels"
 # j/k, or a click on a heading), and a word typed there brings its y right after its d: "tidy", "dynamic", or "lady"
 # (a opens the menu, d is its Delete space). Each key is handled on its own, so without this that y ended the space
 # (review of 24 Nov). Typed keys come a few tenths of a second apart; a y pressed after reading the list comes later.
-# The tab bar's Close needs no hold: only a click reaches it, and a key typed after its right click goes to the view.
+# The tab bar's Close has the same hold when its menu was opened by a key (a, Shift+F10): the tab bar keeps the keyboard
+# after a click on it off the tabs, and "ready" typed there is a, d, y too. Asked from a right click it needs none: a
+# key typed after that click goes to the view.
 DELETE_HOLD = 0.5
 DELETE_NO = "cancelled: nothing ended"  # d's question went unanswered (any other key, a click, a paste)
 
@@ -3069,8 +3100,9 @@ def tab_menu_entries(kind: str, ordered: bool = False, right: bool = False, alou
     """The menu of a tab (and of the shown terminal, a right click in the view): New terminal (in the tab bar's space
     or server), "Split right" (`right`: the tab has no right pane yet, RIGHT_PANE), Files (the files window of its
     folder), Rename, Move to space (only in a space), Close, and "Sort by name" while the tabs were dragged into an
-    order of their own (`ordered`). Clicks pick; the keys are the sidebar's for the same actions, kept only to match
-    its entries (the tab menu takes no keys). The right pane's shell has no menu: its header asks Close (RightHead).
+    order of their own (`ordered`). Clicks pick; the keys are the sidebar's for the same actions, and run an entry
+    only in a menu opened by a key (TabBar.menu_key: after a right click, keys go on to the terminal). The right
+    pane's shell has no menu: its header asks Close (RightHead).
     `aloud`: "Read aloud" too (Claude Code or Pi, OpenWhisperer on this Mac)."""
     entries = [Entry("new", "New terminal", "n")] + ([Entry("right", "Split right", "")] if right else [])
     entries += [Entry("files", "Files", "f"), Entry("rename", "Rename", "e")]
@@ -3270,7 +3302,8 @@ def is_yes(key: int) -> bool:
 def yes_waits(cut: bool, asked_at: float, now: float, hold: float = CLOSE_AGAIN) -> bool:
     """CLOSE_YES is not taken yet: the question is cut (what ends is not all on screen), or it was asked less than
     `hold` ago. After a question was asked again (changed_question): CLOSE_AGAIN, so a y meant for the old list never
-    ends the new one. After the sidebar's d first asked: DELETE_HOLD, so a d and a y typed in one go end nothing."""
+    ends the new one. After the sidebar's d first asked, or the d of a tab menu opened by a key: DELETE_HOLD, so a d
+    and a y typed in one go end nothing."""
     return cut or now - asked_at < hold
 
 
@@ -3412,13 +3445,35 @@ def read_names(state: Path = STATE) -> Dict[str, str]:
 def change_names(changes: Mapping[str, str], state: Path = STATE) -> Dict[str, str]:
     """Set (or, for "", remove) display names. Read, change, write: another window's renames stay. Keys of a kind
     this version does not know (NAME_KEY) are written back as they were, so a window still running an older
-    version keeps a later version's names (the "account:" names were lost that way); junk of a known kind goes."""
-    raw = read_json(state / "names.json")
+    version keeps a later version's names (the "account:" names were lost that way); junk of a known kind goes.
+    A file that is there but cannot be understood (no JSON object: one comma too many after an edit by hand) is
+    kept as names.json.bad before the new one is written: else a tab closed next would leave every display name
+    gone for good. One that cannot be read at all is left as it is: OSError."""
+    path = state / "names.json"
+    raw: dict = {}
+    try:
+        text: Optional[str] = path.read_text()
+    except FileNotFoundError:
+        text = ""
+    except ValueError:  # no text
+        text = None
+    if text is None or text.strip():
+        try:
+            data = json.loads(text) if text is not None else None
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            raw = data
+        else:
+            try:
+                os.replace(path, path.with_name(path.name + ".bad"))
+            except OSError:
+                pass
     names = clean_names(raw)
     for key, value in changes.items():
         names = renamed(names, key, value)
     kept = {k: v for k, v in raw.items() if not NAME_KEY.fullmatch(k)}
-    write_atomic(state / "names.json", json.dumps({**kept, **names}, sort_keys=True, ensure_ascii=False) + "\n")
+    write_atomic(path, json.dumps({**kept, **names}, sort_keys=True, ensure_ascii=False) + "\n")
     return names
 
 
@@ -3776,15 +3831,21 @@ def show(address: str, win: Path = WINDOW, title: Optional[str] = None) -> None:
     if title is not None:
         write_title(address, title, win)
     write_atomic(win / "target", address + "\n")
-    write_atomic(win / "gen", f"{time.time_ns()}\n")
-    end_current_attach(win)
+    try:
+        write_atomic(win / "gen", f"{time.time_ns()}\n")
+    finally:
+        # also when the counter could not be written (a full disk): the target names the new terminal by now, and a
+        # view left attached to the old one would take what is typed for the new one. The view then says that
+        # nothing is shown, and a second pick, which finds no attach, writes both again
+        end_current_attach(win)
     leave_copy_mode(win)
 
 
-def leave_copy_mode(win: Path = WINDOW) -> None:
+def leave_copy_mode(win: Path = WINDOW, pane: str = "") -> None:
     """A view scrolled back (tmux's copy mode, the mouse wheel) would keep showing the old terminal's lines over the
-    new one, and take the keys: a pick ends it."""
-    view = pane_id("view", win)
+    new one, and take the keys: a pick ends it. `pane`: the tmux pane to end it in instead of the window's view
+    (the right pane, whose folder names no panes)."""
+    view = pane or pane_id("view", win)
     if view:
         tmux("if-shell", "-F", "-t", view, "#{pane_in_mode}", f"send-keys -X -t {view} cancel")
 
@@ -3848,14 +3909,18 @@ def new_right_shell(parent: str, cwd: str, win: Path = WINDOW, runner: Runner = 
 
 def started(raw: str, machine: str, win: Path = WINDOW) -> str:
     """The full address from `hc run --bg --json`'s answer (with the machine in front when hc left it out), after
-    poking the engine so the new terminal is listed at once."""
+    poking the engine so the new terminal is listed at once. A poke that cannot be written (a full disk) is no
+    error of the start: the terminal runs, and its address is what the caller needs."""
     data = json.loads(raw)
     address = str(data.get("address") or "") if isinstance(data, dict) else ""
     if not address:
         raise ValueError("hc returned no address")
     if "/" not in address and machine != LOCAL:
         address = f"{machine}/{address}"
-    poke_engine(win)
+    try:
+        poke_engine(win)
+    except OSError:  # the engine lists it at its next round by itself
+        pass
     return address
 
 
@@ -3900,6 +3965,29 @@ def end_terminal(address: str, runner: Runner = None) -> None:
             if step[0] == "keep" and kind == "invalid_params":
                 continue
             raise
+
+
+def end_all(addresses: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """End each of `addresses` (end_terminal); one that fails leaves the others their try. Returns those that ended
+    and, for each of the others, "address: why". Once hc gave no answer for a terminal (its limit passed, or its
+    machine is not reached), the further ones of that machine are not tried: each would wait as long again (up to
+    END_WAIT + 10 s), and the pane that asks takes no key meanwhile. They count as not ended, for the same reason."""
+    gone: List[str] = []
+    failed: List[str] = []
+    silent: Dict[str, str] = {}  # machine -> why it is not asked again
+    for address in addresses:
+        machine = machine_of(address)
+        if machine in silent:
+            failed.append(f"{address}: {silent[machine]}")
+            continue
+        try:
+            end_terminal(address)
+            gone.append(address)
+        except Exception as exc:  # noqa: BLE001 - the others still end
+            failed.append(f"{address}: {describe_error(exc)}")
+            if isinstance(exc, subprocess.TimeoutExpired) or error_kind(exc) == "machine_unreachable":
+                silent[machine] = describe_error(exc)
+    return gone, failed
 
 
 def forget_rig(machine: str, runner: Runner = None) -> None:
@@ -4201,6 +4289,20 @@ def drain_keys(scr: "curses.window", limit: int = 4096, quiet: int = 0) -> List[
     return keys
 
 
+def drop_typed(scr: "curses.window", quiet: int = 0) -> None:
+    """Throw away all that was pressed, typed or pasted here and not read yet: a pane that waited for hc must not act
+    on it afterwards. A paste is dropped whole, to its end marker, also one that is still coming in (read_paste).
+    drain_keys alone stops at its limit, or where nothing waits for a moment: in the middle of a long paste, whose
+    rest is no paste any more (the start marker went) and would be typed into the shown terminal as words, each
+    line with its enter. `quiet`: as drain_keys, for a pane that gets no markers."""
+    while True:
+        keys = drain_keys(scr, 1, quiet)
+        if not keys:
+            return
+        if keys[0] == 27:
+            read_paste(scr)  # an esc of its own: the keys read to tell are back in the queue, and go next
+
+
 WORDS_QUIET = 80  # ms: a dictation program types a long text in parts, a few ms apart
 WORDS_MOST = 65536
 
@@ -4236,12 +4338,17 @@ def dictated_now(keys: Sequence[int], data: Optional[Path] = None) -> bool:
         return False
 
 
+KEYS_BACK = 100  # keys given back to curses at most at once: it holds about 137, and the next one raises
+
+
 def read_words(scr: "curses.window", key: int, question: bool = False) -> List[int]:
     """`key` and the characters that came with it at once, when they are words a dictation program typed (it types
     many characters in one go; a hand does not), else []: keys read to tell are given back. Words: 4 characters or
     more, 3 of them different, so never a key held down (jjjj); or fewer that OpenWhisperer has just noted as a
     dictation (dictated_now: "No." was n, a new terminal). `question`: one key would answer a question here; any two
-    characters at once are no answer then."""
+    characters at once are no answer then. Of a key held down while the pane was busy (hundreds of one or two
+    characters wait then) only the first KEYS_BACK count, and the key that ended them: the other repeats are
+    dropped, as curses has no room to take them back."""
     if not 32 <= key < 256 or key == 127:
         return []
     keys = [key]
@@ -4255,30 +4362,46 @@ def read_words(scr: "curses.window", key: int, question: bool = False) -> List[i
             if question and len(keys) > 1 or len(keys) > 3 and len(set(keys)) > 2 or dictated_now(keys):
                 back, words = [more] if more != -1 else [], keys
             else:
-                back, words = keys[1:] + ([more] if more != -1 else []), []
+                back, words = keys[1:KEYS_BACK] + ([more] if more != -1 else []), []
             for one in reversed(back):
-                (getattr(scr, "unget", None) or curses.ungetch)(one)  # the tests' screen keeps its own queue
+                try:
+                    (getattr(scr, "unget", None) or curses.ungetch)(one)  # the tests' screen keeps its own queue
+                except curses.error:  # no room left (keys given back elsewhere took some): the rest is dropped
+                    break
             return words
     finally:
         scr.nodelay(False)
         scr.timeout(LOOP_WAIT_MS)
 
 
-KEYS_AT_ONCE = 4096  # tmux refuses a command over 16 KB
+# Keys typed into the view with one tmux call. tmux refuses a command over 16 KB, and what it refuses is lost: a
+# character takes 3 bytes of it, but an enter, or another key sent by its name, is a send-keys of its own of up to
+# 33 bytes (view_key_args), so a text of short lines is counted as if every key were one. That limit is for tmux's
+# arguments; kept for the line tmux now reads instead (tmux_unlisted): tmux 3.8 took a longer one, older ones were
+# not tried.
+KEYS_AT_ONCE = 400
+
+
+def tmux_unlisted(args: Sequence[str]) -> Optional[str]:
+    """Run tmux commands as tmux() does, read by tmux on its stdin (source-file -: one line, the words as they would
+    be its arguments) instead of given as its arguments. A program's arguments stand in the process list while it
+    runs, where every account of this Mac can read them: typed keys, a password among them, must not. Only for words
+    that need no quoting (view_key_args, a pane id)."""
+    return tmux("source-file", "-", input=" ".join(args) + "\n")
 
 
 def send_keys_to_view(keys: Sequence[int], win: Path = WINDOW, pane: str = "") -> None:
     """Type `keys` into the view (or `pane`: the right pane, from its header, RightHead) and give it the
     keyboard: keys typed in a pane of hcGUI that were meant for the terminal (after a right click) are not lost. A
-    lone esc (no bytes after it) only closed the menu."""
+    lone esc (no bytes after it) only closed the menu. The keys are no arguments of tmux (tmux_unlisted)."""
     view = pane or pane_id("view", win)
-    if not view:
+    if not PANE_ID.fullmatch(view):
         return
     keys = [] if list(keys) == [27] else list(keys)
     while len(keys) > KEYS_AT_ONCE:
-        tmux(*view_key_args(keys[:KEYS_AT_ONCE], view)[:-1])  # without the last ";"
+        tmux_unlisted(view_key_args(keys[:KEYS_AT_ONCE], view)[:-1])  # without the last ";"
         keys = keys[KEYS_AT_ONCE:]
-    tmux(*view_key_args(keys, view), "select-pane", "-t", view)
+    tmux_unlisted([*view_key_args(keys, view), "select-pane", "-t", view])
 
 
 PASTE_START = [ord(c) for c in "[200~"]  # after the esc that bracketed paste starts with
@@ -4899,6 +5022,17 @@ class Notice:
         return self.text
 
 
+def unsaved(notice: Notice, exc: OSError, where: str, win: Path, keep: bool = False) -> None:
+    """A state file could not be written (a full disk, a folder that cannot be written) in the loop of the pane
+    `where`: the pane goes on and says so, where the error would have closed it, and what was not written is tried
+    again at the next round or key. The notice is "cannot save: " and the system's words for why, not str(exc): that
+    holds the temp file's path, and the reason came after the cut. The error goes to error.log. `keep`: a notice that
+    shows stays (a round of the loop fails four times a second, and would hide every other notice)."""
+    log_error(where, win)
+    if not (keep and notice.current()):
+        notice.say("cannot save: " + (exc.strerror or type(exc).__name__), lines=2)
+
+
 @dataclass
 class Prompt:
     """A question above the sidebar's last line. kind: "space" (new space), "move" (an agent to a space), "rename"
@@ -5023,6 +5157,11 @@ def autoopen_enabled() -> bool:
 # (owner, 26 Dec; until then only the shown terminal's, and another tab stopped the voice): from a terminal that is not
 # the shown one with who speaks first (voice_name). Several are said one after the other: OpenWhisperer keeps the order
 # it gets them in. One that ends while somebody dictates is said after the dictation (Asked.held).
+# An agent on this Mac may be read aloud by OpenWhisperer itself (its own hook for Claude Code, its own extension for
+# Pi): a prompt sent as it was dictated is taken by that hook, which removes the note, and hcGUI steps back. By then
+# hcGUI's side on the agent has marked the answer as asked for (step 2). So the turn is followed to its end all the
+# same, nothing of it is said, and the mark is used up there (Asked.theirs, Voice.not_ours): else the next end in that
+# terminal with a dictated prompt waiting gave the answer a second time, or an old one days later.
 # It runs in the tab bar's program: the sidebar may be hidden.
 # Whose voice (owner, 26 Dec: "on right-click, on an agent, we can 'Select voice', from those available in OW"): "Voice" in an
 # agent's menu lists the voices OpenWhisperer has (its tool list_voices). An agent whose role is an agent file speaks in
@@ -5049,6 +5188,8 @@ VOICE_QUICK = 1.0  # a label set later than this after the words: the prompt may
 VOICE_SOON = 0.3  # the same while the agent works: a prompt waits unseen then, so nothing else tells; nobody presses enter sooner
 VOICE_TYPED = 3.0  # so long after a dictation all of its words are typed
 VOICE_KEPT = 890.0  # OpenWhisperer keeps a note for 900 s; gone before: not typed, or its own hook speaks (Voice.follow)
+VOICE_HOOK = 0.5  # so long role.sh may take to get the label off once the note is gone: Claude Code runs it beside
+# OpenWhisperer's own hook, which is the faster one. A label still there after it: the words were not typed
 VOICE_NOTES = 0.05  # seconds between two looks for a new note, while its folder cannot be watched (Watch)
 VOICE_WATCH = 0.25  # and while it is watched: a note wakes the listener at once, a window that closes is seen by then
 VOICE_ASKS = 1.0  # and between two questions how OpenWhisperer is
@@ -5080,10 +5221,10 @@ SPEAKER_NEW = "↓"  # after a voice OpenWhisperer has yet to download
 
 # What the agent in terminal $1 answered last, from Claude Code's own file (role.sh noted where). $2: "take" (the answer
 # to a dictated prompt, once), "look" (is one waited for?), "again" (whatever it said last), "drop" (wait for none any
-# more). To "take", a text with the marked line goes before a later one without: Claude Code may have started a turn of its
-# own since (a task ended); and a text before a tool call is no answer. A prompt sent while it worked is an "attachment"
-# there. Exit 3: role.sh noted nothing; 4: the last prompt was typed;
-# 5: the file cannot be read; 6: no answer in it yet; 7: no jq.
+# more: somebody else speaks it, Voice.not_ours). To "take", a text with the marked line goes before a later one
+# without: Claude Code may have started a turn of its own since (a task ended); and a text before a tool call is no
+# answer. A prompt sent while it worked is an "attachment" there. Exit 3: role.sh noted nothing; 4: the last prompt was
+# typed; 5: the file cannot be read; 6: no answer in it yet; 7: no jq.
 VOICE_SCRIPT = ('f=${HCGUI_STATE:-$HOME/.local/state/hcgui}/voice/$1; [ -f "$f" ] || exit 3; '
                 '{ IFS= read -r p; IFS= read -r a; } <"$f"; [ "$2" = again ] || [ "$a" = asked ] || exit 4; '
                 '[ "$2" != look ] || exit 0; [ "$2" != drop ] || { printf "%s\\n\\n" "$p" >"$f"; exit 0; }; '
@@ -5106,15 +5247,18 @@ VOICE_SCRIPT = ('f=${HCGUI_STATE:-$HOME/.local/state/hcgui}/voice/$1; [ -f "$f" 
                 '[ -n "$t" ] || exit 6; [ "$2" != take ] || printf "%s\\n\\n" "$p" >"$f"; printf "%s" "$t"')
 # The same for Pi, from the note its extension leaves (pi/hcgui-voice.ts), with the answer in it: line 1 "asked" while
 # the answer to a dictated prompt waits, line 2 "new" when the text below answers the last prompt (else it is the
-# answer before, kept for "again"), then the text. No "drop", no jq. Exit 3: no note (the extension is not loaded
+# answer before, kept for "again"), then the text. No jq. Exit 3: no note (the extension is not loaded
 # there, or nobody dictated to this terminal yet); 4: the last prompt was typed; 6: no answer yet. "take" writes the
-# note anew without "asked", beside it and then over it, for its owner only: it holds an answer.
+# note anew without "asked", beside it and then over it, for its owner only: it holds an answer. So does "drop", and
+# prints nothing; only once the answer is there (6 before that): the extension writes "asked" at the end of the run
+# from what it remembers, whatever the note says until then. The script goes with each call, so an extension of
+# any age is read by it.
 VOICE_SCRIPT_PI = ('f=${HCGUI_STATE:-$HOME/.local/state/hcgui}/voice/$1.pi; [ -f "$f" ] || exit 3; '
                    '{ IFS= read -r a; IFS= read -r n; } <"$f"; [ "$2" = again ] || [ "$a" = asked ] || exit 4; '
                    '[ "$2" != look ] || exit 0; [ "$2" = again ] || [ "$n" = new ] || exit 6; '
-                   't=$(/usr/bin/tail -n +3 "$f"); [ -n "$t" ] || exit 6; '
-                   '[ "$2" != take ] || { umask 077; { printf "\\n%s\\n" "$n"; /usr/bin/tail -n +3 "$f"; } >"$f.take" '
-                   '&& /bin/mv -f "$f.take" "$f"; } 2>/dev/null; /usr/bin/tail -n +3 "$f"')
+                   't=$(/usr/bin/tail -n +3 "$f"); [ -n "$t" ] || [ "$2" = drop ] || exit 6; '
+                   '[ "$2" = again ] || { umask 077; { printf "\\n%s\\n" "$n"; /usr/bin/tail -n +3 "$f"; } >"$f.take" '
+                   '&& /bin/mv -f "$f.take" "$f"; } 2>/dev/null; [ "$2" = drop ] || /usr/bin/tail -n +3 "$f"')
 
 
 def voice_app() -> bool:
@@ -5582,19 +5726,33 @@ class Asked:
     words: str = ""  # the dictation: its note's name
     at: float = 0.0  # when it was typed, seconds since 1970
     pane: str = ""  # the sidebar or the tab bar, when it had the keyboard: do the words go on to the terminal? "": yes
-    before: Optional["Asked"] = None  # what was waited for there until then
+    before: Optional["Asked"] = None  # what was waited for there until then; and before that one, while its own
+    # prompt was not sent (sent_last)
     submits: bool = False  # OpenWhisperer pressed enter itself: the prompt may have been faster than the label
     look_at: float = 0.0  # when to look again
     ended: bool = False  # its turn ended: the answer is being fetched, or waits for the end of a dictation
     ended_at: float = 0.0  # when, as hc has it (seconds since 1970): what waited is said in this order
     held: Optional[str] = None  # the answer, fetched and not said: somebody dictated by then. Said after that
     seen: float = 0.0  # the last look its machine answered, with a status (time.monotonic); 0: none yet
+    going: float = 0.0  # the last look that did not show the end of its turn: when, by this Mac's clock (seconds since
+    # 1970; 0: none yet). The end came after it, whatever the clock of the terminal's machine says (Voice.answer)
     tries: int = 0
     silent: bool = False  # its machine gave no answer at the last look or fetch
     group: str = ""  # the group this window showed it in then ("space:dev"): to say who speaks (Voice.group_of)
     told: bool = False  # that role.sh does not run there (Pi: its extension)
     exact: bool = False  # the label names the words: it may have come after the prompt
     app: str = CLAUDE_AGENT  # what ran there then (one of VOICE_AGENTS): its script reads the answer (Voice.read)
+    sent: bool = False  # a look showed its label gone: its prompt was sent, and the mark on the agent's side is its own
+    theirs: bool = False  # somebody else speaks its answer: OpenWhisperer's own hook, on this Mac, took the prompt when
+    # hcGUI's side on the agent had marked it. Waited for to the end of its turn, never said (Voice.not_ours)
+
+
+def sent_last(asked: Optional[Asked]) -> Optional[Asked]:
+    """Whose answer hcGUI's side on the agent has marked as asked for, as far as this window saw: the newest of `asked`
+    and of what was waited for before it whose prompt was sent. None: none of them was."""
+    while asked is not None and not asked.sent:
+        asked = asked.before
+    return asked
 
 
 class Voice:
@@ -5620,6 +5778,7 @@ class Voice:
         self.stopped = threading.Event()
         self.watch: Optional[Watch] = None  # the listener's, from start() on (wait_note)
         self.sign: Optional[str] = None  # last written to the window's file "voice"
+        self.sign_at = 0.0  # when to write it again: it could not be written (show_sign)
         self.was_on = False  # voice at the last look (follow)
         self.away_told = False  # said once that OpenWhisperer does not run
         self.mute_told = False  # said once that it could not speak
@@ -5672,12 +5831,19 @@ class Voice:
             return None
 
     def show_sign(self) -> None:
-        """How voice stands, for the sidebar (the window's file "voice"); written when it changed."""
+        """How voice stands, for the sidebar (the window's file "voice"); written when it changed. A write that fails
+        (a full disk) does not end the listener's look: the next one came a second later by the clock then, not with
+        the next note, whose label was late. Tried again a second later, not at every look: where the window's folder
+        is the shared one, what failed there wakes the listener (wait_note), and it came again at once, without end."""
         now = self.now
         sign = ("" if not self.on() else "no voice" if now is None else "listening" if now.recording
                 else "muted" if now.muted else "speaking" if now.speaking else "voice")
-        if sign != self.sign:
-            write_atomic(self.win / "voice", sign + "\n")
+        if sign != self.sign and time.monotonic() >= self.sign_at:
+            try:
+                write_atomic(self.win / "voice", sign + "\n")
+            except OSError:
+                self.sign_at = time.monotonic() + 1.0
+                return
             self.sign = sign
 
     # hearing ---------------------------------------------------------------------------------------------------
@@ -5687,7 +5853,7 @@ class Voice:
         if not self.on():
             was_on = bool(self.heard)
             self.now, self.heard, self.ask_at, self.away_told = None, 0.0, 0.0, False
-            self.asked.clear()
+            self.let_go()
             # l, off. Here too: `follow` may be held up by a machine that does not answer. Not once it has heard the
             # switch itself: this thread may come late (a label on a slow machine), after p read something (26 Dec)
             if was_on and self.was_on:
@@ -5815,6 +5981,12 @@ class Voice:
             look = self.look(shown)
             if look is None or not look.app or look.status == "blocked":  # an answer to its question is no new
                 self.label(shown, "")  # prompt: role.sh would not run, and the label would wait for a typed one
+                before = self.asked.get(shown)
+                kept = sent_last(before)
+                if kept is not None and kept is not before:
+                    # What waited there with a label has none any more, and no prompt took it: a look would take its
+                    # prompt for sent. The one before it whose prompt was sent is waited for again
+                    self.asked[shown] = kept
                 return
             sent = look.status == "working" and look.at >= at
             late = time.time() - at > (VOICE_SOON if look.status == "working" else VOICE_QUICK)
@@ -5823,15 +5995,20 @@ class Voice:
             if named and not first:
                 self.label(shown, exact)
             before = self.asked.get(shown)
-            if before is not None:
-                before.before = None
+            if before is not None and before.sent:
+                before.before = None  # its prompt was sent after all that was waited for before it
             self.read_out.pop(shown, None)  # the answer to this prompt is a new one, also when it reads the same
             # Pi in front without a status (its editor for a prompt is open): it may work. herdr-core counted that
             # run's turn when the editor opened: when Pi reports its end on the way back, no other one comes
             hidden = look.app == PI_AGENT and not look.status
             busy = look.status == "working" and not sent or hidden
-            self.asked[shown] = Asked(shown, look.turn - hidden, busy, time.monotonic(), words, at, pane, before,
-                                      now.submits, group=self.group_of(shown), exact=named, app=look.app)
+            # A turn somebody else speaks for ended while these words were dictated, and nothing is fetched then: its
+            # end counts as one still to come, where the mark on the agent's side is used up (not_ours)
+            kept = sent_last(before)
+            missed = kept is not None and kept.theirs and look.turn != kept.turn
+            self.asked[shown] = Asked(shown, look.turn - (hidden or missed), busy, time.monotonic(), words, at, pane,
+                                      before, now.submits, group=self.group_of(shown), exact=named, app=look.app,
+                                      sent=not look.marked)  # the label is gone already: a prompt took it
 
     def label(self, address: str, value: str) -> bool:
         try:
@@ -5845,16 +6022,65 @@ class Voice:
         if self.asked.get(asked.address) is asked:
             self.asked.pop(asked.address, None)
 
-    def not_dictated(self, asked: Asked) -> None:
-        """Nothing of the words is in a prompt of the terminal, or somebody else speaks its answer: all as before them."""
+    def back(self, asked: Asked) -> None:
+        """The label `asked` waited with is off the terminal, and no prompt took it: the one that comes is a typed one.
+        While `asked` is the one waited for there: the newest before it whose prompt was sent is waited for again
+        (sent_last); when none is known to be, the one just before it, whose prompt may have been sent since the last
+        look. Under the lock `marking`."""
         if self.asked.get(asked.address) is asked:
-            if asked.before is None:
+            kept = sent_last(asked.before) or asked.before
+            if kept is None:
                 self.asked.pop(asked.address, None)
             else:
-                self.asked[asked.address] = asked.before
+                self.asked[asked.address] = kept
+
+    def taken(self, asked: Asked) -> bool:
+        """Is OpenWhisperer's note of the words gone before it removes it itself? It could not type them, or its own
+        hook, on this Mac, has the prompt (not_dictated tells which). Not asked again of an entry that is theirs."""
+        return bool(asked.words) and not asked.theirs and time.time() - asked.at < VOICE_KEPT \
+            and not self.app.noted(asked.words)
+
+    def not_dictated(self, asked: Asked, gone: bool = False) -> None:
+        """Nothing of the words is in a prompt of the terminal: all as before them, and the label comes off.
+        Unless the next dictation to the same terminal has taken its place meanwhile: the label there is that one's,
+        set by `listen` while this thread asked hc, and stays. So the terminal is asked first, and the entry and the
+        label are changed under the lock `listen` sets a label and puts its entry in with.
+        Or the label is gone: the prompt was sent, hcGUI's side on the agent has marked its answer as asked for, and
+        somebody else speaks it (`gone`: OpenWhisperer's note of the words is gone, its own hook has the prompt). Then
+        the entry stays, as theirs: its turn is followed to the end, and nothing of it is said (not_ours). Claude
+        Code runs role.sh beside that hook: the label may come off a moment after the note, so it is looked for
+        until VOICE_HOOK is over: by the clock, and once more at least. A machine that answers slowly is not asked five
+        more times: this thread says every other answer too. What was waited for before it is waited for no more: the
+        end that comes is the end of this prompt's turn too."""
         look = self.look(asked.address)
-        if look is None or look.marked:
-            self.label(asked.address, "")
+        until = time.monotonic() + VOICE_HOOK
+        for _ in range(round(VOICE_HOOK / 0.1) if gone and asked.app == CLAUDE_AGENT else 0):
+            if look is None or not look.marked or self.asked.get(asked.address) is not asked \
+                    or time.monotonic() >= until or self.stopped.wait(0.1):
+                break
+            look = self.look(asked.address)
+        with self.marking:
+            now = self.asked.get(asked.address)
+            if now is not None and now is not asked:
+                return
+            if now is asked and (asked.sent or look is not None and not look.marked):
+                asked.sent, asked.theirs, asked.before, asked.held = True, True, None, None
+                return
+            self.back(asked)
+            if look is None or look.marked:
+                self.label(asked.address, "")
+
+    def let_go(self) -> None:
+        """Voice is off: no answer is waited for any more. But for the turns somebody else speaks for: they are followed
+        to their end, where the mark on the agent's side is used up (not_ours), or the answer were read aloud at some
+        later end, with voice on again."""
+        with self.marking:
+            for address, asked in list(self.asked.items()):
+                kept = sent_last(asked)
+                if kept is None or not kept.theirs:
+                    self.asked.pop(address, None)
+                elif kept is not asked:
+                    self.asked[address] = kept
 
     def settle(self, asked: Asked) -> None:
         """Dictated with the keyboard in the sidebar or the tab bar: once the words went on to the terminal
@@ -5878,14 +6104,14 @@ class Voice:
         on, was_on = read_voice_on(self.state), self.was_on
         self.was_on = on
         if was_on and not on:  # l; `listen` hears it too
-            self.asked.clear()
+            self.let_go()
         if was_on != on:  # on: what p read while voice was off ends. Here, before p is looked for: `listen` hears the
             self.hush()  # switch up to a second later, and ended what p read after it (review, 26 Dec)
         for one in list(self.asked.values()):
             if one.pane:
                 self.settle(one)
-            elif one.words and time.time() - one.at < VOICE_KEPT and not self.app.noted(one.words):
-                self.not_dictated(one)  # OpenWhisperer could not type it, or its own hook, on this Mac, has the prompt
+            elif self.taken(one):
+                self.not_dictated(one, True)  # OpenWhisperer could not type it, or its own hook has the prompt
         wanted = self.win / "voice.say"
         if wanted.exists():  # say_again
             address = read_text(wanted) or current_target(self.win)
@@ -5920,6 +6146,7 @@ class Voice:
 
     def follow_one(self, asked: Asked, now: float) -> None:
         """One look at the terminal of `asked`: has the turn of its dictated prompt ended?"""
+        began = time.time()
         look = self.look(asked.address)
         asked.silent = look is None
         if look is not None and look.status == "gone":  # ended before its answer
@@ -5945,10 +6172,13 @@ class Voice:
                         self.label(asked.address, "")
             return
         asked.seen = now
+        asked.sent = asked.sent or not look.marked  # only a prompt takes the label of the one that is waited for
         if look.status == "working":  # also when its last answer was not said yet: too late for that one
             asked.turn, asked.ended, asked.tries, asked.held = look.turn if asked.ended else asked.turn, False, 0, None
+            asked.going = began
             return
         if not asked.ended and look.turn == asked.turn:
+            asked.going = began
             if look.marked and now - asked.since > VOICE_LASTS:
                 self.forget(asked)  # never sent: dictated into nothing, or deleted
             return
@@ -5968,9 +6198,41 @@ class Voice:
             return None, ""
         return (None if timed_out else code), out
 
+    def not_ours(self, asked: Asked, look: TurnLook) -> None:
+        """A turn ended, or waits, whose answer somebody else speaks: nothing of it is said, a question neither, and
+        nothing told. At its end the mark hcGUI's side on the agent set for it is used up ("drop"). Else it waited
+        there for the next end with a dictated prompt not sent yet: its own, when the next prompt was dictated while
+        the agent worked, or that of a turn nobody sent, days later (another agent's message, a task that ended), and
+        the answer was said a second time. A question is no end; and Pi's extension writes its note when the run is
+        over (6: not yet). Then on to the next end, as theirs."""
+        code: Optional[int] = 6
+        if look.status != "blocked":
+            code, _ = self.read(asked.address, "drop", asked.app)
+            asked.silent = code is None
+            asked.tries += 1
+            if code is None and asked.tries < VOICE_TRIES:
+                return  # its machine was slow: once more
+        if code not in (None, 6):
+            if asked.theirs:
+                self.forget(asked)
+                return
+            asked.before = None  # the prompt that is waited for now: dictated meanwhile, and not sent yet
+        asked.turn, asked.busy, asked.ended, asked.tries = look.turn, asked.busy and look.status == "blocked", False, 0
+
     def answer(self, asked: Asked, look: TurnLook) -> None:
-        """The turn of the terminal dictated into ended: say its answer, or what it waits for."""
+        """The turn of the terminal dictated into ended: say its answer, or what it waits for. Not when the prompt
+        sent last there is one somebody else speaks for (sent_last, not_ours)."""
         waits = look.status == "blocked"
+        if not asked.pane and self.taken(asked):
+            # Its note went since `follow` looked for it, while the terminal was asked (a machine that answers slowly,
+            # other terminals looked at first). With its label gone too, its own hook has the prompt after all: the
+            # end comes once more, as theirs
+            self.not_dictated(asked, True)
+            return
+        mine = sent_last(asked)
+        if mine is not None and mine.theirs:
+            self.not_ours(asked, look)
+            return
         code: Optional[int]
         if asked.held is not None and not waits:
             code, text = 0, asked.held  # fetched before, and kept while somebody dictated
@@ -5978,6 +6240,10 @@ class Voice:
             code, text = self.read(asked.address, "look" if waits else "take", asked.app)
             asked.silent = code is None
         asked.tries += 1
+        if not waits and code in (0, 3, 4):
+            # The mark on the agent's side is used up, or there is none: nothing before counts. Also when the answer is
+            # kept: with the next words not typed, the one that keeps it is waited for again, not one before it (back)
+            asked.before = None
         if code == 0 and (self.recording() or self.asked.get(asked.address) is not asked):
             # The key went down while it was fetched, or the next prompt to this agent is dictated already: not said
             # now. Kept: "take" gives it only once, and that prompt may come to nothing (not_dictated)
@@ -5986,7 +6252,10 @@ class Voice:
         asked.held = None
         none, late_or_none = ((VOICE_NO_EXTENSION, VOICE_LATE_OR_NO_EXTENSION) if asked.app == PI_AGENT
                               else (VOICE_NO_HOOK, VOICE_LATE_OR_NONE))
-        skip = bool(look.at) and time.time() - look.at > VOICE_STALE  # not said: old
+        # Not said: old. Since when it has its status is the time of the terminal's machine, whose clock may be
+        # behind this Mac's: every answer from there would count as old. So it is old only when this Mac's own clock
+        # says so too: by the last look that did not show the end, or by when the words were typed.
+        skip = bool(look.at) and time.time() - max(look.at, asked.going or asked.at) > VOICE_STALE
         voice = voice_of(look.role, look.speaker, self.state)
         if code == 0 and waits and not skip:
             said = ("It waits for you. " + whole(speakable(look.message))).strip()
@@ -6032,6 +6301,14 @@ class Voice:
             self.tell(asked, look, late_or_none if asked.exact else none)
         # What ended was another turn, or a part of this one: on to the next end. The turn before goes on after a question.
         asked.turn, asked.busy, asked.ended, asked.tries = look.turn, asked.busy and waits, False, 0
+        # A question counts for each one waited for before it too. One of them is waited for again when these words are
+        # not typed, or when the answer to the question is dictated (back, dictated): with its turn count from before
+        # the question it said the question a second time. After an end they keep their count: the one that is back
+        # fetches again what could not be fetched here
+        earlier = asked.before if waits else None
+        while earlier is not None:
+            earlier.turn, earlier.ended, earlier.tries, earlier.held = look.turn, False, 0, None
+            earlier = earlier.before
 
     def name_of(self, asked: Asked, look: TurnLook) -> str:
         """What the voice calls the terminal of `asked`: voice_name, else VOICE_OTHER. It goes with each of its texts
@@ -6169,6 +6446,7 @@ class Engine:
         self.version = 0
         self.lock = threading.Lock()  # terms, infos, error, version
         self.refreshing = threading.Lock()  # one refresh at a time, so an older answer never replaces a newer one
+        self.listed_from = float("-inf")  # when the listing that `terms` came from began (time.monotonic)
         self.loaded = threading.Event()
         self.wake = threading.Event()
         self.stopped = threading.Event()  # stop(): the tab bar's engine when a sidebar has come (back)
@@ -6213,13 +6491,16 @@ class Engine:
         self.extras_wake = threading.Event()
 
     def refresh_once(self, full: bool = False, also: Sequence[str] = ()) -> None:
-        """`hc ls`, `hc machine ls`, then `hc get` for the home machine's terminals, and on other machines for the
-        Claude Code terminals (their label "account") and the shells (Claude Code typed there: with_foreground),
-        that are new (all of them when `full` or every INFO_SECONDS, plus `also`). The shown terminal, whatever runs
-        there, and the shell right of it are asked every time: the line below the tabs follows a `cd` there
-        (active_folder). A failed get keeps what was known; a new terminal then stays on the folder rules until the
-        next full round. A failed machine list keeps the last one, without a word: the terminals are what matters."""
+        """`hc ls`, `hc machine ls`, then `hc get` for the terminals that are new (all of them when `full` or every
+        INFO_SECONDS, plus `also`), on every machine and whatever they run: a child that ends with its parent is
+        named before the parent is ended (ending), also on another server. The shown terminal and the shell right
+        of it are asked every time: the line below the tabs follows a `cd` there (active_folder). A failed get
+        keeps what was known; a new terminal then stays on the folder rules until the next full round. A failed
+        machine list keeps the last one, without a word: the terminals are what matters. A failed `hc ls` keeps
+        the terminals and asks for none of them: a `full` round is then due again (full_due), or the label just set
+        (m, a role) would not be read until INFO_SECONDS were over."""
         with self.refreshing:
+            began = time.monotonic()
             try:
                 terms: Optional[List[Term]] = parse(run_hc("ls", "--json"))
                 error = ""
@@ -6235,13 +6516,12 @@ class Engine:
                 kept, silent = self.left_out(terms, machines)
                 terms = terms + kept
                 home = home_machine(terms, self.first(machines))
-                # the home machine's terminals (space, parent, account, the program in front), and anywhere else
-                # Claude Code (its account) and the shells (the program in front)
+                # every terminal, whatever it runs: its parent (what ends with a terminal: ending), its account,
+                # the program in front and, on the home machine, its space
                 shown = current_target(self.win)
                 in_view = {shown} | {a for a, i in infos.items()
                                      if shown and i.pane == RIGHT_PANE and i.parent == shown}
-                wanted = [t.address for t in terms if t.machine == home or t.agent == CLAUDE_AGENT
-                          or t.agent in PLAIN_PROGRAMS or t.address in in_view]
+                wanted = [t.address for t in terms]
                 now = time.monotonic()
                 full = full or now - self.info_time >= INFO_SECONDS
                 fetch = [a for a in wanted if (full or a not in infos or a in also or a in in_view)
@@ -6249,11 +6529,11 @@ class Engine:
                 for address, info in fetch_infos(fetch).items():
                     old = infos.get(address, Info())
                     info = old if info is None else info if info.folder else replace(info, folder=old.folder)
-                    # off the home machine only the account, the role, the program in front and its folder count: no
-                    # space, and ending() keeps to known parents; a shell of the right pane keeps its parent (its tab)
+                    # off the home machine no space (the spaces are the home machine's), and the start only of a
+                    # shell of the right pane; the parent is kept there too: its end ends this terminal (ending)
                     infos[address] = info if machine_of(address) == home else Info(
                         account=info.account, foreground=info.foreground, pane=info.pane,
-                        parent=info.parent if info.pane else "", dies=info.dies,
+                        parent=info.parent, dies=info.dies,
                         created=info.created if info.pane else 0, role=info.role, folder=info.folder,
                         since=info.since)
                 infos = {a: infos[a] for a in wanted if a in infos}
@@ -6263,7 +6543,9 @@ class Engine:
                 self.home_seen = self.home_seen or home != LOCAL
             with self.lock:
                 if terms is not None:
-                    self.terms, self.infos, self.listed = terms, infos, True
+                    self.terms, self.infos, self.listed, self.listed_from = terms, infos, True, began
+                elif full:
+                    self.full_due = True  # nothing was listed, so no label was read: the next round that works does
                 if machines is not None:
                     self.machines = machines
                 self.error = error
@@ -6345,6 +6627,15 @@ class Engine:
                     pass
                 with self.lock:
                     self.full_due = True
+
+    def list_soon(self, full: bool = False) -> None:
+        """A listing now, by the refresh thread (`full`: it asks `hc get` again for every terminal), and no wait for
+        it here. The thread that draws and reads the keys never lists by itself: a server that is listed and gives no
+        answer holds a listing for many seconds, and a second one had to wait for the first."""
+        if full:
+            with self.lock:
+                self.full_due = True
+        self.wake.set()
 
     def servers_shown(self) -> bool:
         """Is the servers section shown (the shared file "servers", read each time: a few bytes, and another
@@ -6780,6 +7071,11 @@ class Sidebar(Engine):
         self.team: Optional["subprocess.Popen[bytes]"] = None  # the team window while it is open (open_popup)
         self.team_key, self.team_at = "", ""  # its space (group key), and the agent selected when it opened
         self.team_written: Dict[str, Any] = {}  # what TEAM_FILE holds
+        self.pid_kept = False  # sidebar.pid holds this program's pid (keep_pid)
+        # A terminal started here and shown before a listing held it (show_started): its address, the group it was
+        # started from, the row the cursor goes to ("group", "row" or "": none), and the row the cursor was on then.
+        self.new_shown: Optional[Tuple[str, str, str, Optional[Item]]] = None
+        self.unlock_new: Tuple[str, float] = ("", 0.0)  # the shell show_unlock started, and when (time.monotonic)
 
     # cursor ----------------------------------------------------------------------------------------------------
     def sections(self) -> Sections:
@@ -6794,18 +7090,16 @@ class Sidebar(Engine):
         return self.sections().items()
 
     def cursor_index(self, items: Optional[Sequence[Item]] = None) -> int:
-        """Where the cursor is now: its row; for an agent that changed space, that agent; else the same position."""
+        """Where the cursor is now: its row; for an agent that changed space, or went from "agents" to "needs you" or
+        back, that agent's row (agent_row); else the same position."""
         items = self.items() if items is None else items
         cursor = self.cursor
         if cursor is None:
             cursor = Item("group", self.cur, "")
         if cursor in items:
             return list(items).index(cursor)
-        if cursor.kind == "agent":
-            for i, item in enumerate(items):
-                if item.kind == "agent" and item.address == cursor.address:
-                    return i
-        return max(0, min(len(items) - 1, self.cursor_pos))
+        moved_to = agent_row(cursor, items)
+        return max(0, min(len(items) - 1, self.cursor_pos)) if moved_to is None else moved_to
 
     def placed(self, index: int) -> bool:
         plan = self.sections().plan(self.body_height, index, self.mode == "strip", self.rule_plan)
@@ -6863,7 +7157,9 @@ class Sidebar(Engine):
     def show_unlock(self) -> None:
         """A click on the keychain warning: the whole warning in the notice, and the view shows the home machine's
         terminal "unlock", or a new shell of that name there. Nothing is typed into it: the unlock is done there
-        (security unlock-keychain asks for the password itself)."""
+        (security unlock-keychain asks for the password itself). The shell a click started is shown again, not made
+        a second time, until a listing that began after it holds it or shows that it has gone. Typed while hc
+        started it: as start_shell."""
         self.notice.say(KEYCHAIN_NOTICE, lines=NOTICE_LINES)
         home = self.home()
         with self.lock:
@@ -6876,53 +7172,158 @@ class Sidebar(Engine):
             else:
                 self.show_alone(found.address)
             return
+        with self.lock:
+            listed_from = self.listed_from
+        if self.unlock_new[0] and listed_from <= self.unlock_new[1]:
+            self.show_started(self.unlock_new[0])
+            return
+        was = current_target(self.win)
         try:
             address = new_shell(home, "", self.win, name=UNLOCK_NAME)
-            self.refresh_once(also=(address,))
         except Exception as exc:  # noqa: BLE001
             self.notice.say("unlock: " + describe_error(exc))
+            drop_typed(self.s.scr)
             return
-        holder = self.group_of(address)
-        if holder is not None:
-            self.open_group(holder.key, address)
-        else:
-            self.show_alone(address)
+        self.unlock_new = (address, time.monotonic())
+        if self.picked_since(was, address):
+            return
+        self.show_started(address)
 
     def busy(self, text: str) -> None:
         self.notice.say(text, bad=False)
         self.draw()
 
-    def start_shell(self, machine: str, cwd: str, space: str, to_cursor: bool = False, here: str = "") -> None:
-        """A new shell, then show it. `here`: the group it was started from; that group shows it when it holds it
-        (the home server's row holds every terminal of its spaces), else the group it landed in."""
+    def picked_since(self, was: str, address: str) -> bool:
+        """Was another terminal picked while hc started the one at `address` (a tab: the tab bar is another program,
+        and `hc run` with the listing after it takes a while)? `was`: the one shown when it was asked for. The pick
+        wins: what is typed now is meant for the picked terminal, so the new one is not shown and gets no keyboard;
+        a notice names it. What was typed or pasted here before the pick was for the new one: dropped (drop_typed),
+        as words typed at once, or a paste, would go on to the terminal that is shown."""
+        if current_target(self.win) == was:
+            return False
+        drop_typed(self.s.scr)
+        self.notice.say(f"started {address}, not shown", bad=False)
+        return True
+
+    def start_shell(self, machine: str, cwd: str, space: str, to_cursor: bool = False, here: str = "",
+                    was: Optional[str] = None) -> None:
+        """A new shell, then show it (show_started), unless another terminal was picked meanwhile (picked_since;
+        `was`: the one shown when it was asked for, when the wait began before this). `here`: the group it was
+        started from; that group shows it when it holds it (the home server's row holds every terminal of its
+        spaces), else the group it landed in. `to_cursor`: the cursor goes to that group's row. What was typed while
+        hc was asked was meant for the new shell (typed_meanwhile); without one it is dropped: words typed at once
+        would go to the terminal shown before, and each n would ask a server that gives no answer once more."""
         self.busy("starting a shell…")
+        was = current_target(self.win) if was is None else was
         try:
             address = new_shell(machine, cwd, self.win, space)
-            self.refresh_once(also=(address,))
         except Exception as exc:  # noqa: BLE001
             self.notice.say("new: " + describe_error(exc))
+            drop_typed(self.s.scr)
             return
         self.notice.clear()
-        holder = self.group_of(address)
+        if self.picked_since(was, address):
+            return
+        self.show_started(address, here, "group" if to_cursor else "")
+
+    def show_started(self, address: str, here: str = "", cursor: str = "") -> None:
+        """Show the terminal hc has just started, with the keyboard, before a listing holds it: the listing is the
+        refresh thread's (new_shell poked it), never made or waited for here (list_soon). `here`: the group it was
+        started from, whose tabs are drawn meanwhile. Its own group's tabs, and the cursor (`cursor`: "group", its
+        group's row; "row", its own when it is an agent's, else its group's), follow once it is listed
+        (place_started). What was pressed and typed here while hc started it is read now (typed_meanwhile), and a
+        press counts again only MOUSE_QUIET from now: hc may take longer than a double click, whose second press
+        would act on the row that was under the menu. When it cannot be shown (a full disk: the group, the pick or
+        the tabs cannot be saved) all of that is dropped, and the loop says why: words typed at once would go to the
+        terminal shown before, and each n that waited would start one more shell."""
+        try:
+            if here and self.find_group(here) is not None:
+                self.set_current(here)
+            self.new_shown = (address, here, cursor, self.cursor_item())
+            self.show_alone(address)
+        except OSError:
+            drop_typed(self.s.scr)
+            raise
+        self.mouse_quiet = time.monotonic() + MOUSE_QUIET
+        self.typed_meanwhile()
+
+    def typed_meanwhile(self) -> None:
+        """What waits in the queue once a new shell is shown: pressed and typed while hc started it, none of it for
+        the sidebar, which would act on all of it at once (a second n starts a second shell; "cd" and enter fold
+        the sidebar and ask to delete a space; q hides it). Single keys and presses are dropped. A paste, and words
+        typed at once (read_words: four characters or more, with all that follows them), were meant for the new
+        shell and go on to it, as they do from the loop; a shorter command (ls) is lost, as in the tab bar."""
+        while True:
+            keys = drain_keys(self.s.scr, 1)
+            if not keys:
+                return
+            if keys[0] == 27:
+                pasted = read_paste(self.s.scr)  # None: an esc of its own, dropped; the keys read to tell go next
+                if pasted is not None:
+                    self.pasted(pasted)
+                continue
+            words = read_words(self.s.scr, keys[0])
+            if words:
+                self.dictated(words, False)
+                return
+
+    def place_started(self) -> None:
+        """The terminal show_started showed is listed now: its group becomes the current one (the group it was
+        started from when that holds it), and the cursor goes to the row asked for, unless it was moved to another
+        row since (a listing may come many seconds later). Once another terminal is shown nothing follows: that pick
+        wins. Called before every sync."""
+        if self.new_shown is None:
+            return
+        address, here, cursor, was = self.new_shown
+        if current_target(self.win) != address:
+            self.new_shown = None
+            return
+        holder = self.group_of(address)  # builds the groups listed_now looks at
+        if holder is None and not self.listed_now(address):
+            return
+        self.new_shown = None
         started_in = self.find_group(here) if here else None
         if started_in is not None and any(t.address == address for t in started_in.terms):
             holder = started_in
-        if not holder:
-            self.notice.say(f"started {address}, not listed yet", bad=False)
-            return
-        self.open_group(holder.key, address)
-        if to_cursor:
-            self.cursor = Item("group", holder.key, "")
+        if holder is None:
+            return  # on a server whose section is hidden: it stays shown alone
+        self.set_current(holder.key)
+        items = self.items()
+        if cursor and (was not in items or self.cursor_item() == was):  # not moved to another row since
+            own = cursor == "row" and any(t.address == address and t.is_agent for t in holder.terms)
+            self.cursor = Item("agent", holder.key, address) if own else Item("group", holder.key, "")
+
+    def sync(self) -> None:
+        """Engine.sync, once a terminal started here has its place (place_started)."""
+        self.place_started()
+        super().sync()
+
+    def row_group(self, item: Optional[Item]) -> Optional[Group]:
+        """The space or server of a row: a group's own, an agent's; for a "needs you" row, which names none, the one
+        that holds its terminal, also a server whose section is hidden (its agents still show under "needs you": n
+        there starts a shell on that server, shown alone as the agent itself is). None for any other row."""
+        if item is None:
+            return None
+        if item.kind != "needs":
+            return self.find_group(item.group)
+        holder = self.group_of(item.address)  # builds rigs_all too
+        if holder is None:
+            holder = next((g for g in self.rigs_all if any(t.address == item.address for t in g.terms)), None)
+        return holder
 
     def new_in_cursor_group(self) -> None:
-        """n: a new shell in the space or server under the cursor. On a "+" row: that row's own question."""
+        """n: a new shell in the space or server under the cursor, or of the agent under it. On a "+" row: that
+        row's own question. A row without a space or server (a dev server) says where the cursor has to be."""
         item = self.cursor_item()
         if item is not None and item.kind in ("new_space", "add_rig"):
             self.activate(item)
             return
-        group = self.find_group(item.group) if item else None
+        group = self.row_group(item)
         if group:
             self.start_shell(group.machine, group.cwd, group.name if group.kind == "space" else "", here=group.key)
+        else:
+            self.expand()
+            self.notice.say("n: cursor on a space, server or agent first")
 
     def ask_new_space(self) -> None:
         self.expand()
@@ -6949,20 +7350,17 @@ class Sidebar(Engine):
             self.notice.say("name: a-z 0-9 _ -, a letter first, 32 at most")
             return
         self.busy("starting add-server…")
+        was = current_target(self.win)
         try:
             address = start_add_rig(target, name, self.win)
-            self.refresh_once(also=(address,))
         except Exception as exc:  # noqa: BLE001
             self.notice.say("add server: " + describe_error(exc))
+            drop_typed(self.s.scr)
             return
         self.notice.clear()
-        holder = self.group_of(address)
-        if not holder:
-            self.notice.say(f"started {address}, not listed yet", bad=False)
+        if self.picked_since(was, address):
             return
-        self.open_group(holder.key, address)
-        self.cursor = Item("agent", holder.key, address) if any(
-            t.address == address and t.is_agent for t in holder.terms) else Item("group", holder.key, "")
+        self.show_started(address, cursor="row")
 
     # rename ----------------------------------------------------------------------------------------------------
     def term_of(self, address: str) -> Optional[Term]:
@@ -7106,7 +7504,6 @@ class Sidebar(Engine):
         what was shown has gone, the view) to a neighbour (after_delete)."""
         before = self.items()
         index = self.cursor_index(before)
-        shown = current_target(self.win)
         problem = ""
         if prompt.kind == "forget":
             key, machine = prompt.data
@@ -7115,41 +7512,55 @@ class Sidebar(Engine):
                 forget_rig(machine)
             except Exception as exc:  # noqa: BLE001
                 self.notice.say("forget: " + describe_error(exc))
+                drop_typed(self.s.scr)  # typed during the wait: as below
                 return
             gone = [t.address for t in self.all_terms() if t.machine == machine]
             names = {key: ""}
         else:
             what, addresses = prompt.data[0], prompt.data[1:]
             self.busy(f"ending {len(addresses)} terminal{'s' if len(addresses) != 1 else ''}…")
-            failed: List[str] = []
-            for address in addresses:
-                try:
-                    end_terminal(address)
-                except Exception as exc:  # noqa: BLE001 - the others still end
-                    failed.append(f"{address}: {describe_error(exc)}")
-            gone = list(addresses)
-            names = {"term:" + a: "" for a in addresses}
-            if what.startswith("space:"):
+            # those that ended: one that could not be ended still runs, and keeps its name and the view
+            gone, failed = end_all(addresses)
+            names = {"term:" + a: "" for a in gone}
+            if what.startswith("space:") and not failed:
                 names[what] = ""
             if failed:
                 problem = f"end: {len(failed)} of {len(addresses)} failed, " + failed[0]
         try:
-            change_names(names, self.state)  # an address or a space may come back later: it starts unnamed
+            if names:
+                change_names(names, self.state)  # an address or a space may come back later: it starts unnamed
         except OSError:
             pass
-        self.refresh_once(full=True)
+        # What ended, or the server that was forgotten, goes from the lists here: the rows and the tabs are right at
+        # once, and the listing that confirms it is the refresh thread's (list_soon). One that was running while
+        # they ended may show them once more, until the next.
+        forgot = prompt.data[1] if prompt.kind == "forget" else ""
+        with self.lock:
+            self.terms = [t for t in self.terms if t.address not in gone and not (forgot and t.machine == forgot)]
+            self.machines = [m for m in self.machines if not (forgot and m.name == forgot)]
+            self.version += 1
+        self.list_soon(full=True)
+        # typed during the wait, for rows that have moved since: dropped. Four letters at once would also count as
+        # dictated words and go to the shown agent, as a prompt (ask_voice); a paste would go there as it is
+        drop_typed(self.s.scr)
         self.notice.clear()
         if problem:
             self.notice.say(problem)
-        self.after_delete(before, index, shown, gone)
+        # what is shown now, not when it was asked: the ends take a while, and a tab picked meanwhile wins
+        self.after_delete(before, index, current_target(self.win), gone)
 
     def after_delete(self, before: Sequence[Item], index: int, shown: str, gone: Sequence[str]) -> None:
         """The cursor goes to the neighbour of the row that went (see neighbour); without one the existing fall-back
-        rule (fallback_group) picks the group. When the current group has gone, the neighbour group becomes the
-        current one; when the shown terminal has gone, the view shows that group's terminal, or nothing."""
+        rule (fallback_group) picks the group. A row that is still there (it could not be ended, or not all of it)
+        keeps the cursor: d again asks for the same row. So does an agent that still runs and whose row moved while
+        it was being ended (agent_row: it stopped working meanwhile and is under "needs you" now). When the current
+        group has gone, the neighbour group becomes the current one; when the shown terminal has gone, the view
+        shows that group's terminal, or nothing."""
         after = self.items()
         spaces, rigs = self.groups()
-        target = neighbour(before, index, after)
+        row = before[index] if 0 <= index < len(before) else None
+        at = None if row is None else after.index(row) if row in after else agent_row(row, after)
+        target = neighbour(before, index, after) if at is None else after[at]
         if target is None:
             key = fallback_group(spaces, rigs)
             target = Item("group", key, "") if key else None
@@ -7164,7 +7575,11 @@ class Sidebar(Engine):
         self.sync()
 
     def new_space(self, text: str) -> None:
-        """The "s" prompt: a folder or a space name on the home machine (see plan_new_space)."""
+        """The "s" prompt: a folder or a space name on the home machine (see plan_new_space). The home server is
+        asked also while no terminal of it is listed (its first space; no answer from it for a while), where the
+        groups go by this Mac (home_machine): the space would start in this Mac's folder of that name. When it then
+        gives no answer, that is said and nothing is started. Typed while it was asked, with nothing started:
+        dropped, as in start_shell."""
         kind, value = classify_space_input(text)
         if kind == "empty":
             return
@@ -7173,43 +7588,61 @@ class Sidebar(Engine):
             return
         with self.lock:
             terms, machines = self.terms, self.machines
-        home = home_machine(terms, first_machine(machines))
+        first = first_machine(machines)
+        home = first if any(m.name == first for m in machines) else home_machine(terms, first)
+        was = current_target(self.win)  # before the look there: a tab picked during it wins too (start_shell)
         self.busy("looking on " + home + "…")
         exists: Optional[bool]
         try:
             home_dir, exists = probe_folder(home, probe_arg(kind, value))
-        except Exception:  # noqa: BLE001 - go on without the answer
+        except Exception as exc:  # noqa: BLE001 - go on without the answer
+            if home != LOCAL and not any(t.machine == home for t in terms):
+                # no terminal there whose folder tells its home folder, and the shell would be asked of the same
+                # server: the reason, with the server's name when hc's words do not hold it
+                error = describe_error(exc)
+                self.notice.say("new space: " + (error if home in error else f"{home}: {error}"), lines=2)
+                drop_typed(self.s.scr)
+                return
             guess = home_dir_from_cwds(t.cwd for t in terms if t.machine == home)
             home_dir, exists = (str(Path.home()) if home == LOCAL else guess), None
         cwd, label, problem = plan_new_space(kind, value, home_dir, exists)
         if problem:
             self.notice.say(problem)
+            drop_typed(self.s.scr)
             return
-        self.start_shell(home, cwd, label, to_cursor=True)
+        self.start_shell(home, cwd, label, to_cursor=True, was=was)
 
     def ask_move(self) -> None:
+        """m: the question for the agent under the cursor, on its row under "agents" or under "needs you". Only an
+        agent in a space can be moved: one on a server has none."""
         item = self.cursor_item()
-        term = next((t for g in self.everything() for t in g.terms if item and t.address == item.address), None)
-        if not item or item.kind != "agent" or term is None:
+        term = self.term_of(item.address) if item and item.kind in ("agent", "needs") else None
+        group = self.row_group(item)
+        if not item or term is None:
             self.notice.say("m: cursor on an agent first")
-        elif not item.group.startswith("space:"):
+        elif group is None or group.kind != "space":
             self.notice.say("m: servers have no spaces")
         else:
             self.prompt = Prompt("move", f"move {term.label} to space:", address=item.address)
 
     def move_agent(self, address: str, text: str) -> None:
-        """The "m" prompt: set the terminal's "space" label; the refresh then shows it in its new space."""
+        """The "m" prompt: set the terminal's "space" label; the next listing then shows it in its new space
+        (list_soon). Keys typed while hc is asked are dropped (confirmed)."""
         name = text.strip()
         if not name:
             return
         if not valid_space_name(name):
             self.notice.say("not a usable space name")
             return
+        self.busy("moving…")
         try:
             run_hc("label", address, "space=" + name)
-            self.refresh_once(also=(address,))
+            self.list_soon(full=True)
+            self.notice.clear()
         except Exception as exc:  # noqa: BLE001
             self.notice.say("move: " + describe_error(exc))
+        finally:
+            drop_typed(self.s.scr)
 
     def ask_role(self, item: Item, back: bool = False) -> None:
         """"Role assignment": the list to pick from (role_entries), and its role as it is now (ask_roles). Without an
@@ -7228,7 +7661,7 @@ class Sidebar(Engine):
         else:
             self.notice.clear()
         every = role_entries(roles, role)
-        drain_keys(self.s.scr)  # typed while the roles were looked for: not to the agent, as a prompt (ask_voice)
+        drop_typed(self.s.scr)  # typed while the roles were looked for: not to the agent, as a prompt (ask_voice)
         self.menu = Menu(item, "role of " + term.shown, every, every=every, back=back, role=role)
 
     def pick_role(self, what: str, menu: Menu) -> None:
@@ -7245,14 +7678,21 @@ class Sidebar(Engine):
 
     def set_role(self, address: str, role: str) -> str:
         """Set the terminal's label "role" ("" removes it). Nothing is typed into the terminal: Claude Code gets it
-        from role.sh, with its next prompt. The error when it could not be saved, else ""."""
+        from role.sh, with its next prompt. The error when it could not be saved, else "". Keys typed while hc is
+        asked are dropped (confirmed): after a failure they would also go into the question that opens again."""
         role = role.strip()
+        self.busy("saving the role…")
         try:
             run_hc("label", address, "role=" + role)
-            self.refresh_once(also=(address,))
         except Exception as exc:  # noqa: BLE001
             self.notice.say("role: " + describe_error(exc))
             return describe_error(exc)
+        finally:
+            drop_typed(self.s.scr)
+        with self.lock:  # known here at once (its menu, its tab, the team window); the listing asks for it again
+            self.infos = {**self.infos, address: replace(self.infos.get(address, Info()), role=printable(role))}
+            self.version += 1
+        self.list_soon(full=True)
         if not self.role_hook:
             self.notice.say("saved, but Claude Code there does not run role.sh yet (README: Role assignment)",
                             lines=NOTICE_LINES)
@@ -7366,6 +7806,8 @@ class Sidebar(Engine):
                     self.prompt = replace(prompt, title=f"not saved: {error}. Enter tries again:")
         elif prompt.kind == "rig_target":
             self.rig_target_given(prompt.text)
+            if self.prompt is not None:  # its second question: from a right-click menu too, when this one was
+                self.prompt.by_mouse = prompt.by_mouse
         elif prompt.kind == "rig_name":
             self.add_rig(prompt.data[0], prompt.text)
         elif prompt.kind == "forget":
@@ -7599,7 +8041,7 @@ class Sidebar(Engine):
         # It opens on the voice in use: enter right after it opened took the voice away, for a role in every window
         # (review, 26 Dec). room: the whole list, so the first cut keeps that entry (Menu.fit).
         now = next((i for i, e in enumerate(every) if e.key == "now"), 0)
-        drain_keys(self.s.scr)  # typed while it was asked for: four letters at once would go to the agent, as a prompt
+        drop_typed(self.s.scr)  # typed while it was asked for: four letters at once would go to the agent, as a prompt
         self.menu = Menu(item, title, every, now, every=every, back=back, room=len(every), role=look.role)
 
     def pick_voice(self, what: str, menu: Menu) -> None:
@@ -7618,7 +8060,7 @@ class Sidebar(Engine):
                 try:
                     run_hc("label", address, SPEAKER_LABEL + "=" + voice, timeout=5.0)
                 finally:
-                    drain_keys(self.s.scr)
+                    drop_typed(self.s.scr)
         except Exception as exc:  # noqa: BLE001
             self.notice.say("voice: " + describe_error(exc))
             return
@@ -7717,8 +8159,12 @@ class Sidebar(Engine):
         """q, or c in the strip: the sidebar goes. "hidden" is written first, so this window's tab bar takes over the
         engine at once (tab_engine_wanted) and the next start begins hidden; then the keyboard goes to the view,
         sidebar.pid goes, and False ends the program: tmux closes its pane, and the tab bar and the view take its
-        columns. tabs.json stays: the tab bar draws it until its own engine writes the next one."""
-        write_sidebar_state("hidden", self.state)
+        columns. tabs.json stays: the tab bar draws it until its own engine writes the next one. When "hidden" cannot
+        be written (a full disk) the sidebar goes all the same: the tab bar's engine starts ENGINE_GRACE later."""
+        try:
+            write_sidebar_state("hidden", self.state)
+        except OSError:
+            log_error("sidebar", self.win)
         focus_view(self.win)
         remove_own_pid(self.win)
         return False
@@ -7925,9 +8371,11 @@ class Sidebar(Engine):
 
     def draw_menu(self, height: int, width: int, items: Sequence[Item]) -> None:
         """The open menu, over everything else, next to its row (menu_box). A menu whose row has gone (ended, deleted
-        in another window) closes; a list to pick from only with its terminal, not with its "needs you" row. A usage
-        line's menu goes above the first of them, so it covers none; it closes once its subscription's line is not
-        drawn (hidden, a failed check, a short pane, its file gone)."""
+        in another window, an agent that came to need you) closes; a list to pick from only with its terminal, not
+        with its "needs you" row. A usage line's menu goes above the first of them, so it covers none; it closes
+        once its subscription's line is not drawn (hidden, a failed check, a short pane, its file gone). A menu that
+        a right click opened, and the list it led to, then give the keyboard back to the view: the right click took
+        it from the terminal, and keys typed on would act on the sidebar."""
         self.menu_at = None
         menu = self.menu
         if menu is None:
@@ -7935,12 +8383,14 @@ class Sidebar(Engine):
         if menu.item.kind == USAGE_KIND:
             if menu.item.address not in self.usage_names:
                 self.menu = None
+                if menu.by_mouse:
+                    focus_view(self.win)
                 return
             row_y = room = self.usage_ys[0]
         elif menu.item not in items and not (menu.every and self.term_of(menu.item.address)):
             self.menu = None
-            if menu.back:
-                focus_view(self.win)  # letters typed on in the list would act on the sidebar
+            if menu.back or menu.by_mouse:
+                focus_view(self.win)  # letters typed on would act on the sidebar
             return
         else:
             row_y = menu.row = next((y for y, item in self.rows.items() if item == menu.item), menu.row)
@@ -8404,11 +8854,23 @@ class Sidebar(Engine):
         self.draw()
         self.cursor, self.cursor_pos = None, 0
 
+    def keep_pid(self) -> None:
+        """This program's pid to sidebar.pid, once: the tab bar's engine stops on it (watch_sidebar). A write that
+        failed (a full disk) is tried again at every round: without the file the tab bar would run an engine of its
+        own and draw "›" beside this sidebar."""
+        if self.pid_kept:
+            return
+        try:
+            write_atomic(self.win / "sidebar.pid", f"{os.getpid()}\n")
+            self.pid_kept = True
+        except OSError as exc:
+            unsaved(self.notice, exc, "sidebar", self.win, keep=True)
+
     def run(self) -> None:
         setup_curses(self.s.scr, right=True, motion=True)
         report_drags(self.s.scr, True)  # the separator follows the pointer while it is dragged
         bracketed_paste(True)  # a paste (a dropped file) is told from typing, and goes on to the view
-        write_atomic(self.win / "sidebar.pid", f"{os.getpid()}\n")  # first: the tab bar's engine stops on it
+        self.keep_pid()  # first: the tab bar's engine stops on it
         if self.back_until:
             timer = threading.Timer(BACK_QUIET, self.give_back)
             timer.daemon = True
@@ -8418,22 +8880,37 @@ class Sidebar(Engine):
         question = QuestionSign("side", self.win)
         try:
             self.first_draw()
-            self.begin(autoopen_enabled())
+            # A state file that cannot be written (unsaved) ends neither the start nor a round nor a key: the pane
+            # would close, and on a full disk "›" could not bring it back.
+            try:
+                self.begin(autoopen_enabled())
+            except OSError as exc:
+                unsaved(self.notice, exc, "sidebar", self.win)
             while True:
                 seen, last_round = pick_stamp(self.win), time.monotonic()  # before: a pick meanwhile is not missed
-                self.check_next()
-                self.sync()
+                self.keep_pid()
+                try:
+                    self.check_next()
+                    self.sync()
+                except OSError as exc:
+                    unsaved(self.notice, exc, "sidebar", self.win, keep=True)
                 self.draw()
                 self.pane_title.send(self.title)  # after the refresh: curses has written all it holds
                 self.refit()
                 self.watch_menu()
-                self.watch_team()
+                try:
+                    self.watch_team()
+                except OSError as exc:
+                    unsaved(self.notice, exc, "sidebar", self.win, keep=True)
                 question.show(self.prompt is not None)
                 key = wait_key(self.s.scr, self.win, seen, last_round, self.team)
                 if key is None:
                     return
-                if key != -1 and not self.on_key(key):
-                    return
+                try:
+                    if key != -1 and not self.on_key(key):
+                        return
+                except OSError as exc:
+                    unsaved(self.notice, exc, "sidebar", self.win)
         finally:
             report_drags(self.s.scr, False)
             bracketed_paste(False)
@@ -8495,6 +8972,7 @@ class TabBar:
         self.typed = Typed()  # for Option+Space (option_space)
         self.mouse_quiet = 0.0  # presses until then are a double click's second, dropped while a question opens
         self.asked_again = float("-inf")  # when Close last asked again (CLOSE_AGAIN); not 0: see last_plus
+        self.asked_at = float("-inf")  # when Close asked from a menu opened by a key (DELETE_HOLD); -inf: by a click
         self.hints_until = 0.0  # until then the key hints and the hc id show (show_hints: a click on the bar)
         self.last_shown = ""  # the terminal shown at the last round (note_shown)
         self.tab_drag: Optional[TabDrag] = None  # a tab held with the left button (press_tab)
@@ -8502,6 +8980,7 @@ class TabBar:
         self.drawn: Optional[List[dict]] = None  # the tabs in the order last drawn (a drag or a drop shows its own)
         self.right_want: Optional[str] = None  # the right pane's shell at the last sync_right ("": none; None: not yet)
         self.right_look = 0.0  # when sync_right asks tmux again with nothing changed
+        self.right_unshown = False  # the right pane's shell could not be shown (a full disk): the next look does
         self.right_focus = ""  # a shell just started on the right: its pane takes the keyboard when it comes
         self.right_since = 0.0  # when right_focus was set (it is given up after RIGHT_WAIT)
         self.right_width = 0  # the right pane's width when it last closed (a drag is kept), 0: RIGHT_SHARE
@@ -8593,7 +9072,7 @@ class TabBar:
             hint = TAB_ASK.get(p.kind, "")
             if p.kind == "close":
                 rows = max(1, hint_row - y) if hint_row > y else 1
-                lines = wrap_words(p.title, room)
+                lines = wrap_words(p.title, room, True)
                 self.close_cut = len(lines) > rows or (hint_row <= y and len(lines) > 0 and
                                                        text_width(f"{hint} · {p.title}") > room)
                 if self.close_cut:
@@ -8754,12 +9233,15 @@ class TabBar:
             self.prompt = Prompt("move", f"move {label} to space:", address=menu.address)
         elif entry.action == "close":
             self.prompt = close_question(tab)
+            # from a menu opened by a key the d may be a letter of a word typed here: its y is not taken
+            self.asked_at = time.monotonic() if menu.selected >= 0 else float("-inf")
         else:
             return
         focus_pane("tabs", self.win)
 
     def handle_prompt(self, key: int, snap: Optional[dict], shown: str) -> None:
-        """Keys while a tab's question is open. Close: CLOSE_YES closes, any other key or a press cancels. Rename and
+        """Keys while a tab's question is open. Close: CLOSE_YES closes, any other key or a press cancels; asked from
+        a menu opened by a key, CLOSE_YES does nothing for DELETE_HOLD (a y typed with the d, in a word). Rename and
         move: typed text (plain ASCII), backspace, ctrl+U clears, enter does it, esc or a press cancels."""
         prompt = self.prompt
         if prompt is None:
@@ -8776,8 +9258,9 @@ class TabBar:
                 self.notice.say("that terminal has ended")
                 self.close_menu()
                 return
-            if yes_waits(self.close_cut, self.asked_again, time.monotonic()):
-                return  # the list is not all on screen, or it changed a moment ago: y does nothing yet
+            now = time.monotonic()
+            if yes_waits(self.close_cut, self.asked_again, now) or yes_waits(False, self.asked_at, now, DELETE_HOLD):
+                return  # the list is not all on screen, it changed a moment ago, or a key just asked: nothing yet
             again = changed_question(prompt, close_question(tab))
             if again is not None:  # what ends changed since the question: ask again
                 self.prompt = again
@@ -8791,7 +9274,7 @@ class TabBar:
             if prompt.kind == "rename" and snap is not None:
                 self.rename_tab(prompt, snap)
             elif prompt.kind == "move":
-                self.move_tab(prompt)
+                self.move_tab(prompt, snap)
             focus_view(self.win)
         elif key in (27, curses.KEY_MOUSE):
             self.close_menu()
@@ -8815,7 +9298,15 @@ class TabBar:
         except OSError as exc:
             self.notice.say("rename: " + describe_error(exc))
 
-    def move_tab(self, prompt: Prompt) -> None:
+    def busy(self, text: str, snap: Optional[dict]) -> None:
+        """Say what the bar waits for, drawn now: the call to hc that follows runs in the loop, which draws nothing
+        and reads no key until hc answers (seconds for a server far away, up to its time limit for one that does not
+        answer). After the call: drop_typed, so what was pressed, typed or pasted meanwhile does not act all at
+        once."""
+        self.notice.say(text, bad=False)
+        self.draw(snap, current_target(self.win))
+
+    def move_tab(self, prompt: Prompt, snap: Optional[dict]) -> None:
         """The terminal's label "space" (as the sidebar's m); the engine reads labels again at once."""
         name = prompt.text.strip()
         if not name:
@@ -8823,39 +9314,49 @@ class TabBar:
         if not valid_space_name(name):
             self.notice.say("not a usable space name")
             return
+        self.busy("moving…", snap)
         try:
             run_hc("label", prompt.address, "space=" + name)
         except Exception as exc:  # noqa: BLE001
             self.notice.say("move: " + describe_error(exc))
             return
+        finally:
+            drop_typed(self.s.scr)
+        self.notice.clear()
         poke_engine(self.win, full=True)
 
     def close_tabs(self, prompt: Prompt, snap: dict) -> None:
-        """End the tab's terminal and those that end with it (end_terminal, as the sidebar's End terminal), drop
+        """End the tab's terminal and those that end with it (end_all, as the sidebar's End terminal), drop
         their display names, then show the next tab when the shown one closed (the one shown after the ends: a
-        pick meanwhile wins)."""
+        pick meanwhile wins). One that could not be ended still runs: it keeps its name, and the view when it is
+        shown. On a full disk it goes to its end all the same: what could not be ended is said, else that the next
+        tab could not be saved, and the view gets the keyboard (the terminal it showed has ended; left in the bar,
+        what is typed for a terminal would be the bar's keys)."""
         addresses = prompt.data
         self.notice.say(f"closing {len(addresses)} terminal{'s' if len(addresses) != 1 else ''}…", bad=False)
         self.draw(snap, current_target(self.win))
-        failed: List[str] = []
-        for address in addresses:
-            try:
-                end_terminal(address)
-            except Exception as exc:  # noqa: BLE001 - the others still end
-                failed.append(f"{address}: {describe_error(exc)}")
+        gone, failed = end_all(addresses)
+        drop_typed(self.s.scr)  # pressed, typed or pasted while they ended: not the bar's keys now
         try:
-            change_names({"term:" + a: "" for a in addresses}, self.state)
+            if gone:
+                change_names({"term:" + a: "" for a in gone}, self.state)
         except OSError:
             pass
-        poke_engine(self.win)
+        try:
+            poke_engine(self.win)
+        except OSError:
+            pass  # a full disk: the engine lists what ended at its next round
         order = [str(t.get("address", "")) for t in snap["tabs"]]
         shown = current_target(self.win)
-        after = tab_after_close(order, addresses, shown)
-        if after != shown:
-            show(after, self.win, tab_title(snap, after) if after else NO_TITLE)
+        after = tab_after_close(order, gone, shown)
         self.notice.clear()
         if failed:
             self.notice.say(f"close: {len(failed)} of {len(addresses)} failed, " + failed[0])
+        if after != shown:
+            try:
+                show(after, self.win, tab_title(snap, after) if after else NO_TITLE)
+            except OSError as exc:
+                unsaved(self.notice, exc, "tabs", self.win, keep=True)  # said, unless a failed end is
         focus_view(self.win)
 
     def check_ask(self, snap: Optional[dict], shown: str) -> None:
@@ -8893,7 +9394,7 @@ class TabBar:
             return TAB_ROWS
         room = max(1, self.s.size()[1] - 3 - (1 if self.alone else 0))
         tab_rows = self.layout.rows if self.layout is not None else 1
-        return max(TAB_ROWS, min(CLOSE_ROWS, tab_rows + len(wrap_words(p.title, room)) + 1))
+        return max(TAB_ROWS, min(CLOSE_ROWS, tab_rows + len(wrap_words(p.title, room, True)) + 1))
 
     def step(self, snap: dict, shown: str, delta: int) -> None:
         """Previous / next tab. At either end nothing happens: showing the shown tab again would only make the view
@@ -8911,14 +9412,17 @@ class TabBar:
 
     def open_right(self, snap: dict, address: str, tab: Mapping[str, object]) -> None:
         """"Split right": a shell beside the terminal at `address` (new_right_shell), shown in the right
-        pane once the engine lists it (sync_right), with the keyboard. The tab is shown first when it is not."""
+        pane once the engine lists it (sync_right), with the keyboard. The tab is shown first when it is not:
+        before hc is asked for anything (the folder, then the shell), so a terminal picked in the sidebar while hc
+        answers stays shown."""
         if right_of(snap, address) or (self.right_focus and time.monotonic() - self.right_since < RIGHT_WAIT):
             self.notice.say("a right pane is there or starting", bad=False)  # a second pick before it is listed
             focus_view(self.win)
             return
-        folder, start = self.folder_now(tab), str(tab.get("start") or "")
         if address != current_target(self.win):
             show(address, self.win, tab_title(snap, address))
+        self.busy("starting a shell…", snap)
+        folder, start = self.folder_now(tab), str(tab.get("start") or "")
         try:
             try:
                 child = new_right_shell(address, folder, self.win)
@@ -8930,6 +9434,9 @@ class TabBar:
             self.notice.say("new: " + describe_error(exc))
             focus_view(self.win)
             return
+        finally:
+            drop_typed(self.s.scr)
+        self.notice.clear()
         self.right_focus, self.right_since = child, time.monotonic()
         self.right_look = 0.0
         focus_view(self.win)
@@ -8989,7 +9496,9 @@ class TabBar:
         """The right pane follows the shown tab: its shell (right_of) shown there, the pane made when missing, and
         closed when the shown tab has none. tmux is asked only when that changed, else every RIGHT_LOOK seconds (a
         pane closed meanwhile comes back). Nothing while the snapshot is missing (loading: it would close the pane)
-        or the view is zoomed (a new or closed pane would end the zoom)."""
+        or the view is zoomed (a new or closed pane would end the zoom). A shell that could not be shown (a full
+        disk) is shown at the next look, also when its target was written: the counter the pane's view waits for
+        may be what failed, and nobody picks a second time here (show)."""
         if snap is None or not tmux_enabled():
             return
         want = right_of(snap, shown)
@@ -9013,12 +9522,16 @@ class TabBar:
                 tmux("kill-pane", "-t", pane)
             return
         folder = self.win / RIGHT_DIR
-        if not pane or current_target(folder) != want:
+        if not pane or current_target(folder) != want or self.right_unshown:
             try:
                 folder.mkdir(exist_ok=True)
             except OSError:
                 return
+            self.right_unshown = True
             show(want, folder, tab_title(snap, want))
+            self.right_unshown = False
+            if pane:  # the pane stays and shows another shell
+                leave_copy_mode(self.win, pane)
         if not pane or not head:
             env = hcgui_env(os.environ)
             if not pane:
@@ -9043,16 +9556,30 @@ class TabBar:
             pass
 
     def plus(self, snap: dict) -> None:
-        """A new shell in the current group (the same helper as the sidebar's n), then show it."""
+        """A new shell in the current group (the same helper as the sidebar's n), then show it, unless another
+        terminal was picked while hc started it (in the sidebar, another program): that pick wins, as what is typed
+        now is meant for it. hc may take longer than a double click: what was pressed, typed and pasted in this bar
+        while it ran is dropped, and a second press that comes after its answer counts from then (last_plus;
+        mouse_quiet for the one after "New terminal" in a tab's menu)."""
         if time.monotonic() - self.last_plus < 0.5:  # one shell per click, also on a double click
             return
         self.last_plus = time.monotonic()
         space = str(snap.get("name") or "") if snap.get("kind") == "space" else ""
+        was = current_target(self.win)
+        self.busy("starting a shell…", snap)
         try:
             address = new_shell(str(snap.get("machine") or LOCAL), str(snap.get("cwd") or ""), self.win, space)
         except Exception as exc:  # noqa: BLE001
             self.notice.say("new: " + describe_error(exc))
             return
+        finally:
+            drop_typed(self.s.scr)
+            self.last_plus = time.monotonic()
+            self.mouse_quiet = self.last_plus + MOUSE_QUIET
+        if current_target(self.win) != was:
+            self.notice.say(f"started {address}, not shown", bad=False)
+            return
+        self.notice.clear()
         # not a tab yet: its id and the group's server (the engine writes the full title once it is listed)
         show(address, self.win, window_title(address.rsplit("/", 1)[-1], str(snap.get("server") or "")))
 
@@ -9176,19 +9703,24 @@ class TabBar:
             self.tab_drag = TabDrag(str(snap.get("group") or ""), address, order, list(order), time.monotonic())
 
     def follow_tab(self, x: int, y: int) -> None:
-        """The pointer moved with the tab held: over another tab, the held one takes that tab's place; over "+", the
-        last place."""
+        """The pointer moved with the tab held: over another tab, the held one goes beside it, before it while the
+        pointer is on its left half, after it from its middle on; over "+", the last place. By the half: a narrow
+        tab that simply took a wide one's place would still have the pointer over the wide one, and each further
+        move would change their places again, back and forth, until the pointer is past the wide one."""
         drag = self.tab_drag
         if drag is None:
             return
         drag.seen = time.monotonic()
-        hit = hit_test(self.layout, x, y) if self.layout else None
+        segs = self.layout.segs if self.layout else []
+        seg = next((s for s in segs if s.kind in ("tab", "plus") and s.y == y and s.x <= x < s.end), None)
         tabs = self.drawn or []
-        if hit and hit[0] == "tab" and hit[1] < len(tabs):
-            target = str(tabs[hit[1]].get("address", ""))
-            if target != drag.address and target in drag.order:
-                drag.order = moved(drag.order, drag.address, drag.order.index(target))
-        elif hit and hit[0] == "plus":
+        if seg is not None and seg.kind == "tab" and seg.index < len(tabs):
+            target = str(tabs[seg.index].get("address", ""))
+            if target != drag.address and target in drag.order and drag.address in drag.order:
+                at, held = drag.order.index(target), drag.order.index(drag.address)
+                after = 2 * x >= seg.x + seg.end
+                drag.order = moved(drag.order, drag.address, at - (at > held) + after)
+        elif seg is not None:
             drag.order = moved(drag.order, drag.address, len(drag.order))
 
     def drop_tab(self) -> None:
@@ -9294,10 +9826,10 @@ class TabBar:
         self.rows_aimed = goal
 
     def on_key(self, key: int, snap: Optional[dict], shown: str) -> None:
-        """What the loop got from getch (not -1). A size change is no key: the next round's refit looks at it. A
-        paste (a dropped file) goes into the open question, else on to the view."""
+        """What the loop got from getch (not -1). A size change is no key: it keeps the notice (the bar's own way
+        back to its rows after Close's question is one, and what the answer said must stay), and the next round's
+        refit looks at it. A paste (a dropped file) goes into the open question, else on to the view."""
         if key == curses.KEY_RESIZE:
-            self.notice.clear()
             return
         plain = option_space(self.s.scr, key, self.typed, self.win)
         if plain is None:
@@ -9364,12 +9896,15 @@ class TabBar:
                 seen = pick_stamp(self.win)  # before reading: a pick meanwhile is not missed
                 while self.voice.notices:
                     self.notice.say(*self.voice.notices.popleft())
-                self.watch_sidebar(now)
-                self.check_opening(now)
                 snap = read_snapshot(self.win)
                 shown = current_target(self.win)
-                self.check_ask(snap, shown)
-                self.sync_right(snap, shown, now)
+                try:  # a state file that cannot be written (unsaved) ends neither a round nor a key, as in the sidebar
+                    self.watch_sidebar(now)
+                    self.check_opening(now)
+                    self.check_ask(snap, shown)
+                    self.sync_right(snap, shown, now)
+                except OSError as exc:
+                    unsaved(self.notice, exc, "tabs", self.win, keep=True)
                 self.watch_files()
                 self.note_shown(shown, now)
                 self.draw(snap, shown)
@@ -9381,7 +9916,10 @@ class TabBar:
                 if key is None:
                     return
                 if key != -1:
-                    self.on_key(key, snap, shown)
+                    try:
+                        self.on_key(key, snap, shown)
+                    except OSError as exc:
+                        unsaved(self.notice, exc, "tabs", self.win)
         finally:
             report_drags(self.s.scr, False)
             bracketed_paste(False)
@@ -9471,6 +10009,10 @@ IMAGE_SUFFIXES = frozenset((".png", ".jpg", ".jpeg", ".heic", ".heif", ".tif", "
 # The characters Ghostty puts a backslash before in a dropped path (Ghostty.Shell.escape, macOS); a landed path is
 # pasted the same way, so the program there reads it as it reads a drop.
 SHELL_SPECIALS = frozenset("\\ ()[]{}<>\"'`!#$&;|*?\t")
+# Those of them that make a shell run or write something when a path is pasted into it as it is: $( ) and backticks,
+# ; & | (another command follows), < > (a file written over; <( ) in zsh and bash), ( ) (zsh: x(e:command:)) and !
+# (an earlier command line). The others (a space, brackets, quotes) only make the path name something else.
+SHELL_RUNS = frozenset("`$;&|<>()!")
 RELAY_CHUNK = 65536  # bytes per read, either way
 RELAY_QUEUE = 1 << 20  # typed bytes waiting for the inner terminal (or for a drop) beyond which stdin is not read
 ASK_NOTICE = "notice "  # a line of the request file "ask": the tab bar shows the rest of the line as a notice
@@ -9593,7 +10135,11 @@ def refused_why(path: str, home: str) -> str:
     hidden folder (~/.ssh, ~/.aws, ~/.gnupg, ~/.config, "..": the parts as written, no link followed), or a file in
     the account's Library folder (`home`/Library: Keychains, Cookies, Mail, Messages, the data of apps), except in
     LIBRARY_OPEN. Names are compared as the file system compares them (name_key), and "//" counts as "/", so a
-    path spelled otherwise ("/users/ME//library/...") is caught too."""
+    path spelled otherwise ("/users/ME//library/...") is caught too. So is the same folder under another path:
+    macOS has it also below /System/Volumes/Data and below the startup disk's name in /Volumes, and a link may lead
+    to it. For that, each folder above the file is compared with the Library folder itself (the same device and
+    file number), not by name. A link to a folder inside it is not looked into, as before: a Desktop kept in iCloud
+    Drive is sent."""
     parts = [p for p in path.split("/") if p]
     if parts and parts[-1].startswith("."):
         return "a hidden file"
@@ -9604,6 +10150,17 @@ def refused_why(path: str, home: str) -> str:
     inside = len(keys) > len(library) and keys[:len(library)] == library
     if inside and not (len(keys) > len(library) + 1 and keys[len(library)] in LIBRARY_OPEN):
         return "in the Library folder"
+    try:
+        real = os.stat(os.path.join(home, "Library"))
+    except (OSError, ValueError):  # no such folder: nothing can be the same
+        return ""
+    for i in range(1, len(parts)):
+        try:
+            same = os.path.samestat(os.stat("/" + "/".join(parts[:i])), real)
+        except (OSError, ValueError):  # a folder that is not there, or cannot be looked at: nothing below it either
+            break
+        if same and not (len(parts) > i + 1 and keys[i] in LIBRARY_OPEN):
+            return "in the Library folder"
     return ""
 
 
@@ -9830,12 +10387,15 @@ class Drop:
 class ViewRelay:
     """The view pane's program, around view.sh (relay_view starts both). Every byte goes on unchanged both ways:
     what view.sh and its `hc attach` write goes to the pane as it is read, what is typed goes to view.sh's terminal
-    at once. Only a bracketed paste is looked at, when its end marker comes (PasteParser): a drop for a terminal of
+    at once (what that terminal has not taken when another one is picked is thrown away: drop_stale). Only a
+    bracketed paste is looked at, when its end marker comes (PasteParser): a drop for a terminal of
     another machine (drop_files; never a hidden file or one in ~/Library: drop_refusal) is sent there in a thread
     (send_drop) while output keeps flowing; keys typed meanwhile wait and follow the new paste, in order, and after
     DROP_TELL the tab bar says the drop is being sent. When a file cannot be sent, or after DROP_TIMEOUT, the paste
     goes on as it came, and the tab bar says why (ask_notice). The paste goes only into the terminal it was dropped
-    on: when another one is shown by then (a pick meanwhile), nothing is pasted, and the tab bar says so.
+    on: when another one is shown by then (a pick meanwhile), nothing is pasted, and the tab bar says so. The keys
+    that wait are kept by the terminal shown when they were typed (held) and go only into that one: those of the
+    terminal shown when the drop ends follow it, the others are thrown away.
 
     Option+Space comes as OPTION_SPACE (hcgui.tmux.conf) and is taken out (option_space).
 
@@ -9853,7 +10413,10 @@ class ViewRelay:
         self.parser = PasteParser()
         self.typed = Typed()
         self.to_child = bytearray()  # typed bytes view.sh's terminal has not taken yet
-        self.held = bytearray()  # typed while a drop is being sent: they follow it, in order
+        self.stuck_gen: Optional[str] = None  # while that terminal takes no more of them: the pick counter then
+        # typed while a drop is being sent, by the terminal shown then: those of the one shown when it ends follow
+        # it, in order (end_drop)
+        self.held: Dict[str, bytearray] = {}
         self.drop: Optional[Drop] = None  # the drop being sent
         self.drops = 0  # drops started: their numbers
         self.lock = threading.Lock()  # `finished` and `closed`, shared with the sending threads
@@ -9929,6 +10492,12 @@ class ViewRelay:
         """A drop is being sent: what is typed waits (held)."""
         return self.drop is not None
 
+    @property
+    def queued(self) -> int:
+        """The typed bytes that wait here: for view.sh's terminal to take them, or for the drop being sent, whichever
+        terminal they were typed for."""
+        return len(self.to_child) + sum(len(keys) for keys in self.held.values())
+
     def on_stop(self, signum: int, frame: object) -> None:
         self.stopping = signum
 
@@ -9954,7 +10523,7 @@ class ViewRelay:
             self.on_time(now)
             when = self.next_time()
             reads = [self.master, self.wake_r, self.done_r]
-            if len(self.to_child) + len(self.held) < RELAY_QUEUE:
+            if self.queued < RELAY_QUEUE:
                 reads.append(self.fd_in)
             try:
                 ready, writable, _ = select.select(reads, [self.master] if self.to_child else [], [],
@@ -9990,6 +10559,7 @@ class ViewRelay:
         if self.drop is None:
             late = self.parser.due(now)
             if late:
+                self.drop_stale()
                 self.to_child += late
                 self.flush_child()
 
@@ -10050,8 +10620,8 @@ class ViewRelay:
         return True
 
     def from_outer(self) -> bool:
-        """What was typed, on to view.sh's terminal (or held while a drop is sent). False when the pane has gone
-        (end of file, or an error: a closed pane reads so)."""
+        """What was typed, on to view.sh's terminal (or held while a drop is sent, with what was typed before for
+        the terminal shown now). False when the pane has gone (end of file, or an error: a closed pane reads so)."""
         try:
             data = os.read(self.fd_in, RELAY_CHUNK)
         except BlockingIOError:
@@ -10062,7 +10632,7 @@ class ViewRelay:
             return False
         data = self.option_space(data)
         if self.busy:
-            self.held += data
+            self.held.setdefault(current_target(self.win), bytearray()).extend(data)
         elif data:
             self.take(self.parser.feed(data, time.monotonic()))
             self.flush_child()
@@ -10084,22 +10654,25 @@ class ViewRelay:
             out.append(part)
         return b"".join(out)
 
-    def take(self, events: Sequence[Tuple[str, bytes]]) -> None:
+    def take(self, events: Sequence[Tuple[str, bytes]], shown: Optional[str] = None) -> None:
         """Events of the parser: plain bytes go on; a paste goes on as it came, unless it is a drop to send. Then
-        everything after it waits until it was sent."""
+        everything after it waits until it was sent. `shown`: the shown terminal, when the caller has read it."""
+        self.drop_stale()
         for i, event in enumerate(events):
             kind, payload = event
-            if kind == "paste" and self.start_drop(payload):
-                self.held = bytearray(b"".join(raw_event(e) for e in events[i + 1:]) + self.parser.take())
+            if kind == "paste" and self.start_drop(payload, events[i + 1:], shown):
                 return
             self.to_child += raw_event(event)
 
-    def start_drop(self, body: bytes) -> bool:
-        """A paste ended: is it a drop to send (drop_files, with the shown terminal read now)? Then a thread sends
-        it, and True. A drop naming a file that is never sent (drop_refusal) goes on as it came, with a notice."""
+    def start_drop(self, body: bytes, behind: Sequence[Tuple[str, bytes]] = (),
+                   shown: Optional[str] = None) -> bool:
+        """A paste ended: is it a drop to send (drop_files, with the shown terminal: `shown` when the caller has
+        read it, "" meaning none; None: read now)? Then a thread sends it, and True; `behind`, the events read with
+        it that follow it, and what the parser still holds wait as typed for that terminal. A drop naming a file
+        that is never sent (drop_refusal) goes on as it came, with a notice."""
         try:
             text = body.decode("utf-8", "surrogateescape")
-            target = current_target(self.win)
+            target = current_target(self.win) if shown is None else shown
             files = drop_files(text, target)
             refusal = drop_refusal(files) if files else ""
         except Exception:  # noqa: BLE001 - never a lost paste: it goes on as it came
@@ -10123,6 +10696,7 @@ class ViewRelay:
         except RuntimeError:  # no thread to be had: the paste goes on as it came
             return False
         self.drop = drop
+        self.held = {target: bytearray(b"".join(raw_event(e) for e in behind) + self.parser.take())}
         return True
 
     def send(self, drop: Drop) -> None:
@@ -10159,12 +10733,17 @@ class ViewRelay:
         """The drop being sent ends: the new paste (`paste`), or the original one (None, the notice `why`), goes on,
         then what was typed meanwhile (it may hold another drop). Only into the terminal it was dropped on: when
         another one is shown now (a pick meanwhile, on this machine or another), nothing is pasted and the notice
-        says so (before the relay, a paste reached the terminal shown when it was dropped). A drop the tab bar said
-        was being sent says when it was sent."""
+        says so (before the relay, a paste reached the terminal shown when it was dropped). Of what was typed
+        meanwhile only the keys typed while the terminal shown now was shown go on; the others are thrown away,
+        enter and all. Away and back keeps them, whatever came for the other terminal meanwhile: tmux itself writes
+        there (a focus report, when the keyboard reaches the view with a pick). The shown terminal is read once,
+        for the paste, the keys and a second drop among them: a pick between two looks would send one terminal's
+        keys behind the other's paste. A drop the tab bar said was being sent says when it was sent."""
         drop, self.drop = self.drop, None
         if drop is None:
             return
-        if current_target(self.win) != drop.target:
+        shown = current_target(self.win)
+        if shown != drop.target:
             out = b""
             why = (why + "; " if why else "drop: ") + "not pasted: another terminal is shown now"
         else:
@@ -10173,25 +10752,41 @@ class ViewRelay:
             self.tell(why)
         elif drop.told:
             self.tell(f"drop: {drop.what} sent to {machine_of(drop.target)}", bad=False)
+        self.drop_stale()
         self.to_child += out
-        typed, self.held = bytes(self.held), bytearray()
+        typed, self.held = bytes(self.held.get(shown, b"")), {}
         if typed:
-            self.take(self.parser.feed(typed, now))
+            self.take(self.parser.feed(typed, now), shown)
         self.flush_child()
 
     def flush_child(self) -> None:
-        """As much of the typed bytes as view.sh's terminal takes now; the rest when select says it can take more."""
+        """As much of the typed bytes as view.sh's terminal takes now; the rest when select says it can take more,
+        unless another terminal was picked by then (drop_stale)."""
+        self.drop_stale()
         while self.to_child:
             try:
                 n = os.write(self.master, self.to_child)
             except BlockingIOError:
+                if self.stuck_gen is None:
+                    self.stuck_gen = read_text(self.win / "gen")
                 return
             except OSError:  # that terminal has closed: from_child sees it
                 self.to_child.clear()
-                return
+                break
             if n <= 0:
                 return
             del self.to_child[:n]
+        self.stuck_gen = None
+
+    def drop_stale(self) -> None:
+        """Typed bytes wait here when view.sh's terminal takes no more: nothing is attached, or the attach does not
+        read (a paste of some KB then). They were typed for the terminal shown then: once another one is picked
+        they are thrown away, as view.sh throws away what the kernel holds of them (flush_input), and never typed
+        into the next terminal. In time, as view.sh makes room only after the pick counter moved. Called before
+        more is added, so keys typed after the pick are kept. The counter is read only while bytes wait."""
+        if self.stuck_gen is not None and read_text(self.win / "gen") != self.stuck_gen:
+            self.to_child.clear()
+            self.stuck_gen = None
 
     def child_ended(self, block: bool) -> Optional[int]:
         """view.sh's exit code once it has ended (what it wrote last still goes to the pane); None while it runs."""
@@ -10281,7 +10876,8 @@ class RightHead:
     the tab bar writes) and HEAD_CLOSE at the right. HEAD_CLOSE, a right press here or a right click in the shell
     (hcgui.tmux.conf writes HEAD_ASK_LINE to the file "ask" of the right pane's folder): Close's question, here, in
     the header made as high as the question needs. CLOSE_YES ends the shell and those that end with it (after
-    DELETE_HOLD, as the sidebar's End terminal); any other key or press cancels and gives the shell the keyboard.
+    DELETE_HOLD, as the sidebar's End terminal; not while the question is cut, which its last rows then say:
+    HEAD_CUT); any other key or press cancels and gives the shell the keyboard.
     Without a question a press gives the shell the keyboard, and a key typed here goes on to it."""
 
     def __init__(self, scr: "curses.window", folder: Path, win: Path) -> None:
@@ -10292,12 +10888,13 @@ class RightHead:
         self.prompt: Optional[Prompt] = None
         self.asked_at = 0.0
         self.cut = False  # the question did not fit: y waits (yes_waits)
+        self.asked_rows = (0, 0)  # the width a resize found the question at, and the rows it needed then (resized)
 
     def question_lines(self, width: int) -> List[str]:
         """The question's rows: what ends, wrapped, then the key."""
         title = self.prompt.title if self.prompt else ""
-        return [" " + line for line in wrap_words(title, max(1, width - 3))] + [f" {CLOSE_YES} closes · any other "
-                                                                                 "key cancels"]
+        return [" " + line for line in wrap_words(title, max(1, width - 3), True)] + [f" {CLOSE_YES} closes · any "
+                                                                                       "other key cancels"]
 
     def draw(self) -> None:
         s = self.s
@@ -10306,8 +10903,15 @@ class RightHead:
         if self.prompt is not None:
             lines = self.question_lines(width)
             self.cut = len(lines) > height
+            asks = len(lines) - 1  # the first row that says what the keys do
+            # Cut, CLOSE_YES does nothing: the last rows say so. Not in a header of one row: it was just asked to
+            # grow (ask_close), unless the question is too long for a header of any height.
+            if self.cut and (height > 1 or len(lines) > HEAD_MAX_ROWS):
+                said = [" " + line for line in wrap_words(HEAD_CUT, max(1, width - 3))][:max(1, height - 1)]
+                asks = max(0, height - len(said))
+                lines = lines[:asks] + said
             for y, line in enumerate(lines[:height]):
-                s.put(y, 0, line, ask_attr() if y == len(lines) - 1 else curses.A_BOLD)
+                s.put(y, 0, line, ask_attr() if y >= asks else curses.A_BOLD)
         else:
             line, self.close_x = head_line(self.text or "", width)
             y = min(HEAD_ROWS, height) - 1
@@ -10338,8 +10942,32 @@ class RightHead:
 
     def end_question(self) -> None:
         self.prompt = None
+        self.asked_rows = (0, 0)
         self.size(HEAD_ROWS)
         self.draw()
+
+    def resized(self) -> None:
+        """The pane's size changed. An open question was sized for the width it was asked at (ask_close): in a pane
+        made narrower it needs more rows, and was called cut, y doing nothing, with rows free to take. So the rows
+        it needs now are asked of tmux, once for a width and that number of rows (asked_rows): a window with no
+        more rows to give is not asked again at every size change, its own among them."""
+        if self.prompt is not None:
+            height, width = self.s.size()
+            want = (width, min(HEAD_MAX_ROWS, len(self.question_lines(width))))
+            if want != self.asked_rows and want[1] != height:
+                self.size(want[1])
+            self.asked_rows = want
+        self.draw()
+
+    def watch(self) -> None:
+        """An open question goes, the keyboard left where it is, once the pane below shows another shell (another
+        tab with a right pane was picked: it would name the wrong one) or another pane has the keyboard (a click
+        there: no key would reach it; as TabBar.watch_menu). One tmux call a round, only while one is open."""
+        if self.prompt is None:
+            return
+        pane = own_pane()
+        if current_target(self.folder) != self.prompt.address or pane and pane_active(pane) is False:
+            self.end_question()
 
     def answer(self, key: int) -> None:
         """A key or press while the question is open."""
@@ -10362,32 +10990,36 @@ class RightHead:
             self.end_question()
             return
         again = changed_question(prompt, close_question(tab))
-        if again is not None:  # what ends changed since the question: ask again
+        if again is not None:  # what ends changed since the question: ask again, in the rows the new list needs
             self.prompt, self.asked_at = again, time.monotonic()
+            self.size(len(self.question_lines(self.s.size()[1])))
             self.draw()
             return
         self.close(prompt.data)
 
     def close(self, addresses: Sequence[str]) -> None:
-        """End the shell and those that end with it (end_terminal, as the tab bar's Close), drop their display names;
-        the tab bar then closes this pane and the shell's (sync_right). The keyboard goes to the view."""
+        """End the shell and those that end with it (end_all, as the tab bar's Close), drop their display names
+        (not of one that could not be ended: it still runs); the tab bar then closes this pane and the shell's
+        (sync_right). The keyboard goes to the view. What was typed here while they ended is dropped: the loop
+        would pass it on to the right shell, enter included, to the one that could not be ended or to another
+        tab's. The header asks for no paste markers, so a paste is known only by what still comes (WORDS_QUIET)."""
         self.prompt = None
         self.s.scr.erase()
         self.s.put(min(HEAD_ROWS, self.s.size()[0]) - 1, 0, " closing…", curses.A_DIM)
         self.s.scr.refresh()
-        failed = []
-        for address in addresses:
-            try:
-                end_terminal(address)
-            except Exception as exc:  # noqa: BLE001 - the others still end
-                failed.append(f"{address}: {describe_error(exc)}")
+        gone, failed = end_all(addresses)
+        drop_typed(self.s.scr, WORDS_QUIET)
         try:
-            change_names({"term:" + a: "" for a in addresses})
+            if gone:
+                change_names({"term:" + a: "" for a in gone})
         except OSError:
             pass
-        poke_engine(self.win)
-        if failed:
-            ask_notice(f"close: {len(failed)} of {len(addresses)} failed, " + failed[0], self.win)
+        try:
+            if failed:
+                ask_notice(f"close: {len(failed)} of {len(addresses)} failed, " + failed[0], self.win)
+            poke_engine(self.win)
+        except OSError:
+            pass  # a full disk: the engine lists what ended at its next round
         focus_view(self.win)
         self.end_question()
 
@@ -10404,6 +11036,7 @@ class RightHead:
         setup_curses(self.s.scr, right=True)
         self.s.scr.timeout(HEAD_LOOK_MS)
         while True:
+            self.watch()  # first: a right click in another shell, now shown below, asks for that one
             if HEAD_ASK_LINE in take_ask(self.folder) and self.prompt is None:  # a right click in the shell
                 self.ask_close()
             text = read_text(self.folder / HEAD_FILE)
@@ -10415,7 +11048,7 @@ class RightHead:
             if key == -1:
                 continue
             if key == curses.KEY_RESIZE:
-                self.draw()
+                self.resized()
             elif key == curses.KEY_MOUSE:
                 click = read_mouse()
                 if click is not None:
@@ -10756,14 +11389,21 @@ class FilesWindow(ListWindow):
             self.ask(row.path)
 
     def copy(self, row: FileRow) -> None:
-        """The row's full path to the clipboard, and the window closes; the tab bar says so."""
+        """The row's full path to the clipboard, and the window closes; the tab bar says so. A path with a character
+        of SHELL_RUNS is copied the way a dropped file is pasted (shell_escape) and the notice says so: pasted into a
+        shell as it is, a file named `notes$(command).md` would run that command."""
+        escaped = bool(SHELL_RUNS.intersection(row.path))
+        said = "path copied, escaped for a shell" if escaped else "path copied"
         if not copyable(row.path):
             self.notice.say("not copied: the name has a line break or another character that is no text")
-        elif tmux("load-buffer", "-w", "-", input=row.path) is None:
+        elif tmux("load-buffer", "-w", "-", input=shell_escape(row.path) if escaped else row.path) is None:
             self.notice.say("could not copy the path")
         else:
-            ask_notice("path copied: " + row.name, self.win, bad=False)
-            self.notice.say("path copied", bad=False)
+            try:
+                ask_notice(f"{said}: {row.name}", self.win, bad=False)
+            except OSError:
+                pass  # a full disk: the path is copied all the same, and this window says so
+            self.notice.say(said, bad=False)
             self.done = True
 
     def enter(self, row: FileRow) -> None:
@@ -10940,7 +11580,7 @@ class RoleList(ListWindow):
             self.notice.say("not saved: " + describe_error(exc))
             return False
         finally:
-            drain_keys(self.s.scr)  # enter pressed again meanwhile
+            drop_typed(self.s.scr)  # enter pressed again meanwhile
         poke_engine(self.win, full=True)
         self.said = ("saved, but Claude Code there runs no role.sh (README: Role assignment)", True) if not self.hook \
             else ("role set for its next prompt" if role else "role removed", False)
@@ -11142,7 +11782,7 @@ class TeamWindow(ListWindow):
         text, bad = roles.said
         if text:
             self.notice.say(text, bad=bad)
-        drain_keys(self.s.scr)  # typed while the role was saved, or just after: not for this list
+        drop_typed(self.s.scr)  # typed while the role was saved, or just after: not for this list
         self.held, self.down = "", False
         self.quiet = self.ignore_enter = time.monotonic() + MOUSE_QUIET  # the second click of a double click there
         self.member_due = 0.0

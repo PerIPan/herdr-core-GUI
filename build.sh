@@ -35,8 +35,8 @@
 #   a click.
 # - Selecting text in the shown terminal: a drag selects with tmux and copies to the clipboard; shift+drag is
 #   Ghostty's own selection.
-# - The window title names the shown terminal and its server ("web · me@mini"). Claude Code sets its own unless
-#   CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 is in the env block of its settings.json where it runs.
+# - The window title names the shown terminal and its server ("web · me@mini"). While a terminal is shown, its
+#   program may set its own title: Claude Code does.
 # - At the bottom of the open sidebar, one line per Claude subscription: how much of its 5-hour window is used (u
 #   or a right click on a line hides them). Only once usage.sh is Claude Code's status line command on the home
 #   machine (README: 5-hour usage); without it nothing is drawn.
@@ -59,6 +59,11 @@ app="$apps/hcGUI.app"
 install="$HOME/.local/share/hcgui"
 
 command -v python3 >/dev/null 2>&1 || { echo "hcGUI: python3 not found (xcode-select --install)" >&2; exit 1; }
+# -I, here and below: python3 takes no module from the folder this was started in (a project's curses.py or json.py)
+python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null || {
+  echo "hcGUI: python3 3.9 or newer needed, found $(python3 --version 2>&1)" >&2
+  exit 1
+}
 tmux=$(command -v tmux 2>/dev/null || true)
 for t in /opt/homebrew/bin/tmux /usr/local/bin/tmux; do
   if [ -z "$tmux" ] && [ -x "$t" ]; then tmux=$t; fi
@@ -76,7 +81,7 @@ case "$tv" in
     fi
     ;;
 esac
-python3 -c 'import curses' 2>/dev/null || { echo "hcGUI: this python3 has no curses module" >&2; exit 1; }
+python3 -I -c 'import curses' 2>/dev/null || { echo "hcGUI: this python3 has no curses module" >&2; exit 1; }
 [ -x "$HOME/.local/bin/hc" ] || { echo "hcGUI: $HOME/.local/bin/hc not found" >&2; exit 1; }
 for f in hcgui.py view.sh start.sh hcgui.tmux.conf usage.sh role.sh; do
   [ -r "$install/$f" ] || { echo "hcGUI: $install/$f missing; install: git clone https://github.com/PerIPan/herdr-core-GUI $install && sh $install/build.sh" >&2; exit 1; }
@@ -180,13 +185,19 @@ echo "  state:  $HOME/.local/state/hcgui (one w-XXXXXX folder per window)"
 # What is set up and what is left (README: Setup), last, so whoever runs this sees it: a person, or an AI agent
 # installing for one (AGENTS.md). Settings come from this shell, else from an export line in ~/.zshrc (an agent's
 # shell may not read it). Only reads: nothing here changes a setting.
+# A value in quotes is read up to its closing quote ("this Mac"); one without ends at a space or a comment, and a
+# backslash in it makes the next character part of the value (this\ Mac), as a shell reads it.
 setting() {
   v=$(printenv "$1" 2>/dev/null || true)
-  [ -n "$v" ] || v=$(sed -n "s/^[[:space:]]*export[[:space:]][[:space:]]*$1=[\"']\{0,1\}\([^\"' #]*\).*/\1/p" \
-    "$HOME/.zshrc" 2>/dev/null | tail -1)
+  if [ -z "$v" ]; then
+    e="s/^[[:space:]]*export[[:space:]][[:space:]]*$1="
+    v=$(sed -n -e "$e\"\([^\"]*\)\".*/\1/p" -e t -e "$e'\([^']*\)'.*/\1/p" -e t \
+      -e "$e\(\([^\"' #\\\\]*\(\\\\.\)*\)*\).*/\1/" -e "t bare" -e d -e ":bare" -e 's/\\\(.\)/\1/g' -e p \
+      "$HOME/.zshrc" 2>/dev/null | tail -1)
+  fi
   printf '%s' "$v"
 }
-machines=$("$HOME/.local/bin/hc" machine ls --json 2>/dev/null | python3 -c '
+machines=$("$HOME/.local/bin/hc" machine ls --json 2>/dev/null | python3 -I -c '
 import json, sys
 try:
     print(" ".join(str(m.get("name", "")) for m in json.load(sys.stdin).get("machines", []) if m.get("name")))
@@ -195,12 +206,16 @@ except Exception:
 count=$(printf '%s' "$machines" | wc -w | tr -d ' ')
 first=$(setting HCGUI_FIRST)
 echo "setup (README: Setup; AI agents: AGENTS.md):"
-if [ -n "$first" ]; then
+if [ "$first" = "this Mac" ]; then  # hcGUI's own name for it: it stays home beside a server
+  home=""
+  echo "  home:   this Mac (HCGUI_FIRST)"
+elif [ -n "$first" ]; then
   home=$first
-  echo "  home:   $first (HCGUI_FIRST)"
+  echo "  home:   $first (HCGUI_FIRST); a server is home only while a terminal runs there"
 elif [ "$count" = 1 ]; then
   home=$machines
-  echo "  home:   $machines, the only server (export HCGUI_FIRST=<name> in ~/.zshrc for another)"
+  echo "  home:   $machines, the only server, while a terminal runs there"
+  echo "          (export HCGUI_FIRST=<name> in ~/.zshrc for another)"
 elif [ "$count" = 0 ]; then
   home=""
   echo "  home:   this Mac (no servers; hc machine add adds one)"

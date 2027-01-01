@@ -28,7 +28,8 @@ The things one would not find by looking. Every key and setting: [README.md](REA
 - Tabs can be dragged into another order. The line above `agents`, the sidebar's edge and the edge of a right pane can be
   dragged too.
 - Four sections can be hidden, and come back by the same key: `v` servers, `g` agents, `w` dev servers, `u` usage lines.
-  A hidden section's Show is also in every right-click menu.
+  The servers are hidden until `v` shows them, and with them the agents of every machine but the home machine.
+  A hidden section's Show is also in the menu of every sidebar row.
 - `z` gives the whole window to the terminal. The line on top, `‹ back`, ends it with a click.
 - `c` folds the sidebar to a strip of dots, a second `c` hides it. `›` in the tab bar brings it back.
 - Two windows show two terminals side by side. Names, order and hidden sections are the same in both.
@@ -41,8 +42,8 @@ The things one would not find by looking. Every key and setting: [README.md](REA
   subscription it needs the [subscription lines](SETUP-USAGE.md); without them, only an agent that says itself
   that its limit is reached shows it.
 - **A space's dot is its most urgent agent's.** Red on a space: look inside.
-- **Red line about the keychain:** Claude Code on that machine cannot read its login and bills the API instead. Unlock
-  the keychain there.
+- **Red line about the keychain:** Claude Code on that machine cannot read its login and bills the API instead. Click
+  the line, then type `security unlock-keychain` in the terminal it shows: it asks for the password itself.
 
 ## Which space a terminal is in
 

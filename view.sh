@@ -135,7 +135,7 @@ clean_screen() {
 flush_input() {
   /usr/bin/perl -e 'my $w = pack("i", 1); ioctl(STDIN, 0x80047410, $w) or exit 1' <&3 2>/dev/null ||
     /usr/bin/perl -MPOSIX -e 'tcflush(0, TCIFLUSH)' <&3 2>/dev/null ||
-    python3 -c 'import termios; termios.tcflush(0, termios.TCIFLUSH)' <&3 2>/dev/null || true
+    python3 -I -c 'import termios; termios.tcflush(0, termios.TCIFLUSH)' <&3 2>/dev/null || true
 }
 
 # Beside one attach ($1 its pid, $2 the counter it was started for): end it when the counter moves on. Stops by

@@ -26,7 +26,8 @@ to `~/.local/state/hcgui/usage/<name>.json` and prints nothing. It reads no logi
 ## 1. Look, change nothing
 
 Work on the home machine, the one whose terminals are the spaces in hcGUI: the one `HCGUI_FIRST` names on the Mac with
-the window, else the only server in `hc machine ls`, else that Mac itself. You are on another machine: say so and stop.
+the window, else the only server in `hc machine ls`, else that Mac itself. A server is the home machine only while a
+herdr-core terminal runs there. You are on another machine: say so and stop.
 
 ```sh
 sh <<'EOF'
@@ -138,7 +139,7 @@ You cannot see the window: ask what it shows.
 
 | Look at | Meaning |
 |---------|---------|
-| No `~/.local/state/hcgui/usage/<name>.json` after an answer | The command did not run, or got no numbers: an API key, or no answer yet in that session |
+| No `~/.local/state/hcgui/usage/<name>.json` after an answer | The command did not run, or got no numbers: an API key, or no answer yet in that session. Or `HCGUI_STATE` is set where Claude Code runs: `usage.sh` then writes into that folder, and hcGUI reads only the default one |
 | Claude Code asked to trust the folder, not answered yet | No status line runs before that |
 | `disableAllHooks` is `true` in a `settings.json` | It switches the status line off too |
 | A `statusLine` in the project's own `.claude/settings.json` | It wins over the account's in that project: `usage.sh` does not run there |

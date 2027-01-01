@@ -41,6 +41,9 @@ os.environ["HCGUI_TMUX"] = "0"  # no tmux calls (also when the tests run inside 
 os.environ["HCGUI_BROWSER"] = "0"
 os.environ.pop("TMUX", None)
 os.environ.pop("TMUX_PANE", None)
+# The tests that start a real tmux (TmuxWindowCase) start its server without any TMUX setting and ask it with the
+# settings of this process: with the shell's TMUX_TMPDIR they would look for its socket in another folder
+os.environ.pop("TMUX_TMPDIR", None)
 os.environ["HCGUI_FIRST"] = "mini"
 os.environ["HCGUI_MARKS"] = "claude=¹,main=¹,work=²"
 os.environ["HCGUI_SHARED_USER"] = "guest"
@@ -416,6 +419,16 @@ class ForegroundTests(unittest.TestCase):
         self.assertEqual(hcgui.account_marks(out, {"t1": hcgui.Info(account="work", foreground="claude-code")}),
                          {"t1": "²"})
         self.assertEqual(hcgui.account_marks(terms, {"t1": hcgui.Info(account="work")}), {})  # a shell: no mark
+
+    def test_the_other_shells_are_plain_programs_too(self):
+        # herdr-core starts the shell its setting names (shell = ["nu"]) and lists the terminal by that program
+        claude = hcgui.Info(foreground=hcgui.CLAUDE_AGENT)
+        for shell in ("nu", "dash", "ksh", "tcsh", "csh", "elvish", "xonsh", "pwsh"):
+            plain = hcgui.Term("t1", hcgui.LOCAL, "", shell, "", "")
+            self.assertFalse(plain.is_agent, shell)  # no row under the agents
+            self.assertTrue(dataclasses.replace(plain, status="working").is_agent, shell)  # until it reports
+            typed = hcgui.with_foreground([plain], {"t1": claude})[0]  # `claude` typed there
+            self.assertEqual((typed.agent, typed.is_agent), ("claude-code", True), shell)
 
 
 class LoneAgentTests(unittest.TestCase):
@@ -1255,6 +1268,17 @@ class StateTests(unittest.TestCase):
         hcgui.show("t5", self.state)  # the view is waiting (detached): it must attach again
         self.assertNotEqual((self.state / "gen").read_text(), first)
 
+    def test_show_ends_the_attach_also_when_the_counter_cannot_be_written(self):
+        """The target named the new terminal and the view stayed attached to the old one: the tabs marked one, what
+        was typed went to the other, and a second pick did nothing (the target was that one already)."""
+        hcgui.show("t5", self.state)
+        full_disk(self, "gen")[0] = True
+        with mock.patch.object(hcgui, "attach_pid", return_value=4242), \
+                mock.patch.object(hcgui, "end_current_attach") as end, self.assertRaises(OSError):
+            hcgui.show("t6", self.state)
+        self.assertEqual(hcgui.current_target(self.state), "t6")
+        end.assert_called_once_with(self.state)
+
     def test_attach_pid_needs_pid_file_loop_and_command(self):
         # our own pid is a python process, not an attach: it must never be signalled
         hcgui.write_atomic(self.state / "view.pid", f"{os.getpid()}\n")
@@ -1353,6 +1377,16 @@ def wait_for(condition, timeout=6.0):
             return True
         time.sleep(0.02)
     return False
+
+
+def end_group(pid):
+    """End by force what still runs of the process group `pid`, which a test started as a session of its own. A
+    view.sh that ended without its attach or its own wait for a pick leaves them running for good: nothing else ends
+    them."""
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:  # nothing of it is left
+        pass
 
 
 class MiscTests(unittest.TestCase):
@@ -1499,13 +1533,15 @@ class FakeHc:
     ls/rm` and `hc put --json` from a small table, the way herdr-core 0.1.21 answered them in an isolated core: keep
     on a finished terminal is "invalid_params", rm of a live one is "live", anything about a removed one
     "not_found", a kill ends the children that die with their parent, and a put over 8 MB is "invalid_params"
-    (exit 6); a put lands beside the terminal with spaces made "_"."""
+    (exit 6); a put lands beside the terminal with spaces made "_". Not tried there: a terminal in `slow`, whose
+    program outlives its kill. It stays live, and the wait for it fails, with an error made up here."""
 
     def __init__(self, terms, infos=None, machines=()):
         self.terms = list(terms)
         self.infos = dict(infos or {})
         self.machines = list(machines)
         self.finished = {}  # address -> the terminal, ended but not removed (hc ls leaves it out)
+        self.slow = set()  # addresses a kill does not end: still running when the wait for them is over
         self.calls = []
         self.fail = ""
         self.dirs = set()
@@ -1618,8 +1654,10 @@ class FakeHc:
                 raise hc_error("not_found", f'no terminal "{address}"', 3)
             if args[0] == "keep" and address in self.finished:
                 raise hc_error("invalid_params", "only live terminals can be kept", 6)
-            if args[0] == "kill":
+            if args[0] == "kill" and address not in self.slow:
                 self.end(address)
+            if args[0] == "wait" and address in self.slow and address not in self.finished:
+                raise hc_error("timeout", "still running", 4)
             if args[0] == "rm":
                 if address not in self.finished:
                     raise hc_error("live", f"{address} is still running")
@@ -1639,6 +1677,7 @@ class FakeTmux:
         self.lag = lag  # curses learns a resize later (tmux holds the size signal): scr changes only at settle()
         self.active = True
         self.calls = []
+        self.started = []  # the arguments each tmux was started with: what the process list shows while it runs
         self.inputs = []  # what tmux read on stdin (load-buffer -)
         self.split_id = "%7"
 
@@ -1664,6 +1703,10 @@ class FakeTmux:
         return self
 
     def __call__(self, *args, input=None):
+        self.started.append(args)
+        if args == ("source-file", "-"):  # commands read on stdin, one line of them: run as if they were the arguments
+            assert input.endswith("\n") and "\n" not in input[:-1], input
+            args, input = tuple(shlex.split(input)), None
         self.calls.append(args)
         if input is not None:
             self.inputs.append(input)
@@ -1732,6 +1775,85 @@ class FakeTmux:
 
     def looks(self):
         return sum(1 for c in self.calls if c[0] == "display" and "window_zoomed_flag" in c[-1])
+
+
+def full_disk(test, name=""):
+    """Until the test ends, hcgui.write_atomic fails as on a full disk while the list this returns holds True (it
+    starts with False). `name`: only the file of that name fails."""
+    full, real = [False], hcgui.write_atomic
+
+    def write(path, text, encoding=None):
+        if full[0] and name in ("", path.name):
+            raise OSError(hcgui.errno.ENOSPC, "No space left on device", str(path))
+        real(path, text, encoding)
+
+    patcher = mock.patch.object(hcgui, "write_atomic", write)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return full
+
+
+def run_loop(test, pane, *rounds):
+    """pane.run() (the sidebar's loop, or the tab bar's) with no terminal. Where the loop waits for a key, the next of
+    `rounds` runs: what it returns is the key (None: no key, the next round is due). After the last one the pane is
+    gone and the loop ends. Every sync writes the snapshot, and the threads the loop started have ended by then."""
+    steps = iter(rounds)
+
+    def wait_key(*_):
+        step = next(steps, None)
+        if step is None:
+            return None
+        key = step()
+        return -1 if key is None else key
+
+    pane.pane_title = mock.Mock()
+    before = set(threading.enumerate())
+    voice = mock.Mock(notices=[])
+    try:
+        with mock.patch.multiple(hcgui, setup_curses=mock.DEFAULT, report_drags=mock.DEFAULT,
+                                 bracketed_paste=mock.DEFAULT, wait_key=wait_key, SNAPSHOT_BEAT=-1.0,
+                                 Voice=mock.Mock(return_value=voice)):
+            pane.run()
+    finally:
+        if isinstance(pane, hcgui.Sidebar):
+            pane.stop()
+            pane.extras_wake.set()
+        for thread in set(threading.enumerate()) - before:
+            thread.join(5)
+
+
+def while_a_listing_runs(side, act):
+    """`act` while the sidebar's refresh thread is in the middle of a listing (a server that is listed and gives no
+    answer holds one for many seconds). True when `act` came back within a second, and not only after the listing."""
+    side.refreshing.acquire()
+    thread = threading.Thread(target=act, daemon=True)
+    try:
+        thread.start()
+        thread.join(1.0)
+        return not thread.is_alive()
+    finally:
+        side.refreshing.release()
+        thread.join(5)
+
+
+def listing_came(test, side):
+    """The listing an action of the sidebar asked its refresh thread for has come, and the loop's next round. True
+    when every label was asked again."""
+    test.assertTrue(side.wake.is_set() or mtime_ns(side.win / "poke"), "no listing was asked for")
+    with side.lock:
+        full, side.full_due = side.full_due, False
+    side.wake.clear()
+    side.refresh_once(full)
+    side.sync()
+    side.draw()
+    return full
+
+
+def waiting_paste(lines=250):
+    """The keys of a paste of some KB, a line break after every line, as they wait in a pane's queue: the esc and
+    the rest of the start marker, the text, the end marker."""
+    text = "".join(f"line{n:04} echo a pasted line\n" for n in range(lines))
+    return [27, *(ord(c) for c in "[200~" + text), *hcgui.PASTE_END]
 
 
 PANES = "side=%1\ntabs=%2\nview=%0\n"  # the panes file start.sh writes in a new tmux server
@@ -1898,6 +2020,74 @@ class SidebarLogicTests(unittest.TestCase):
         self.assertEqual(self.side.cur, "space:other")
         self.assertEqual(hcgui.current_target(self.win), "t54")
 
+    def test_a_new_space_gets_its_tabs_and_the_cursor_once_it_is_listed(self):
+        """Its listing is the refresh thread's: the sidebar neither makes one nor waits for one that is running."""
+        dev = hcgui.Item("group", "space:dev", "")
+        self.key(10, "s", *"fresh")
+        self.assertTrue(while_a_listing_runs(self.side, lambda: self.side.on_key(10)))
+        new = self.hc.terms[-1]["address"]
+        self.assertEqual(hcgui.current_target(self.win), new)  # shown at once
+        self.side.sync()
+        self.side.draw()
+        self.assertEqual((self.side.cur, self.side.cursor, self.side.notice.current()), ("space:dev", dev, ""))
+        listing_came(self, self.side)
+        fresh = hcgui.Item("group", "space:fresh", "")
+        self.assertEqual((self.side.cur, self.side.cursor), ("space:fresh", fresh))
+        self.assertEqual([t["address"] for t in hcgui.read_snapshot(self.win)["tabs"]], [new])
+        self.side.cursor = dev  # moved since: a later listing leaves it there
+        self.side.wake.set()
+        listing_came(self, self.side)
+        self.assertEqual((self.side.cur, self.side.cursor), ("space:fresh", dev))
+
+    def test_a_new_space_takes_neither_tabs_nor_cursor_once_another_terminal_is_shown(self):
+        other = hcgui.Item("group", "space:other", "")
+        self.key(10, "s")
+        self.type("fresh")
+        self.side.cursor = other
+        self.key(10)  # another space opened before the new one was listed: that pick wins
+        listing_came(self, self.side)
+        self.assertEqual((self.side.cur, self.side.cursor), ("space:other", other))
+        self.assertEqual(hcgui.current_target(self.win), "t3")
+        self.key("s")
+        self.type("docs")
+        self.key("j")  # only the cursor moved on: it stays there, and the tabs follow the terminal that is shown
+        moved = self.side.cursor
+        listing_came(self, self.side)
+        self.assertEqual((self.side.cur, self.side.cursor), ("space:docs", moved))
+
+    def test_the_refresh_thread_lists_what_the_sidebar_started_and_moved(self):
+        """The thread itself, held in the middle of a listing by a server that gives no answer: n comes back while
+        it is held, and the thread's next listing has the new terminal; a move wakes it for one more."""
+        held, go, hc = threading.Event(), threading.Event(), self.hc
+
+        def slow(*args, **kwargs):
+            out = hc(*args, **kwargs)
+            if args[0] == "ls" and not go.is_set():  # this listing began before the new terminal
+                held.set()
+                go.wait(5)
+            return out
+
+        patcher = mock.patch.object(hcgui, "run_hc", slow)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        thread = threading.Thread(target=self.side.refresh_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (go.set(), self.side.stop(), thread.join(5)))
+        self.assertTrue(held.wait(5))
+        self.key(10, "s")
+        self.type("fresh")
+        new = self.hc.terms[-1]["address"]
+        self.assertTrue(self.side.refreshing.locked())  # the listing still runs: the key did not wait for it
+        self.assertEqual((hcgui.current_target(self.win), self.side.group_of(new)), (new, None))
+        go.set()
+        self.assertTrue(wait_for(lambda: self.side.group_of(new) is not None))
+        self.side.sync()
+        self.assertEqual((self.side.cur, self.side.cursor), ("space:fresh", hcgui.Item("group", "space:fresh", "")))
+        self.side.cursor = hcgui.Item("agent", "space:dev", "t1")
+        self.key("m")
+        self.type("other")
+        self.assertTrue(wait_for(lambda: self.side.group_of("t1").key == "space:other"))
+
     def test_s_with_a_name_without_folder_labels_a_shell_in_home(self):
         self.key("s")
         self.assertIn("name or folder", self.scr.line(21))  # the prompt sits above the arrow line
@@ -1907,6 +2097,7 @@ class SidebarLogicTests(unittest.TestCase):
         self.assertEqual(probe[-1], "dev/fresh")
         run = [c for c in self.hc.calls if c[0] == "run"][-1]
         self.assertEqual(run[4:], ("--cwd", "/Users/x", "--label", "space=fresh"))
+        listing_came(self, self.side)
         self.assertEqual(self.side.cur, "space:fresh")
         self.assertEqual(self.side.cursor, hcgui.Item("group", "space:fresh", ""))
 
@@ -1916,6 +2107,7 @@ class SidebarLogicTests(unittest.TestCase):
         self.type("repo")
         run = [c for c in self.hc.calls if c[0] == "run"][-1]
         self.assertEqual(run[4:], ("--cwd", "/Users/x/dev/repo"))
+        listing_came(self, self.side)
         self.assertEqual(self.side.cur, "space:repo")
 
     def test_s_with_a_tilde_folder_never_reaches_hc_unexpanded(self):
@@ -1946,6 +2138,7 @@ class SidebarLogicTests(unittest.TestCase):
         self.assertIn("move atlas to space:", self.scr.line(21))
         self.type("other")
         self.assertEqual([c for c in self.hc.calls if c[0] == "label"][-1], ("label", "t1", "space=other"))
+        self.assertTrue(listing_came(self, self.side))  # the refresh thread's, with every label asked again
         spaces, _ = self.side.groups()
         self.assertEqual({g.name: [t.label for t in g.terms] for g in spaces},
                          {"dev": ["tracker"], "other": ["atlas", "o1", "sh"]})
@@ -1958,6 +2151,7 @@ class SidebarLogicTests(unittest.TestCase):
         self.assertEqual(self.side.cur, "space:dev")
         self.key("m")
         self.type("other")
+        self.assertTrue(listing_came(self, self.side))
         self.assertEqual(self.side.cur, "space:other")
         self.assertIn("atlas", [t["label"] for t in hcgui.read_snapshot(self.win)["tabs"]])
 
@@ -2457,6 +2651,112 @@ class SidebarLogicTests(unittest.TestCase):
             self.side.refresh_forever()
         self.assertLess(time.monotonic() - started, hcgui.REFRESH_SECONDS / 2)
 
+    def test_a_full_disk_does_not_end_the_sidebar(self):
+        """The snapshot could not be written: the pane closed with the error, and "›" could not bring it back."""
+        full = full_disk(self)
+        side = hcgui.Sidebar(FakeScr(24, 30), self.state, self.win)
+        seen = {}
+
+        def fill():
+            seen["before"] = hcgui.read_json(self.win / "tabs.json")["ts"]
+            full[0] = True
+
+        def look():
+            seen["notice"] = (side.notice.current(), side.notice.bad)
+            seen["kept"] = hcgui.read_json(self.win / "tabs.json")["ts"]
+            full[0] = False  # there is room again
+
+        def after():
+            seen["after"] = hcgui.read_json(self.win / "tabs.json")["ts"]
+
+        run_loop(self, side, fill, look, after)
+        self.assertEqual(seen["notice"], ("cannot save: No space left on device", True))
+        self.assertEqual(seen["kept"], seen["before"])
+        self.assertGreater(seen["after"], seen["before"])  # the next round wrote it
+
+    def test_a_sidebar_started_on_a_full_disk_writes_its_pid_once_it_can(self):
+        """Without sidebar.pid the tab bar runs an engine of its own and draws "›" beside the sidebar."""
+        full = full_disk(self)
+        full[0] = True
+        side = hcgui.Sidebar(FakeScr(24, 30), self.state, self.win)
+        seen = []
+
+        def look():
+            seen.append((hcgui.read_text(self.win / "sidebar.pid"), side.notice.current()))
+            full[0] = False
+
+        run_loop(self, side, look, look)
+        self.assertEqual(seen, [("", "cannot save: No space left on device"),
+                                (str(os.getpid()), "cannot save: No space left on device")])
+        self.assertFalse((self.win / "sidebar.pid").exists())  # its own file goes with it, as ever
+
+    def test_a_key_that_cannot_save_says_so_and_the_sidebar_goes_on(self):
+        full = full_disk(self)
+        side = hcgui.Sidebar(FakeScr(24, 30), self.state, self.win)
+        seen = []
+
+        def fold():
+            full[0] = True
+            return ord("c")  # the strip: the shared file "sidebar" cannot be written
+
+        def look():
+            seen.append(side.notice.current())
+            full[0] = False
+            return ord("j")
+
+        run_loop(self, side, fold, look, lambda: seen.append(side.notice.current()))
+        self.assertEqual(seen, ["cannot save: No space left on device", ""])  # the next key clears it, as any notice
+
+    def test_the_notice_of_a_round_that_cannot_save_hides_no_other(self):
+        full = full_disk(self)
+        side = hcgui.Sidebar(FakeScr(24, 30), self.state, self.win)
+        seen = []
+
+        def fill():
+            full[0] = True
+            side.notice.say("that terminal has ended")
+
+        run_loop(self, side, fill, lambda: seen.append(side.notice.current()))
+        self.assertEqual(seen, ["that terminal has ended"])
+
+    def test_n_on_a_full_disk_says_what_could_not_be_saved_not_that_the_shell_failed(self):
+        """The shell runs by then. "new: [Errno 28] …" with a temp file's path said it had not started, and a second
+        n started a second one that was not shown either."""
+        full = full_disk(self)
+        side = hcgui.Sidebar(FakeScr(24, 30), self.state, self.win)
+        seen = []
+
+        def press():
+            full[0] = True
+            return ord("n")
+
+        run_loop(self, side, press, lambda: seen.append(side.notice.current()))
+        self.assertEqual(seen, ["cannot save: No space left on device"])
+        self.assertEqual(len([c for c in self.hc.calls if c[0] == "run"]), 1)
+
+    def test_a_team_window_that_cannot_be_kept_up_on_a_full_disk_does_not_end_the_sidebar(self):
+        """What the loop does for the team window each round writes files too (the agent picked there is shown): an
+        error there is said, and the loop goes on."""
+        side = hcgui.Sidebar(FakeScr(24, 30), self.state, self.win)
+        full, seen = [OSError(hcgui.errno.ENOSPC, "No space left on device")], []
+
+        def watch():
+            if full:
+                raise full.pop()
+
+        with mock.patch.object(side, "watch_team", watch):
+            run_loop(self, side, lambda: None, lambda: seen.append(side.notice.current()))
+        self.assertEqual(seen, ["cannot save: No space left on device"])
+        self.assertIn("No space left on device", hcgui.read_text(self.win / "error.log"))
+
+    def test_q_hides_the_sidebar_on_a_full_disk_too(self):
+        hcgui.write_atomic(self.win / "sidebar.pid", f"{os.getpid()}\n")
+        full = full_disk(self)
+        full[0] = True
+        self.assertFalse(self.side.on_key(ord("q")))  # the program ends: tmux closes its pane
+        self.assertFalse((self.win / "sidebar.pid").exists())
+        self.assertFalse((self.state / "sidebar").exists())  # "hidden" could not be kept for the next start
+
 
 class TabBarLogicTests(unittest.TestCase):
     def setUp(self):
@@ -2704,6 +3004,45 @@ class TabBarLogicTests(unittest.TestCase):
         self.assertEqual(calls[0][-4:], ("--cwd", "/Users/x/dev/app", "--label", "space=app"))
         self.assertEqual(hcgui.current_target(self.win), "t77")
 
+    def test_a_double_click_on_plus_starts_one_shell_also_when_hc_is_slow(self):
+        """The second press waits while hc runs and is read only after its answer: it starts nothing either. A press
+        that is still waiting then (in curses' queue) is dropped with what was typed meanwhile."""
+        self.bar.draw(self.snap, "t1")
+        plus = next(s for s in self.bar.layout.segs if s.kind == "plus")
+        clock, started = [100.0], []
+
+        def slow(*args, **kw):
+            started.append(args)
+            clock[0] += 0.7  # a server far away
+            self.scr.typed += [hcgui.curses.KEY_MOUSE, ord("l")]  # pressed and typed while it ran
+            return f"t{70 + len(started)}"
+
+        with mock.patch.object(hcgui.time, "monotonic", lambda: clock[0]), mock.patch.object(hcgui, "new_shell", slow):
+            for _ in range(2):  # a double click
+                self.bar.handle_key(hcgui.curses.KEY_MOUSE, self.snap, "t1", (plus.x, plus.y, 1))
+            self.assertEqual(len(started), 1)
+            self.assertEqual(self.scr.typed, [])
+            self.assertEqual(hcgui.current_target(self.win), "t71")
+            clock[0] += 1.0  # later: a click of its own
+            self.bar.handle_key(hcgui.curses.KEY_MOUSE, self.snap, "t1", (plus.x, plus.y, 1))
+        self.assertEqual(len(started), 2)
+
+    def test_a_double_click_on_plus_that_failed_asks_hc_once(self):
+        self.bar.draw(self.snap, "t1")
+        plus = next(s for s in self.bar.layout.segs if s.kind == "plus")
+        clock, asked = [100.0], []
+
+        def fail(*args, **kw):
+            asked.append(args)
+            clock[0] += 0.7
+            raise subprocess.TimeoutExpired("hc", 30)
+
+        with mock.patch.object(hcgui.time, "monotonic", lambda: clock[0]), mock.patch.object(hcgui, "new_shell", fail):
+            for _ in range(2):
+                self.bar.handle_key(hcgui.curses.KEY_MOUSE, self.snap, "t1", (plus.x, plus.y, 1))
+            self.assertEqual(len(asked), 1)
+            self.assertTrue(self.bar.notice.current().startswith("new: "), self.bar.notice.current())
+
     def test_left_right_switch_and_stop_at_the_ends(self):
         self.bar.step(self.snap, "t1", 1)
         self.assertEqual(hcgui.current_target(self.win), "t2")
@@ -2717,6 +3056,71 @@ class TabBarLogicTests(unittest.TestCase):
         self.assertEqual(hcgui.current_target(self.win), "t1")
         self.bar.step(self.snap, "gone", -1)
         self.assertEqual(hcgui.current_target(self.win), "t5")
+
+    def test_a_full_disk_does_not_end_the_tab_bar(self):
+        """A click on a tab could not write the target: the pane closed with the error, and only the view was left."""
+        hcgui.write_atomic(self.win / "sidebar.pid", f"{os.getpid()}\n")  # a sidebar runs: no engine here
+        full = full_disk(self)
+        seen = []
+
+        def click():
+            full[0] = True
+            return hcgui.curses.KEY_MOUSE
+
+        def click_again():
+            seen.append((self.bar.notice.current(), self.bar.notice.bad, hcgui.current_target(self.win)))
+            full[0] = False  # there is room again
+            return hcgui.curses.KEY_MOUSE
+
+        with mock.patch.object(hcgui, "read_mouse", return_value=(3, 1, 1)):  # omega, first tab of the second row
+            run_loop(self, self.bar, click, click_again,
+                     lambda: seen.append((self.bar.notice.current(), hcgui.current_target(self.win))))
+        self.assertEqual(seen, [("cannot save: No space left on device", True, ""), ("", "t5")])
+
+    def test_plus_and_split_right_on_a_full_disk_do_not_say_that_the_shell_failed(self):
+        """hc has started it: the notice says what could not be saved, and the right pane is still waited for."""
+        hcgui.write_atomic(self.win / "sidebar.pid", f"{os.getpid()}\n")  # a sidebar runs: no engine here
+        hcgui.show("t1", self.win)
+        self.bar.draw(self.snap, "t1")
+        plus = next(s for s in self.bar.layout.segs if s.kind == "plus")
+        full, seen, runs = full_disk(self), [], []
+
+        def run(*args, **kw):
+            runs.append(args)
+            return '{"address": "t77"}'
+
+        def click():
+            full[0] = True
+            return hcgui.curses.KEY_MOUSE
+
+        with mock.patch.object(hcgui, "read_mouse", return_value=(plus.x, plus.y, 1)), \
+                mock.patch.object(hcgui, "run_hc", run):
+            run_loop(self, self.bar, click, lambda: seen.append(self.bar.notice.current()))
+            self.assertEqual((seen, len(runs)), (["cannot save: No space left on device"], 1))
+            self.bar.open_right(self.snap, "t1", hcgui.tab_of(self.snap, "t1"))
+        self.assertEqual((self.bar.right_focus, self.bar.notice.current()), ("t77", ""))
+
+    def test_a_round_that_cannot_save_does_not_end_the_tab_bar(self):
+        full = full_disk(self)
+        full[0] = True
+        self.bar.opening = time.monotonic() - hcgui.OPEN_TIMEOUT - 1  # "›" long ago, and no sidebar came
+        seen = []
+        run_loop(self, self.bar, lambda: seen.append(self.bar.notice.current()),
+                 lambda: seen.append(self.bar.notice.current()))
+        self.assertEqual(seen, ["cannot save: No space left on device"] * 2)
+        self.assertIsNone(self.bar.opening)
+
+    def test_a_terminal_picked_while_plus_starts_a_shell_stays_shown(self):
+        hcgui.show("t1", self.win)
+
+        def slow(*args, **kw):
+            hcgui.show("t3", self.win)  # picked in the sidebar during the wait
+            return '{"address": "t77"}'
+
+        with mock.patch.object(hcgui, "run_hc", slow):
+            self.bar.plus(self.snap)
+        self.assertEqual(hcgui.current_target(self.win), "t3")  # not the new shell: what is typed now goes to t3
+        self.assertEqual((self.bar.notice.current(), self.bar.notice.bad), ("started t77, not shown", False))
 
     def test_failed_plus_shows_a_notice_that_goes_away(self):
         def fail(*args, **kw):
@@ -3039,6 +3443,7 @@ class ViewLoopTests(unittest.TestCase):
         if proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
             proc.wait(timeout=5)
+        end_group(proc.pid)
         proc.stdout.close()
 
     def wait_for(self, condition, timeout=6.0):
@@ -3115,14 +3520,26 @@ class ViewLoopTests(unittest.TestCase):
         self.assertTrue(self.wait_for(lambda: self.attached() == ["old"]))
 
     def test_closing_the_pane_leaves_no_pid_file_and_no_attach(self):
-        proc = self.start_view()
-        hcgui.show("a", self.win)
-        self.assertTrue(self.wait_for(lambda: (self.win / "view.pid").exists() and self.attached() == ["a"]))
-        os.killpg(proc.pid, signal.SIGHUP)  # what closing the pane does
-        proc.wait(timeout=5)
-        self.assertTrue(self.wait_for(lambda: not (self.win / "view.pid").exists()))
-        self.assertFalse((self.win / "view.loop").exists())
-        self.assertEqual(hcgui.attach_pid(self.win), 0)
+        # The hangup to the script alone first: its attach ends only because the script ends it. Then to the whole
+        # group, which is what closing the pane does: there the attach gets the signal itself.
+        for whole_group in (False, True):
+            with self.subTest(whole_group=whole_group):
+                self.log.write_text("")  # each round reads its own starts and ends
+                proc = self.start_view()
+                hcgui.show("a", self.win)
+                self.assertTrue(self.wait_for(lambda: hcgui.attach_pid(self.win) != 0 and self.attached() == ["a"]))
+                attach = hcgui.attach_pid(self.win)
+                if whole_group:
+                    os.killpg(proc.pid, signal.SIGHUP)
+                else:
+                    os.kill(proc.pid, signal.SIGHUP)
+                proc.wait(timeout=5)
+                # the attach itself, by its pid: attach_pid says 0 as soon as view.pid is gone, whatever still runs
+                self.assertTrue(self.wait_for(lambda: hcgui.proc_info(attach) in ((0, ""), None)),
+                                hcgui.proc_info(attach))
+                self.assertTrue(self.wait_for(lambda: not (self.win / "view.pid").exists()))
+                self.assertFalse((self.win / "view.loop").exists())
+                self.assertEqual(hcgui.attach_pid(self.win), 0)
 
     def test_stale_pid_file_from_a_dead_view_is_removed_at_start(self):
         hcgui.write_atomic(self.win / "view.pid", "999999\n")
@@ -3131,10 +3548,19 @@ class ViewLoopTests(unittest.TestCase):
 
     def test_failed_attach_keeps_its_message_and_names_the_exit_code(self):
         proc = self.start_view()
+        os.set_blocking(proc.stdout.fileno(), False)
+        seen = bytearray()
+
+        def said(words):  # what the view has written so far, read as it comes
+            try:
+                seen.extend(os.read(proc.stdout.fileno(), 65536))
+            except BlockingIOError:
+                pass
+            return words in seen
+
         hcgui.show("fail-x", self.win)
-        time.sleep(1.0)
-        os.killpg(proc.pid, signal.SIGTERM)
-        out = proc.stdout.read().decode()
+        self.assertTrue(self.wait_for(lambda: said(b"could not show fail-x (hc exit 3)")), bytes(seen))
+        out = seen.decode()
         self.assertIn("no terminal fail-x", out)
         self.assertIn("could not show fail-x (hc exit 3)", out)
         tail = out[out.index("no terminal fail-x"):out.index("could not show")]
@@ -3208,56 +3634,123 @@ class ViewLoopTests(unittest.TestCase):
 
 
 class ClosedPaneTests(unittest.TestCase):
-    """A pane that is closed while the hangup signal is switched off (started under nohup): nothing may stay behind."""
+    """A pane that is closed while the hangup signal is switched off (started under nohup): nothing may stay behind,
+    neither the pane's program nor a process it started."""
 
-    def closed_pane(self, argv, env):
+    # an attach that takes no hangup either: it ends only when view.sh ends it
+    DEAF_HC = STUB_HC.replace("\ntrap ", "\ntrap '' HUP\ntrap ", 1)
+
+    def setUp(self):
+        self.pids = []  # the processes of the panes, as found before each was closed
+        self.masters = set()  # the panes still open: the other sides of their pseudo terminals
+
+    def family(self, pid):
+        """`pid` and every process started under it, found through their parents: under the relay view.sh has a
+        session of its own, so the first process's session or group does not hold them all."""
+        kids = subprocess.run(["/usr/bin/pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split()
+        return [pid] + [p for kid in kids for p in self.family(int(kid))]
+
+    @staticmethod
+    def runs(pid):
+        return hcgui.proc_info(pid) not in ((0, ""), None)
+
+    def open_pane(self, argv, env):
+        """`argv` in a pseudo terminal, with the hangup signal switched off: the process and the pane (the other
+        side of that terminal). What a test that fails leaves running is ended by force."""
         import pty
         master, slave = pty.openpty()
         proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=str(ROOT),
                                 start_new_session=True,
                                 preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
         os.close(slave)
-        self.addCleanup(lambda: proc.poll() is None and proc.kill())
-        time.sleep(1.5)
+        self.masters.add(master)
+
+        def end():  # looked for again: the test may have failed before close_pane did
+            for pid in {*self.pids, *self.family(proc.pid)}:
+                if self.runs(pid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+            proc.wait(timeout=5)
+            if master in self.masters:
+                os.close(master)
+
+        self.addCleanup(end)
+        return proc, master
+
+    def shows(self, master, word, limit=10.0):
+        """Wait until the pane shows `word`: its program has drawn, so its loop runs."""
+        seen = b""
+        deadline = time.monotonic() + limit
+        while word not in seen and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.05)[0]:
+                seen += os.read(master, 65536)
+        return word in seen
+
+    def close_pane(self, proc, master):
+        """Close the pane: its program must end, and every process it had started by now with it."""
         self.assertIsNone(proc.poll(), "it must be running before the pane is closed")
+        mine = self.family(proc.pid)
+        self.pids += mine
+        names = {pid: (hcgui.proc_info(pid) or (0, ""))[1] for pid in mine}
+        self.masters.discard(master)
         os.close(master)  # the pane is closed
         try:
-            proc.wait(timeout=12)
+            # an idle view.sh looks at its terminal every 500 rounds of 10 ms: 5 s, several times that at low priority
+            proc.wait(timeout=120)
         except subprocess.TimeoutExpired:
-            self.fail(f"{argv} still runs beside a terminal that is gone")
+            self.fail(f"{proc.args} still runs beside a terminal that is gone")
+        self.assertTrue(wait_for(lambda: not any(self.runs(pid) for pid in mine), 2),
+                        [names[pid] for pid in mine if self.runs(pid)])
 
     def env(self, tmp):
+        # HOME: as in TmuxWindowCase, the pane's program never looks into the real home folder
         return dict(os.environ, HCGUI_STATE=tmp, HCGUI_GHOSTTY="0", HCGUI_AUTOOPEN="0", TERM="xterm-256color",
-                    HCGUI_HC="/nonexistent/hc", PYTHONDONTWRITEBYTECODE="1")
+                    HCGUI_HC="/nonexistent/hc", PYTHONDONTWRITEBYTECODE="1", HOME=tmp)
+
+    def view_env(self, tmp, stub):
+        """The settings of a view in the folder `tmp`, with `stub` as its hc; and its state folder."""
+        hc = Path(tmp) / "hc"
+        hc.write_text(stub)
+        hc.chmod(0o755)
+        win = Path(tmp) / "state"
+        env = dict(self.env(tmp), HCGUI_HC=str(hc), STUB_LOG=os.path.join(tmp, "log"), HCGUI_STATE=str(win))
+        env.pop("HCGUI_WINDOW", None)
+        return env, win
 
     def test_tab_bar_and_sidebar_end(self):
-        for mode in ("tabs", "sidebar"):
-            with tempfile.TemporaryDirectory() as tmp:
+        for mode, word in (("tabs", b"waiting"), ("sidebar", b"fold")):  # of their first rows drawn
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 env = self.env(tmp)
                 env.pop("HCGUI_WINDOW", None)
-                self.closed_pane([sys.executable, str(ROOT / "hcgui.py"), mode], env)
+                proc, master = self.open_pane([sys.executable, str(ROOT / "hcgui.py"), mode], env)
+                self.assertTrue(self.shows(master, word))
+                self.close_pane(proc, master)
 
     def test_view_ends(self):
         with tempfile.TemporaryDirectory() as tmp:
-            stub = Path(tmp) / "hc"
-            stub.write_text(STUB_HC)
-            stub.chmod(0o755)
-            env = dict(self.env(tmp), HCGUI_HC=str(stub), STUB_LOG=os.path.join(tmp, "log"),
-                       HCGUI_STATE=os.path.join(tmp, "state"))
-            env.pop("HCGUI_WINDOW", None)
-            self.closed_pane(["/bin/sh", str(ROOT / "view.sh")], env)
-            self.assertFalse(os.path.exists(os.path.join(tmp, "state", "view.loop")))
+            env, win = self.view_env(tmp, STUB_HC)
+            proc, master = self.open_pane(["/bin/sh", str(ROOT / "view.sh")], env)
+
+            def waits():  # nothing is shown: view.sh's own process that waits for a pick runs
+                loop = hcgui.read_text(win / "view.loop")
+                return loop.isdigit() and any(str(win / "gen") in (hcgui.proc_info(pid) or (0, ""))[1]
+                                              for pid in self.family(int(loop))[1:])
+
+            self.assertTrue(wait_for(waits, 10))
+            self.close_pane(proc, master)
+            self.assertFalse((win / "view.loop").exists())
 
     def test_view_relay_ends_and_view_sh_with_it(self):
         with tempfile.TemporaryDirectory() as tmp:
-            stub = Path(tmp) / "hc"
-            stub.write_text(STUB_HC)
-            stub.chmod(0o755)
-            env = dict(self.env(tmp), HCGUI_HC=str(stub), STUB_LOG=os.path.join(tmp, "log"),
-                       HCGUI_STATE=os.path.join(tmp, "state"))
-            env.pop("HCGUI_WINDOW", None)
-            self.closed_pane([sys.executable, str(ROOT / "hcgui.py"), "view"], env)
-            self.assertTrue(wait_for(lambda: not os.path.exists(os.path.join(tmp, "state", "view.loop"))))
+            env, win = self.view_env(tmp, self.DEAF_HC)
+            proc, master = self.open_pane([sys.executable, str(ROOT / "hcgui.py"), "view"], env)
+            self.assertTrue(wait_for(lambda: (win / "view.loop").exists(), 10))
+            hcgui.show("a", win)  # a terminal is shown, as in a window: its attach is one of the pane's processes
+            self.assertTrue(wait_for(lambda: hcgui.attach_pid(win) != 0, 10))
+            self.close_pane(proc, master)
+            self.assertTrue(wait_for(lambda: not (win / "view.loop").exists()))
 
 
 def applescript_literals(line):
@@ -3405,9 +3898,10 @@ class ProgramTests(unittest.TestCase):
     def start(self, mode="sidebar", **extra):
         import pty
         master, slave = pty.openpty()
+        # HOME: as in TmuxWindowCase, the program never looks into the real home folder
         env = dict(os.environ, HCGUI_STATE=str(self.state), HCGUI_WINDOW=str(self.win), HCGUI_GHOSTTY="0",
                    HCGUI_AUTOOPEN="0", HCGUI_HC="/nonexistent/hc", TERM="xterm-256color",
-                   PYTHONDONTWRITEBYTECODE="1")
+                   PYTHONDONTWRITEBYTECODE="1", HOME=self._tmp.name)
         env.update(extra)
         proc = subprocess.Popen([sys.executable, str(ROOT / "hcgui.py"), mode], stdin=slave, stdout=slave,
                                 stderr=slave, env=env, cwd=str(ROOT), start_new_session=True)
@@ -3751,6 +4245,25 @@ class TabMenuTests(unittest.TestCase):
         self.assertGreater(self.bar.hints_until, time.monotonic())
         self.assertIn("· mini/t1", self.scr.line(self.scr.height - 1))  # the info row: the id after the line
 
+    def test_a_double_click_on_new_terminal_shows_no_hints_also_when_hc_is_slow(self):
+        """The second press is read only after hc's answer, long after the first: still a double click's."""
+        self.bar.draw(self.snap, "mini/t1")
+        clock = [100.0]
+
+        def slow(*args, **kw):
+            clock[0] += 0.7
+            return "mini/t54"
+
+        with mock.patch.object(hcgui.time, "monotonic", lambda: clock[0]), mock.patch.object(hcgui, "new_shell", slow):
+            self.press(self.tab_x("beta"), 0, button=3)
+            x = self.entry_x("new")
+            self.press(x, 1)
+            self.press(x, 1)
+            self.assertEqual(self.bar.hints_until, 0.0)
+            clock[0] += 1.0
+            self.press(x, 1)  # later: a click on the bar off the tabs
+            self.assertGreater(self.bar.hints_until, clock[0])
+
     def test_the_tabs_keep_their_rows_while_close_asks(self):
         """Wrapped tabs must not take the rows the bar grew by for the question (review finding)."""
         many = [term(f"mini/t{n}", "/Users/x/dev/app", "zsh", f"tab-number-{n}") for n in range(40, 52)]
@@ -3805,6 +4318,78 @@ class TabMenuTests(unittest.TestCase):
         self.scr.typed = [ord(c) for c in "[A"]  # esc of its own: the keys read to tell are given back
         self.assertIsNone(hcgui.read_paste(self.scr))
         self.assertEqual(self.scr.typed, [ord("["), ord("A")])
+
+    def test_what_waits_is_dropped_whole_a_paste_to_its_end(self):
+        """drop_typed: keys, presses and a paste longer than drain_keys reads at once; none of it is left, and no
+        part of the paste is read as keys."""
+        self.scr.typed = [ord("l"), hcgui.curses.KEY_MOUSE, *waiting_paste(), ord("d"), 10]
+        self.assertGreater(len(self.scr.typed), 4096 + 2000)
+        hcgui.drop_typed(self.scr)
+        self.assertEqual(self.scr.typed, [])
+        self.scr.typed = [27, *b"[A", 27, ord("x")]  # an esc of its own, a key curses has no name for: dropped too
+        hcgui.drop_typed(self.scr)
+        self.assertEqual(self.scr.typed, [])
+        hcgui.drop_typed(self.scr)  # nothing waits: it comes back at once
+
+    def test_a_paste_still_coming_in_is_dropped_to_its_end(self):
+        """tmux feeds a long paste in parts: the queue is empty for a moment between them."""
+        whole = waiting_paste()
+        parts = [whole[:1000], whole[1000:5000], whole[5000:]]
+        empty, real = [], self.scr.getch
+
+        def getch():
+            if not self.scr.typed and parts:
+                if len(empty) % 2 == 0:  # nothing for one read, then the next part
+                    empty.append(len(parts))
+                    return -1
+                empty.append(0)
+                self.scr.typed.extend(parts.pop(0))
+            return real()
+
+        self.scr.typed = parts.pop(0)
+        with mock.patch.object(self.scr, "getch", getch), mock.patch.object(hcgui.time, "sleep"):
+            hcgui.drop_typed(self.scr)
+        self.assertEqual((self.scr.typed, parts), ([], []))
+
+    def test_a_paste_made_while_the_bar_waits_for_hc_is_dropped_whole(self):
+        """A paste is longer than the keys read at once. Cut there, its start was dropped and the rest was no paste
+        any more: it was typed into the shown terminal, each line with its enter."""
+        self.bar.draw(self.snap, "mini/t1")
+        plus = next(s for s in self.bar.layout.segs if s.kind == "plus")
+        real, waited = self.hc.__call__, []
+
+        def slow(*args, **kw):
+            if args[0] in ("run", "label", "kill"):
+                waited.append(args[0])
+                self.scr.typed = waiting_paste()  # pasted while hc was asked
+            return real(*args, **kw)
+
+        def left(shown="mini/t1"):
+            """The keys left for the loop's next rounds, and what those rounds sent to the view: typed, pasted."""
+            keys = len(self.scr.typed)
+            self.tm.calls.clear()
+            self.tm.inputs.clear()
+            while self.scr.typed:
+                self.bar.on_key(self.scr.typed.pop(0), self.snap, shown)
+            self.bar.mouse_quiet = 0.0
+            return keys, self.tm.typed(), self.tm.inputs
+
+        with mock.patch.object(hcgui, "run_hc", slow):
+            self.press(plus.x + 1, plus.y)
+            self.assertEqual((left(), waited), ((0, "", []), ["run"]))
+            self.press(self.tab_x("beta"), 0, button=3)
+            self.press(self.entry_x("split"), 1)
+            self.assertEqual((left(), waited[1:]), ((0, "", []), ["run"]))
+            self.press(self.tab_x("beta"), 0, button=3)
+            self.press(self.entry_x("move"), 1)
+            for c in "web":
+                self.key(c)
+            self.key(10)
+            self.assertEqual((left(), waited[2:]), ((0, "", []), ["label"]))
+            self.press(self.tab_x("beta"), 0, button=3)
+            self.press(self.entry_x("close"), 1)
+            self.key("y")
+            self.assertEqual((left(), waited[3:4]), ((0, "", []), ["kill"]))
 
     def test_a_click_in_another_pane_closes_the_menu(self):
         self.bar.draw(self.snap, "mini/t1")
@@ -3882,6 +4467,85 @@ class TabMenuTests(unittest.TestCase):
         self.assertEqual(run[-2:], ("--label", "space=app"))
         self.assertEqual(hcgui.current_target(self.win), "mini/t54")  # the new shell is shown
         self.assertIsNone(self.bar.menu)
+
+    def test_plus_says_what_it_waits_for_and_drops_what_was_typed_meanwhile(self):
+        """hc may need many seconds for a server far away: the bar says so before it asks, and a key typed while it
+        waited (it would switch the tab) is not acted on afterwards."""
+        self.bar.draw(self.snap, "mini/t1")
+        plus = next(s for s in self.bar.layout.segs if s.kind == "plus")
+        seen = []
+
+        def slow(*args, **kw):
+            seen.append(self.scr.line(self.scr.height - 1))
+            self.scr.typed.append(ord("l"))
+            return "mini/t54"
+
+        with mock.patch.object(hcgui, "new_shell", slow):
+            self.press(plus.x + 1, plus.y)
+        self.assertEqual(seen, [" starting a shell…"])
+        self.assertEqual(self.scr.typed, [])
+        self.assertEqual(self.bar.notice.current(), "")
+        self.assertEqual(hcgui.current_target(self.win), "mini/t54")
+
+    def test_split_right_says_what_it_waits_for_and_drops_what_was_typed_meanwhile(self):
+        self.bar.draw(self.snap, "mini/t1")
+        seen = []
+
+        def slow(*args, **kw):
+            seen.append(self.scr.line(self.scr.height - 1))
+            self.scr.typed.append(ord("l"))
+            if len(seen) == 2:
+                raise hc_error("unreachable")
+            return "mini/t8"
+
+        with mock.patch.object(hcgui, "new_right_shell", slow):
+            self.press(self.tab_x("beta"), 0, button=3)
+            self.press(self.entry_x("split"), 1)
+            self.assertEqual(seen, [" starting a shell…"])
+            self.assertEqual(self.scr.typed, [])
+            self.assertEqual((self.bar.right_focus, self.bar.notice.current()), ("mini/t8", ""))
+            self.bar.right_focus = ""
+            self.bar.mouse_quiet = 0.0
+            self.press(self.tab_x("beta"), 0, button=3)
+            self.press(self.entry_x("split"), 1)  # it fails: that is said, and stays
+        self.assertEqual(self.scr.typed, [])
+        self.assertTrue(self.bar.notice.current().startswith("new: "), self.bar.notice.current())
+
+    def test_move_says_what_it_waits_for_and_drops_what_was_typed_meanwhile(self):
+        self.bar.draw(self.snap, "mini/t1")
+        self.press(self.tab_x("beta"), 0, button=3)
+        self.press(self.entry_x("move"), 1)
+        seen = []
+
+        def slow(*args, **kw):
+            if args[0] == "label":
+                seen.append(self.scr.line(self.scr.height - 1))
+                self.scr.typed.append(ord("l"))
+            return self.hc(*args, **kw)
+
+        with mock.patch.object(hcgui, "run_hc", slow):
+            for c in "web":
+                self.key(c)
+            self.key(10)
+        self.assertEqual(seen, [" moving…"])
+        self.assertEqual(self.scr.typed, [])
+        self.assertEqual(self.bar.notice.current(), "")
+        self.assertIn(("label", "mini/t2", "space=web"), self.hc.calls)
+
+    def test_close_drops_what_was_typed_while_the_terminals_ended(self):
+        self.bar.draw(self.snap, "mini/t1")
+        self.press(self.tab_x("beta"), 0, button=3)
+        self.press(self.entry_x("close"), 1)
+        seen = []
+
+        def slow(address):
+            seen.append(self.scr.line(self.scr.height - 1))
+            self.scr.typed.append(ord("l"))
+
+        with mock.patch.object(hcgui, "end_terminal", slow):
+            self.key("y")
+        self.assertEqual(seen, [" closing 1 terminal…"])
+        self.assertEqual(self.scr.typed, [])
 
     def test_close_asks_for_y_and_lists_what_ends(self):
         self.bar.draw(self.snap, "mini/t1")
@@ -3963,6 +4627,29 @@ class TabMenuTests(unittest.TestCase):
         self.assertEqual(len([c for c in self.hc.calls if c[0] == "kill"]), 13)
         self.assertEqual(self.bar.rows_goal(), hcgui.TAB_ROWS)  # and back to its rows
 
+    def test_close_shows_a_long_name_whole(self):
+        # two shells that end with beta, their names longer than a line of a narrow bar and alike but for the end
+        names = ("refactor-the-whole-authentication-api", "refactor-the-whole-authentication-web")
+        kids = [term(f"mini/t2{n}", "/Users/x/dev/kids", "zsh", name) for n, name in enumerate(names)]
+        self.hc.terms += kids
+        for t in kids:
+            self.hc.infos[t["address"]] = {"parent": "mini/t2", "dies": True, "labels": {"space": "kids"}}
+        self.snap = self.snapshot()
+        self.bar.draw(self.snap, "mini/t1")
+        self.press(self.tab_x("beta"), 0, button=3)
+        self.press(self.entry_x("close"), 1)
+        self.assertEqual(self.bar.prompt.data, ("mini/t2", "mini/t20", "mini/t21"))
+        self.scr.width = 30
+        self.scr.height = self.bar.rows_goal()  # counted as drawn: the bar grows to all of it
+        self.bar.draw(self.snap, "mini/t1")
+        self.assertFalse(self.bar.close_cut)
+        asked = self.scr.lines()[self.bar.layout.rows:-1]
+        self.assertEqual(len(asked) + self.bar.layout.rows + 1, self.scr.height)
+        for name in names:
+            self.assertIn(name, "".join(line.strip() for line in asked))
+        self.assertNotIn("…", "".join(asked))
+        self.assertTrue(self.scr.lines()[-1].startswith(" y closes"), self.scr.lines())  # y is taken
+
     def test_a_failed_close_says_so(self):
         self.bar.draw(self.snap, "mini/t1")
         self.press(self.tab_x("beta"), 0, button=3)
@@ -3971,6 +4658,141 @@ class TabMenuTests(unittest.TestCase):
         with mock.patch.object(hcgui, "run_hc", self.hc):
             self.key("y")
         self.assertEqual(self.bar.notice.current(), "close: 1 of 1 failed, mini/t2: core gone")
+
+    def test_a_failed_close_keeps_the_name_and_the_tab(self):
+        hcgui.show("mini/t1", self.win)
+        hcgui.change_names({"term:mini/t1": "my api"}, self.state)
+        self.bar.draw(self.snap, "mini/t1")
+        self.press(self.tab_x("alpha"), 0, button=3)
+        self.press(self.entry_x("close"), 1)
+        self.hc.fail = '{"error": {"kind": "io", "message": "core gone"}}'
+        with mock.patch.object(hcgui, "run_hc", self.hc):
+            self.key("y")
+        self.assertEqual(self.bar.notice.current(), "close: 2 of 2 failed, mini/t1: core gone")
+        self.assertEqual(hcgui.read_names(self.state), {"term:mini/t1": "my api"})  # it still runs: its name stays
+        self.assertEqual(hcgui.current_target(self.win), "mini/t1")  # and it stays shown
+
+    def test_a_close_that_failed_for_the_child_only_drops_the_parents_name(self):
+        hcgui.show("mini/t1", self.win)
+        hcgui.change_names({"term:mini/t1": "my api", "term:mini/t3": "kid"}, self.state)
+        self.hc.infos["mini/t3"]["dies"] = False  # the stand-in's kill of alpha leaves it; the question still lists it
+        self.bar.draw(self.snap, "mini/t1")
+        self.press(self.tab_x("alpha"), 0, button=3)
+        self.press(self.entry_x("close"), 1)
+        real = self.hc.__call__
+
+        def flaky(*args, **kw):
+            if args[:2] == ("kill", "mini/t3"):
+                raise hc_error("io", "core gone")
+            return real(*args, **kw)
+
+        with mock.patch.object(hcgui, "run_hc", flaky):
+            self.key("y")
+        self.assertEqual(self.bar.notice.current(), "close: 1 of 2 failed, mini/t3: core gone")
+        self.assertEqual(hcgui.read_names(self.state), {"term:mini/t3": "kid"})
+        self.assertEqual(hcgui.current_target(self.win), "mini/t2")  # alpha ended: the next tab that stays
+
+    def close_on_a_full_disk(self, run):
+        """Close of the shown tab alpha, and of the shell that ends with it, answered with y on a full disk; `run`
+        stands in for hc. Returns the bar's notice."""
+        full = full_disk(self)
+        hcgui.show("mini/t1", self.win)
+        self.bar.draw(self.snap, "mini/t1")
+        self.press(self.tab_x("alpha"), 0, button=3)
+        self.press(self.entry_x("close"), 1)
+        full[0] = True
+        with mock.patch.object(hcgui, "run_hc", run), mock.patch.object(hcgui, "focus_view") as focus:
+            self.bar.on_key(ord("y"), self.snap, "mini/t1")
+        full[0] = False
+        focus.assert_called_once_with(self.win)  # the terminal the view showed has ended: the keyboard is safe there
+        self.assertIn(("kill", "mini/t1"), self.hc.calls)
+        self.assertIn("No space left on device", hcgui.read_text(self.win / "error.log"))
+        return self.bar.notice.current(), self.bar.notice.bad
+
+    def test_a_close_on_a_full_disk_goes_to_its_end(self):
+        """Neither the note for the engine nor the next tab could be written: Close stopped there. The keyboard
+        stayed in the bar, where the keys typed for a terminal are the bar's (d asks Close, z zooms)."""
+        self.assertEqual(self.close_on_a_full_disk(self.hc), ("cannot save: No space left on device", True))
+        self.assertEqual([t["address"] for t in self.hc.terms], ["mini/t2", "mini/t9"])
+
+    def test_a_close_on_a_full_disk_still_says_what_could_not_be_ended(self):
+        self.hc.infos["mini/t3"]["dies"] = False  # the stand-in's kill of alpha leaves it; the question still lists it
+        real = self.hc.__call__
+
+        def flaky(*args, **kw):
+            if args[:2] == ("kill", "mini/t3"):
+                raise hc_error("io", "core gone")
+            return real(*args, **kw)
+
+        self.assertEqual(self.close_on_a_full_disk(flaky), ("close: 1 of 2 failed, mini/t3: core gone", True))
+
+    def test_a_tab_that_could_not_be_shown_on_a_full_disk_leaves_the_keyboard_in_the_bar(self):
+        """The view still shows the terminal of before: with the keyboard there, what is typed for the tab just
+        clicked would go to it."""
+        full = full_disk(self)
+        hcgui.show("mini/t1", self.win)
+        self.bar.draw(self.snap, "mini/t1")
+        full[0] = True
+        with mock.patch.object(hcgui, "focus_view") as focus, mock.patch.object(hcgui, "read_mouse",
+                                                                              return_value=(self.tab_x("beta"), 0, 1)):
+            with self.assertRaises(OSError):  # the loop says "cannot save" (unsaved)
+                self.bar.on_key(hcgui.curses.KEY_MOUSE, self.snap, "mini/t1")
+        focus.assert_not_called()
+        self.assertEqual(hcgui.current_target(self.win), "mini/t1")
+
+    def test_a_close_of_a_tab_that_outlives_its_kill_keeps_its_name_and_the_tab(self):
+        """The kill is sent, the tab's program goes on running and the wait for it is over: the shell that ends
+        with it is closed all the same, the tab itself stays as it is."""
+        self.hc.slow.add("mini/t1")
+        hcgui.show("mini/t1", self.win)
+        hcgui.change_names({"term:mini/t1": "my api", "term:mini/t3": "kid"}, self.state)
+        self.bar.draw(self.snap, "mini/t1")
+        self.press(self.tab_x("alpha"), 0, button=3)
+        self.press(self.entry_x("close"), 1)
+        with mock.patch.object(hcgui, "run_hc", self.hc):
+            self.key("y")
+        self.assertEqual(self.bar.notice.current(), "close: 1 of 2 failed, mini/t1: still running")
+        ends = [c[:2] for c in self.hc.calls if c[0] in ("keep", "kill", "wait", "rm")]
+        self.assertEqual(ends, [("keep", "mini/t1"), ("kill", "mini/t1"), ("wait", "mini/t1"),  # and no rm of it
+                                ("keep", "mini/t3"), ("kill", "mini/t3"), ("wait", "mini/t3"), ("rm", "mini/t3")])
+        self.assertEqual(hcgui.read_names(self.state), {"term:mini/t1": "my api"})
+        self.assertEqual(hcgui.current_target(self.win), "mini/t1")
+        self.assertEqual([t["address"] for t in self.hc.terms], ["mini/t1", "mini/t2", "mini/t9"])
+
+    def test_a_close_asks_a_machine_that_gives_no_answer_only_once(self):
+        asked = []
+
+        def silent(*args, **kw):
+            asked.append(args)
+            raise subprocess.TimeoutExpired("hc", kw["timeout"])
+
+        self.bar.draw(self.snap, "mini/t1")
+        self.press(self.tab_x("alpha"), 0, button=3)
+        self.press(self.entry_x("close"), 1)
+        with mock.patch.object(hcgui, "run_hc", silent):
+            self.key("y")
+        self.assertEqual(asked, [("keep", "mini/t1", "--off")])  # not mini/t3 too: as long a wait again
+        self.assertEqual(self.bar.notice.current(), "close: 2 of 2 failed, mini/t1: hc did not answer")
+
+    def test_a_failed_close_is_still_said_once_the_bar_has_its_rows_again(self):
+        """The question made the bar higher; answered, the bar goes back to its rows, and that size change reaches
+        it as a key of curses: what the answer said must stay."""
+        self.bar.draw(self.snap, "mini/t1")
+        self.press(self.tab_x("beta"), 0, button=3)
+        self.press(self.entry_x("close"), 1)
+        self.assertGreater(self.bar.rows_goal(), hcgui.TAB_ROWS)
+        self.hc.fail = '{"error": {"kind": "io", "message": "core gone"}}'
+        self.key("y")
+        self.assertEqual(self.bar.rows_goal(), hcgui.TAB_ROWS)
+        self.scr.height = hcgui.TAB_ROWS
+        self.key(hcgui.curses.KEY_RESIZE)
+        self.assertEqual(self.bar.notice.current(), "close: 1 of 1 failed, mini/t2: core gone")
+        self.assertEqual(self.scr.line(hcgui.TAB_ROWS - 1), " close: 1 of 1 failed, mini/t2: core gone")
+        self.press(self.tab_x("beta"), 0, button=3)
+        self.press(self.entry_x("close"), 1)
+        self.key("n")
+        self.key(hcgui.curses.KEY_RESIZE)
+        self.assertEqual(self.bar.notice.current(), "not closed")
 
     def test_a_tab_that_ended_meanwhile(self):
         self.bar.draw(self.snap, "mini/t1")
@@ -4102,6 +4924,42 @@ class PointerMenuTests(unittest.TestCase):
         self.key("a", shown="")  # nothing shown
         self.assertIsNone(self.bar.menu)
 
+    def test_a_y_typed_with_the_d_of_a_menu_opened_by_a_key_closes_nothing(self):
+        """The tab bar can keep the keyboard unnoticed (a click on it off the tabs), and a word typed there brings
+        its y right after its d: a opens the menu, d is its Close."""
+        self.bar.draw(self.snap, "mini/t1")
+        self.key("a")
+        self.key("d")
+        self.key("y")  # typed with the d: not taken
+        self.assertFalse(any(c[0] == "kill" for c in self.hc.calls))
+        self.assertEqual(self.bar.prompt.kind, "close")  # still asking
+        self.bar.asked_at -= hcgui.DELETE_HOLD  # read, then answered
+        self.key("y")
+        self.assertEqual([c[1] for c in self.hc.calls if c[0] == "kill"], ["mini/t1", "mini/t3"])
+
+    def test_a_word_typed_into_the_tab_bar_ends_nothing(self):
+        self.bar.draw(self.snap, "mini/t1")
+        for c in "ready ":  # r and e are no keys here; the key after the y cancels
+            self.key(c)
+        self.assertFalse(any(c[0] == "kill" for c in self.hc.calls))
+        self.assertIsNone(self.bar.prompt)
+        self.assertEqual(self.bar.notice.current(), "not closed")
+
+    def test_a_y_after_a_clicked_close_is_taken_at_once(self):
+        """A key typed after a right click goes to the view, so only the menu opened by a key holds its y back."""
+        self.bar.draw(self.snap, "mini/t1")
+        self.key("a")
+        self.key("d")  # held: asked from a key
+        self.key("n")
+        self.press(self.tab_x("beta"), 0, button=3)
+        self.press(next(s.x for s in self.bar.menu_segs if s.kind == "entry" and s.text.startswith("Close")), 1)
+        self.key("y")
+        self.assertEqual([c[1] for c in self.hc.calls if c[0] == "kill"], ["mini/t2"])
+        self.assertEqual(hcgui.DELETE_HOLD, 0.5)
+        readme = " ".join((ROOT / "README.md").read_text().split())
+        self.assertIn("A tab's Close asked from the menu opened with `a` or `shift+F10` waits the same half second; "
+                      "asked by a right click, it takes `y` at once", readme)
+
     def test_f12_is_the_tab_bars_menu_key_too(self):
         """Shift+F10 reaches the tab bar as F12 (hcgui.tmux.conf): it opens the shown tab's menu and closes it."""
         self.bar.draw(self.snap, "mini/t1")
@@ -4170,6 +5028,15 @@ class PokeTests(unittest.TestCase):
                 thread.join(3)
         self.assertEqual(calls[:3], [False, False, True])
 
+    def test_a_started_terminal_has_its_address_also_when_the_poke_cannot_be_written(self):
+        """hc has made the terminal by then: without its address it was reported as not started, and each further
+        try made one more."""
+        with tempfile.TemporaryDirectory() as tmp:
+            full_disk(self)[0] = True
+            self.assertEqual(hcgui.started('{"address": "t9"}', hcgui.LOCAL, Path(tmp)), "t9")
+            self.assertEqual(hcgui.started('{"address": "t9"}', "rig", Path(tmp)), "rig/t9")
+            self.assertEqual(os.listdir(tmp), [])
+
 
 class NamesTests(unittest.TestCase):
     """Display names: names.json, what a rename does, and where the names are drawn."""
@@ -4219,6 +5086,44 @@ class NamesTests(unittest.TestCase):
         (self.state / "names.json").write_text("[1, 2]")  # not an object: nothing to keep
         self.assertEqual(hcgui.change_names({"space:dev": "Main"}, self.state), {"space:dev": "Main"})
         self.assertEqual(json.loads((self.state / "names.json").read_text()), {"space:dev": "Main"})
+
+    def test_a_file_that_cannot_be_understood_is_kept_beside_the_new_one(self):
+        """names.json edited by hand, with one comma too many: no name is drawn, and the next close or rename wrote
+        a new file over it, so every display name was gone for good."""
+        path, bad = self.state / "names.json", self.state / "names.json.bad"
+        text = '{"space:dev": "Main", "term:mini/t5": "web",}\n'
+        path.write_text(text)
+        self.assertEqual(hcgui.change_names({"term:mini/t9": ""}, self.state), {})  # a tab was closed
+        self.assertEqual(bad.read_text(), text)  # as it was, to be repaired
+        self.assertEqual(json.loads(path.read_text()), {})
+        self.assertEqual(hcgui.change_names({"space:dev": "Main"}, self.state), {"space:dev": "Main"})
+        self.assertEqual(bad.read_text(), text)  # a good file since: the kept one stays
+        bad.unlink()
+        path.write_bytes(b'{"space:dev": "Ma\xff\xfein"}')  # no text at all
+        self.assertEqual(hcgui.change_names({"rig:rig": "Harry"}, self.state), {"rig:rig": "Harry"})
+        self.assertEqual(bad.read_bytes(), b'{"space:dev": "Ma\xff\xfein"}')
+        self.assertEqual(json.loads(path.read_text()), {"rig:rig": "Harry"})
+
+    def test_no_file_an_empty_or_a_good_one_leaves_no_copy(self):
+        path, bad = self.state / "names.json", self.state / "names.json.bad"
+        hcgui.change_names({"space:dev": "Main"}, self.state)  # no file yet
+        hcgui.change_names({"space:dev": ""}, self.state)  # a good one
+        for empty in ("", " \n"):
+            path.write_text(empty)
+            self.assertEqual(hcgui.change_names({"space:dev": "Main"}, self.state), {"space:dev": "Main"})
+        self.assertFalse(bad.exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_a_file_that_cannot_be_read_is_left_alone(self):
+        path = self.state / "names.json"
+        path.write_text('{"space:dev": "Main"}')
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o600)
+        with self.assertRaises(OSError):  # the callers say so (a rename) or go on without (a close)
+            hcgui.change_names({"term:mini/t9": ""}, self.state)
+        path.chmod(0o600)
+        self.assertEqual(path.read_text(), '{"space:dev": "Main"}')
+        self.assertFalse((self.state / "names.json.bad").exists())
 
     def test_a_subscriptions_name_is_kept_by_its_usage_files_name(self):
         # "account:<name>", <name> a usage file's name (USAGE_NAME), next to the other display names
@@ -4349,6 +5254,14 @@ class MenuTests(unittest.TestCase):
                          ["Open", "New terminal here", "Rename", "Forget server", "Hide servers", "Show dev servers"])
         self.assertEqual(hcgui.menu_entries(hcgui.ADD_RIG, None, "mini", servers=True)[-1],
                          hcgui.Entry("servers", "Hide servers", "v"))
+        # only the sidebar's rows have them: not a tab's menu, not a usage line's; README and GUIDE.md say which
+        others = hcgui.tab_menu_entries("space", True, True, True) + hcgui.menu_entries(
+            hcgui.usage_item("work"), None, "mini", False, False, False, False)
+        self.assertEqual([e.label for e in others if e.label.startswith("Show")], [])
+        self.assertIn("a hidden section's Show is in the menu of every sidebar row",
+                      " ".join((ROOT / "README.md").read_text().split()))
+        self.assertIn("A hidden section's Show is also in the menu of every sidebar row",
+                      " ".join((ROOT / "GUIDE.md").read_text().split()))
 
     def test_the_usage_lines_menu_and_show_usage_once_hidden(self):
         rows = ((hcgui.Item("group", "", ""), self.space), (hcgui.Item("group", "", ""), self.rig),
@@ -4526,6 +5439,54 @@ class EndTests(unittest.TestCase):
         self.assertEqual(hcgui.error_kind(subprocess.CalledProcessError(1, "hc", stderr="junk")), "")
         self.assertEqual(hcgui.error_kind(ValueError()), "")
 
+    def test_a_terminal_that_outlives_its_kill_is_not_removed(self):
+        hc = FakeHc([term("t1"), term("t2")])
+        hc.slow.add("t2")
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            hcgui.end_terminal("t2", runner=hc)
+        self.assertEqual(hcgui.describe_error(caught.exception), "still running")
+        # the wait was the last call: no rm of a terminal whose program still runs
+        self.assertEqual(hc.calls, [("keep", "t2", "--off"), ("kill", "t2"), ("wait", "t2", "--timeout", "15")])
+        self.assertEqual(([t["address"] for t in hc.terms], hc.finished), (["t1", "t2"], {}))
+        with mock.patch.object(hcgui, "run_hc", hc):
+            self.assertEqual(hcgui.end_all(["t2", "t1"]), (["t1"], ["t2: still running"]))  # the next one has its try
+
+    def test_a_machine_that_gives_no_answer_is_asked_once(self):
+        # each end waits up to 25 s for hc and the pane takes no key meanwhile: ten terminals were 250 s
+        hc = FakeHc([term("vps/t1"), term("vps/t2"), term("vps/t3"), term("t1"), term("rig/t1"), term("rig/t2")])
+
+        def run(*args, **kw):
+            if args[0] != "ls" and args[1].startswith("vps/"):
+                hc.calls.append(args)
+                raise subprocess.TimeoutExpired("hc", kw["timeout"])
+            if args[:2] == ("kill", "rig/t1"):
+                hc.calls.append(args)
+                raise hc_error("machine_unreachable", "rig: not connected")
+            return hc(*args, **kw)
+
+        with mock.patch.object(hcgui, "run_hc", run):
+            gone, failed = hcgui.end_all(["vps/t1", "vps/t2", "t1", "rig/t1", "vps/t3", "rig/t2"])
+        self.assertEqual(gone, ["t1"])  # another machine's terminals still end
+        self.assertEqual(failed, ["vps/t1: hc did not answer", "vps/t2: hc did not answer",
+                                  "rig/t1: rig: not connected", "vps/t3: hc did not answer",
+                                  "rig/t2: rig: not connected"])
+        self.assertEqual([c for c in hc.calls if c[1].startswith("vps/")], [("keep", "vps/t1", "--off")])
+        self.assertEqual([c[:2] for c in hc.calls if c[1].startswith("rig/")], [("keep", "rig/t1"), ("kill", "rig/t1")])
+        self.assertEqual([t["address"] for t in hc.terms], ["vps/t1", "vps/t2", "vps/t3", "rig/t1", "rig/t2"])
+        self.assertIn(f"on a server that gives no answer wait for it once, up to {hcgui.END_WAIT + 10} seconds",
+                      " ".join((ROOT / "README.md").read_text().split()))
+
+    def test_any_other_failure_leaves_the_others_their_try(self):
+        hc = FakeHc([term("t1"), term("t2"), term("t3")])
+
+        def run(*args, **kw):
+            if args[:2] == ("kill", "t1"):
+                raise hc_error("io", "core gone")
+            return hc(*args, **kw)
+
+        with mock.patch.object(hcgui, "run_hc", run):
+            self.assertEqual(hcgui.end_all(["t1", "t2", "t3"]), (["t2", "t3"], ["t1: core gone"]))
+
     def test_ending_lists_the_children_that_end_too(self):
         terms = hcgui.parse(ls(term("t1", name="web"), term("t2", name="kid"), term("t3", name="grandkid"),
                                term("t4", name="free"), term("t5", name="other")))
@@ -4589,6 +5550,42 @@ class PromptLayoutTests(unittest.TestCase):
         self.assertEqual(lines, [hcgui.clip("delete space dev? ends 3: …", 29), "the list is cut: widen the",
                                  "sidebar · any other key", "cancels"])
         self.assertEqual(hcgui.yes_lines(title, ask, 29, 0), ([], True))  # no room at all: nothing on screen, cut
+
+    def test_one_key_question_shows_a_long_name_whole(self):
+        # two names that differ only at their end, each longer than a line: cut with "…" they read the same, and y
+        # was still taken
+        names = ("claude-refactor-authentication-api", "claude-refactor-authentication-web")
+        title = f"end x? ends 2: {names[0]} (claude-code), {names[1]} (claude-code)."
+        ask = hcgui.DELETE_ASK["end"]
+        lines, cut = hcgui.yes_lines(title, ask, 29, 20)
+        self.assertFalse(cut)
+        self.assertEqual(lines, ["end x? ends 2:", "claude-refactor-authenticatio", "n-api (claude-code),",
+                                 "claude-refactor-authenticatio", "n-web (claude-code)."]
+                         + hcgui.wrap_words(ask, 29))
+        self.assertNotIn("…", "".join(lines))
+        for name in names:
+            self.assertIn(name, "".join(lines))
+        self.assertTrue(all(hcgui.text_width(line) <= 29 for line in lines), lines)
+        self.assertEqual(hcgui.yes_height(title, ask, 29), len(lines))  # counted as drawn
+        lines, cut = hcgui.yes_lines(title, ask, 29, len(lines) - 1)  # one line short: cut, and said so
+        self.assertTrue(cut)
+        self.assertIn("…", lines[-1 - len(hcgui.wrap_words(hcgui.DELETE_CUT, 29))])
+        # a typed question keeps the cut: its answer is typed, and nothing ends on one key
+        self.assertIn("claude-refactor-authenticati…", hcgui.prompt_lines(title, "type x to confirm:", 29, 20))
+        self.assertEqual(hcgui.wrap_words("a-long-name", 4), ["a-l…"])
+
+    def test_a_long_word_goes_on_over_the_next_lines(self):
+        wrap = hcgui.wrap_words
+        self.assertEqual(wrap("end abcdefghij now", 4, True), ["end", "abcd", "efgh", "ij", "now"])
+        self.assertEqual(wrap("abcdefgh", 4, True), ["abcd", "efgh"])  # no empty line after an exact fit
+        self.assertEqual(wrap("ab 日本語 c", 4, True), ["ab", "日本", "語 c"])  # two columns each
+        self.assertEqual(wrap("日本 a", 1, True), ["日", "本", "a"])  # no room for one: a line each, and an end
+        self.assertEqual(wrap("x abcdef", 0, True), ["x", "a", "b", "c", "d", "e", "f"])
+        text = "end x? ends 2: web-日本語-atlas (zsh), é́́-a (zsh)."
+        for width in range(0, 12):  # every character, in order, whatever the width
+            lines = wrap(text, width, True)
+            self.assertEqual("".join(lines).replace(" ", ""), text.replace(" ", ""), width)
+            self.assertTrue(all(hcgui.text_width(line) <= max(2, width) for line in lines), (width, lines))
 
     def test_one_key_answers(self):
         self.assertTrue(hcgui.is_yes(ord("y")) and hcgui.is_yes(ord("Y")))
@@ -4911,6 +5908,28 @@ class ActionTests(unittest.TestCase):
         self.side.draw()
         self.assertIsNone(self.side.menu)
 
+    def test_a_right_click_menu_whose_row_has_gone_gives_the_keyboard_back(self):
+        # the right click took the keyboard from the terminal; with the menu gone by itself, keys typed on would
+        # act on the sidebar (s asks for a new space, n starts a shell, q hides it)
+        item = hcgui.Item("agent", "space:other", "t4")
+        with mock.patch.object(hcgui, "focus_view") as focus:
+            self.click(5, self.line_of(item), 3)
+            self.assertTrue(self.side.menu.by_mouse)
+            focus.reset_mock()
+            self.hc.terms = [t for t in self.hc.terms if t["address"] != "t4"]
+            self.side.refresh_once()
+            self.side.draw()
+            self.assertIsNone(self.side.menu)
+            focus.assert_called_once_with(self.win)
+            focus.reset_mock()
+            self.go(hcgui.Item("agent", "space:dev", "t2"))
+            self.key("a")  # opened with a key: the sidebar had the keyboard on purpose, and keeps it
+            self.hc.terms = [t for t in self.hc.terms if t["address"] != "t2"]
+            self.side.refresh_once()
+            self.side.draw()
+            self.assertIsNone(self.side.menu)
+            focus.assert_not_called()
+
     def test_menu_at_small_heights_and_narrow_widths(self):
         for item in (hcgui.Item("group", "space:dev", ""), hcgui.Item("agent", "space:dev", "t2"), hcgui.ADD_RIG):
             for height in range(1, 16):
@@ -5013,6 +6032,29 @@ class ActionTests(unittest.TestCase):
         self.side.draw()
         self.assertIn(hcgui.glyph(" ● Side"), [line[:7] for line in self.scr.lines()])
 
+    # new space -------------------------------------------------------------------------------------------------
+    def test_s_starts_on_the_home_server_that_runs_no_terminal_yet(self):
+        self.key("s")
+        self.type("fresh")
+        probe = [c for c in self.hc.calls if c[0] == "exec"][-1]
+        self.assertEqual(probe[:3], ("exec", "--on", "mini"))  # its folders are asked for, not this Mac's
+        run = [c for c in self.hc.calls if c[0] == "run"][-1]
+        self.assertEqual(run[4:], ("--on", "mini", "--cwd", "/Users/x", "--label", "space=fresh"))
+        listing_came(self, self.side)
+        self.assertEqual(self.side.cur, "space:fresh")  # mini runs a terminal now: the spaces are its spaces
+        self.assertEqual(hcgui.machine_of(hcgui.current_target(self.win)), "mini")
+
+    def test_s_says_so_and_starts_nothing_while_that_server_does_not_answer(self):
+        for error, said in ((hc_error("machine_unreachable", "mini: not connected"), "new space: mini: not connected"),
+                            (subprocess.TimeoutExpired("hc", 15.0), "new space: mini: hc did not answer")):
+            for typed in ("~/dev/api", "api"):  # a folder, a name
+                with mock.patch.object(hcgui, "probe_folder", side_effect=error):
+                    self.key("s")
+                    self.type(typed)
+                self.assertEqual(self.side.notice.current(), said, typed)
+                self.assertIn(said, " ".join(line.strip() for line in self.scr.lines()), typed)  # whole, on two lines
+        self.assertFalse(any(c[0] == "run" for c in self.hc.calls))
+
     # add a rig -------------------------------------------------------------------------------------------------
     def test_add_rig_asks_twice_then_starts_a_terminal_on_this_mac_and_shows_it(self):
         self.go(hcgui.ADD_RIG)
@@ -5025,10 +6067,288 @@ class ActionTests(unittest.TestCase):
         run = [c for c in self.hc.calls if c[0] == "run"][-1]
         self.assertEqual(list(run), hcgui.add_rig_args(hcgui.HC, "me@host:2222", "harry", str(Path.home())))
         address = hcgui.current_target(self.win)
-        self.assertEqual(self.side.group_of(address).key, "space:home")  # this Mac is the home machine here
         focus.assert_called_once()  # the keyboard goes there: the questions are answered in that terminal
+        listing_came(self, self.side)
+        self.assertEqual(self.side.group_of(address).key, "space:home")  # this Mac is the home machine here
         self.assertIn(self.side.cursor, (hcgui.Item("agent", "space:home", address),
                                          hcgui.Item("group", "space:home", "")))
+
+    def n_with(self, waiting, fails=False, full=False, on="space:dev"):
+        """n on the space "dev" (or `on`) while t4 is shown, with `waiting` pressed and typed while hc starts the shell
+        (or does not: `fails`). Then the loop's next rounds read what is left. Returns the keys left for them, what
+        was typed and what was pasted into the view, each with the terminal shown then, and the `hc run` calls made.
+        `full`: the disk is full from the moment hc is asked, and a key that cannot save says so, as in the loop."""
+        hcgui.show("t4", self.win)
+        self.side.sync()
+        self.go(hcgui.Item("group", on, ""))
+        self.side.forward_until = 0.0
+        real, typed, pasted, runs = self.hc.__call__, [], [], []
+        disk = full_disk(self) if full else [False]
+
+        def run(*args, **kw):
+            if args[0] == "run":
+                runs.append(args)
+                if len(runs) == 1:  # while the first one is asked for
+                    self.scr.typed = list(waiting)
+                    disk[0] = full
+                if fails:
+                    raise hc_error("machine_unreachable", "mini: not connected")
+            return real(*args, **kw)
+
+        def press(key):
+            try:
+                self.side.on_key(key)
+            except OSError as exc:
+                if not full:
+                    raise
+                hcgui.unsaved(self.side.notice, exc, "sidebar", self.win)
+
+        with mock.patch.multiple(
+                hcgui, run_hc=run, focus_view=mock.DEFAULT,
+                send_keys_to_view=lambda keys, win, pane="": typed.append(
+                    (bytes(k for k in keys if k < 256), hcgui.current_target(win))),
+                paste_to_view=lambda text, win: pasted.append((text, hcgui.current_target(win))) or True):
+            press(ord("n"))
+            left = list(self.scr.typed)
+            while self.scr.typed:
+                press(self.scr.typed.pop(0))
+        disk[0] = False
+        return left, typed, pasted, runs
+
+    def test_single_keys_and_presses_made_while_a_shell_starts_are_dropped(self):
+        """hc needs a while for a server far away, and what is pressed meanwhile is read only after its answer: a
+        second n started a second shell, "cd" and enter folded the sidebar and asked to delete the space, q hid
+        it."""
+        paste = [27, *b"[200~echo a", *hcgui.PASTE_END]
+        for waiting, pastes in ((b"nn", 0), (b"cd\n", 0), (b"ls\n", 0), (b"pwd\n", 0), (b"q", 0),
+                                ([hcgui.curses.KEY_MOUSE, ord("n"), 10, 27, ord("n")], 0),
+                                ([ord("n"), *paste, 10, ord("n")], 1)):  # the keys before a paste and after it
+            left, typed, pasted, runs = self.n_with(waiting)
+            new = self.hc.terms[-1]["address"]
+            self.assertEqual((left, typed, len(pasted), len(runs)), ([], [], pastes, 1), waiting)
+            self.assertEqual((hcgui.current_target(self.win), self.side.prompt, self.side.mode), (new, None, "open"))
+            self.assertEqual(self.side.notice.current(), "")
+
+    def test_words_and_a_paste_made_while_a_shell_starts_reach_the_new_shell(self):
+        """Words typed at once and a paste were meant for the new shell, which is shown by the time they are read."""
+        _, typed, pasted, runs = self.n_with(b"cd foo\n")
+        new = self.hc.terms[-1]["address"]
+        self.assertEqual((typed, pasted, len(runs)), ([(b"cd foo\n", new)], [], 1))
+        _, typed, pasted, runs = self.n_with([27, *b"[200~echo a\necho b", *hcgui.PASTE_END])
+        new = self.hc.terms[-1]["address"]
+        self.assertEqual((typed, pasted, len(runs)), ([], [("echo a\necho b", new)], 1))
+        self.assertEqual(hcgui.current_target(self.win), new)
+        # a single key typed right before words waits with them and is read as their first character: it goes to
+        # the new shell in front of them, and here a second n starts no second shell
+        _, typed, pasted, runs = self.n_with(b"nmake test\n")
+        new = self.hc.terms[-1]["address"]
+        self.assertEqual((typed, pasted, len(runs)), ([(b"nmake test\n", new)], [], 1))
+
+    def test_a_second_press_just_after_a_shell_started_acts_on_no_row(self):
+        """A double click on "New terminal here" with an hc that needs longer than the first press keeps presses
+        away: the second press was read after the new shell was shown, and showed the row under the menu entry."""
+        self.hc.terms.append(term("t7", "/Users/x/dev/web", "zsh", "w1"))
+        self.side.refresh_once()
+        hcgui.show("t4", self.win)
+        self.side.sync()
+        self.side.draw()
+        self.click(5, self.line_of(hcgui.Item("group", "space:home", "")), 3)
+        box = self.side.menu_at
+        entry = next(i for i, e in enumerate(self.side.menu.entries) if e.action == "new")
+        self.assertEqual(self.side.rows[box.entry_y(entry)], hcgui.Item("group", "space:web", ""))  # the row under it
+        clock, real = [1000.0], self.hc.__call__
+
+        def slow(*args, **kw):
+            if args[0] == "run":
+                clock[0] += 0.6
+            return real(*args, **kw)
+
+        self.side.mouse_quiet = 0.0
+        with mock.patch.object(hcgui.time, "monotonic", lambda: clock[0]), mock.patch.object(hcgui, "run_hc", slow), \
+                mock.patch.object(hcgui, "focus_view"), pressed(box.left + 3, box.entry_y(entry)):
+            self.side.on_key(hcgui.curses.KEY_MOUSE)
+            new = self.hc.terms[-1]["address"]
+            self.assertEqual(hcgui.current_target(self.win), new)
+            clock[0] += 0.1
+            self.side.on_key(hcgui.curses.KEY_MOUSE)  # the second press, read now
+            self.assertEqual(hcgui.current_target(self.win), new)
+            clock[0] += 1.0
+            self.side.on_key(hcgui.curses.KEY_MOUSE)  # later, a click of its own: that row
+            self.assertEqual(hcgui.current_target(self.win), "t7")
+
+    def test_typed_while_a_shell_did_not_start_is_dropped(self):
+        """No new shell for the words: they do not go to the terminal shown before, and a second n does not ask a
+        server that gives no answer a second time."""
+        for waiting in (b"cd foo\n", b"nn", [27, *b"[200~echo a\necho b", *hcgui.PASTE_END]):
+            left, typed, pasted, runs = self.n_with(waiting, fails=True)
+            self.assertEqual((left, typed, pasted, len(runs)), ([], [], [], 1), waiting)
+            self.assertEqual((hcgui.current_target(self.win), self.side.notice.current()),
+                             ("t4", "new: mini: not connected"))
+        for answer, said in ((hc_error("machine_unreachable", "mini: not connected"), "new space: mini: not connected"),
+                             (("/Users/x", False), "no folder ~/dev/api")):  # s: the look at the folder says no
+            def look(*args, **kw):
+                self.scr.typed = [*b"cd foo", 10]  # typed while the server was asked
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+            typed = []
+            with mock.patch.multiple(hcgui, probe_folder=look,
+                                     send_keys_to_view=lambda keys, win, pane="": typed.append(bytes(keys))):
+                self.key("s")
+                self.type("~/dev/api")
+                left = list(self.scr.typed)
+                while self.scr.typed:
+                    self.side.on_key(self.scr.typed.pop(0))
+            self.assertEqual((left, typed, self.side.notice.current()), ([], [], said))
+
+    def test_typed_while_a_shell_started_that_cannot_be_shown_is_dropped(self):
+        """A full disk: hc starts the shell, the pick cannot be written, and the terminal shown before stays. Words
+        and a paste meant for the new shell went into that one, enter included, and each n that waited started one
+        more shell. The same when the space it was started from is not the one of the tabs: that cannot be saved
+        either, before anything is shown."""
+        for on in ("space:dev", "space:home"):
+            for waiting in (b"cd foo; rm x\n", b"nn", [27, *b"[200~echo a\necho b", *hcgui.PASTE_END]):
+                self.side.set_current("space:dev")
+                left, typed, pasted, runs = self.n_with(waiting, full=True, on=on)
+                self.assertEqual((left, typed, pasted, len(runs)), ([], [], [], 1), (on, waiting))
+                self.assertEqual((hcgui.current_target(self.win), self.side.notice.current()),
+                                 ("t4", "cannot save: No space left on device"), (on, waiting))
+
+    def test_a_terminal_picked_while_a_new_one_starts_stays_shown(self):
+        # `hc run` and the listing after it take a while, and the tab bar is another program: a tab picked there
+        # meanwhile is where the person types now, and a new shell shown over it would run the rest of the line
+        real = self.hc.__call__
+
+        def picks(step):
+            def run(*args, **kw):
+                out = real(*args, **kw)
+                if args[0] == step:
+                    self.scr.typed = [*b"make test", 10]  # typed on for the new shell, then the change of mind:
+                    hcgui.show("t4", self.win)  # as a click on a tab does
+                return out
+            return mock.patch.object(hcgui, "run_hc", run)
+
+        def started():
+            self.assertEqual(hcgui.current_target(self.win), "t4")
+            self.assertEqual(self.scr.typed, [])  # not left to go to the picked terminal, as words typed at once
+            new = self.hc.terms[-1]["address"]
+            self.assertEqual(self.side.notice.current(), f"started {new}, not shown")
+            listing_came(self, self.side)
+            self.assertIsNotNone(self.side.group_of(new))  # started and listed: only not shown
+            hcgui.show("t2", self.win)
+            return new
+
+        dev = hcgui.Item("group", "space:dev", "")
+        self.go(dev)
+        self.key(10)
+        self.assertEqual(hcgui.current_target(self.win), "t2")
+        with mock.patch.object(hcgui, "focus_view") as focus:
+            with picks("run"):
+                self.key("n")
+            self.assertEqual(self.hc.infos[started()]["labels"], {"space": "dev"})
+            self.assertEqual(self.side.cursor, dev)
+            self.go(hcgui.ADD_RIG)
+            with picks("run"):
+                self.key(10)
+                self.type("me@host")
+                self.type("harry")
+            self.assertEqual(self.hc.find(started())["agent"], "sh")
+            focus.assert_not_called()  # the keyboard stays where the person put it
+            self.go(dev)
+            self.key("n")  # nothing picked meanwhile: shown, with the keyboard, as before
+            self.assertEqual(hcgui.current_target(self.win), self.hc.terms[-1]["address"])
+            focus.assert_called_once_with(self.win)
+            focus.reset_mock()
+            hcgui.show("t2", self.win)
+            with picks("exec"):  # s looks on the home machine first: a pick during that wait counts too
+                self.key("s")
+                self.type("docs")
+            self.assertEqual(self.hc.infos[started()]["labels"], {"space": "docs"})
+            focus.assert_not_called()
+
+    # a listing that is running ---------------------------------------------------------------------------------
+    def test_n_does_not_wait_for_a_listing_that_is_running(self):
+        """The sidebar stood still, on "starting a shell…", until the listing had ended, and did one of its own."""
+        dev = hcgui.Item("group", "space:dev", "")
+        self.go(hcgui.Item("group", "space:other", ""))
+        self.key(10)
+        self.go(dev)
+        with mock.patch.object(hcgui, "focus_view") as focus:
+            self.assertTrue(while_a_listing_runs(self.side, lambda: self.side.on_key(ord("n"))))
+            new = self.hc.terms[-1]["address"]
+            self.assertEqual(hcgui.current_target(self.win), new)  # shown at once, with the keyboard
+            focus.assert_called_once_with(self.win)
+        self.assertEqual(self.side.notice.current(), "")
+        self.assertEqual(self.side.cur, "space:dev")  # the space it was started from: its tabs, also before it is one
+        listing_came(self, self.side)
+        self.assertEqual(self.side.cur, "space:dev")
+        self.assertIn(new, [t["address"] for t in hcgui.read_snapshot(self.win)["tabs"]])
+        self.assertEqual(self.side.cursor, dev)
+
+    def test_a_delete_does_not_wait_for_a_listing_that_is_running(self):
+        self.go(hcgui.Item("agent", "space:dev", "t2"))
+        self.key(10, "d")
+        self.held()
+        self.assertTrue(while_a_listing_runs(self.side, lambda: self.side.on_key(ord("y"))))
+        self.assertEqual(self.ends(), hcgui.end_steps("t2"))
+        self.assertNotIn("t2", [t.address for t in self.side.all_terms()])  # its row is gone at once
+        self.assertEqual(self.side.cursor, hcgui.Item("agent", "space:dev", "t1"))
+        self.assertEqual(hcgui.current_target(self.win), "t3")  # the first tab left
+        self.assertTrue(listing_came(self, self.side))  # every label is asked again, as before
+        self.assertEqual(self.side.cursor, hcgui.Item("agent", "space:dev", "t1"))
+
+    def test_forgetting_a_server_does_not_wait_for_a_listing_either(self):
+        self.go(hcgui.Item("group", "rig:vps", ""))
+        self.key("d", *"vps")
+        self.assertTrue(while_a_listing_runs(self.side, lambda: self.side.on_key(10)))
+        self.assertNotIn("rig:vps", [g.key for g in self.side.everything()])
+        self.assertNotIn("vps/t1", [t.address for t in self.side.known_terms()])
+        self.assertEqual(self.side.cursor, hcgui.Item("group", "rig:spare", ""))  # the last server: the one before
+        self.assertTrue(listing_came(self, self.side))
+        self.assertNotIn("rig:vps", [g.key for g in self.side.everything()])
+
+    def test_a_move_and_a_role_do_not_wait_for_a_listing_either(self):
+        self.go(hcgui.Item("agent", "space:dev", "t2"))
+        self.key(10, "m", *"other")
+        self.assertTrue(while_a_listing_runs(self.side, lambda: self.side.on_key(10)))
+        self.assertEqual((self.hc.infos["t2"]["labels"], self.side.notice.current()), ({"space": "other"}, ""))
+        self.assertTrue(listing_came(self, self.side))  # its label is asked again: the row and the tabs follow
+        self.assertEqual((self.side.cur, self.side.cursor_item()), ("space:other", hcgui.Item("agent", "space:other",
+                                                                                            "t2")))
+        self.assertTrue(while_a_listing_runs(self.side, lambda: self.side.set_role("t2", "writes the tests")))
+        self.assertEqual(self.side.notice.current(), "role set for its next prompt")
+        with self.side.lock:
+            self.assertEqual(self.side.infos["t2"].role, "writes the tests")  # known at once, for the menu
+        self.assertTrue(listing_came(self, self.side))
+        with self.side.lock:
+            self.assertEqual(self.side.infos["t2"].role, "writes the tests")
+
+    def test_a_listing_that_fails_leaves_the_asked_for_labels_due(self):
+        """m asks the refresh thread for a round that reads every label again. When `hc ls` gives no answer in that
+        one round, the next round that works reads them: the agent is not left under its old space until the labels
+        are due by themselves, half a minute later."""
+        self.go(hcgui.Item("agent", "space:dev", "t2"))
+        self.key("m", *"zoo", 10)
+        self.assertEqual(self.hc.infos["t2"]["labels"], {"space": "zoo"})
+        real = self.hc.__call__
+
+        def silent(*args, **kw):
+            if args[:2] == ("ls", "--json"):
+                raise subprocess.TimeoutExpired("hc", 10.0)
+            return real(*args, **kw)
+
+        with self.side.lock:  # as refresh_forever takes it
+            full, self.side.full_due = self.side.full_due, False
+        with mock.patch.object(hcgui, "run_hc", silent):
+            self.side.refresh_once(full)
+        self.assertEqual((full, self.side.full_due, self.side.error), (True, True, "hc did not answer"))
+        self.assertEqual(self.side.group_of("t2").key, "space:dev")
+        self.assertTrue(listing_came(self, self.side))
+        self.assertEqual((self.side.group_of("t2").key, self.side.full_due), ("space:zoo", False))
+        with mock.patch.object(hcgui, "run_hc", silent):
+            self.side.refresh_once()  # a round of its own that fails asks for nothing more
+        self.assertFalse(self.side.full_due)
 
     def test_add_rig_refuses_bad_input_before_hc(self):
         for target in ("x;rm -rf ~", "-oProxyCommand=x", "a b", "hоst"):
@@ -5199,6 +6519,26 @@ class ActionTests(unittest.TestCase):
             self.key("d", "n")  # d typed: the sidebar had the keyboard on purpose, and keeps it
             self.assertEqual(self.side.notice.current(), hcgui.DELETE_NO)
             focus.assert_not_called()
+            ask_by_menu(hcgui.ADD_RIG, "add_rig")  # two questions: the second one is from that right click too
+            self.type("me@host")
+            self.assertEqual((self.side.prompt.kind, self.side.prompt.by_mouse), ("rig_name", True))
+            focus.assert_not_called()  # the second question has the keyboard
+            self.key(27)
+            self.assertIsNone(self.side.prompt)
+            focus.assert_called_once_with(self.win)
+            focus.reset_mock()
+            ask_by_menu(hcgui.ADD_RIG, "add_rig")
+            self.type("me@host")
+            self.type("Bad Name")  # refused at the second question: the keyboard goes back as well
+            self.assertEqual(self.side.notice.current(), "name: a-z 0-9 _ -, a letter first, 32 at most")
+            focus.assert_called_once_with(self.win)
+            focus.reset_mock()
+            self.go(hcgui.ADD_RIG)
+            self.key(10)  # asked with a key: the second question keeps the keyboard in the sidebar after esc
+            self.type("me@host")
+            self.assertEqual((self.side.prompt.kind, self.side.prompt.by_mouse), ("rig_name", False))
+            self.key(27)
+            focus.assert_not_called()
 
     def test_delete_asks_again_when_what_ends_has_changed(self):
         self.go(hcgui.Item("group", "space:dev", ""))
@@ -5321,6 +6661,58 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(self.side.cursor, hcgui.Item("agent", "space:dev", "t2"))  # the agent before it
         self.assertEqual(hcgui.current_target(self.win), "t2")  # dev still has a terminal: shown
 
+    def test_a_tab_picked_while_a_terminal_ends_stays_shown(self):
+        # ending takes a while (`hc wait`, then a full refresh), and the tab bar is another program: a tab picked
+        # there meanwhile is the one the person now types into
+        real = self.hc.__call__
+
+        def picks(*args, **kw):
+            out = real(*args, **kw)
+            if args[:2] == ("wait", "t2"):
+                hcgui.show("t1", self.win)  # as a click on tracker's tab does
+            return out
+
+        self.go(hcgui.Item("agent", "space:dev", "t2"))
+        self.key(10)
+        self.assertEqual(hcgui.current_target(self.win), "t2")
+        self.key("d")
+        self.held()
+        with mock.patch.object(hcgui, "run_hc", picks):
+            self.key("y")
+        self.assertEqual(self.ends(), hcgui.end_steps("t2"))
+        self.assertNotIn("t2", [t.address for t in self.side.all_terms()])
+        self.assertEqual(hcgui.current_target(self.win), "t1")  # not t1f, the first tab left
+        self.go(hcgui.Item("agent", "space:dev", "t1"))  # no pick meanwhile: the view moves on by itself, as before
+        self.key("d")
+        self.held()
+        self.key("y")
+        self.assertEqual(hcgui.current_target(self.win), "t3")
+
+    def test_end_terminal_on_another_server_lists_its_children_too(self):
+        self.hc.terms.append(term("vps/t2", "/home/v", "claude-code", "helper", "working"))
+        self.hc.terms.append(term("vps/t3", "/home/v", "codex", "job"))  # neither Claude Code nor a shell
+        self.hc.infos["vps/t2"] = {"parent": "t1"}  # the bare id, as hc reports it: started from v1, ends with it
+        self.hc.infos["vps/t3"] = {"parent": "t1"}
+        self.side.refresh_once(full=True)
+        item = hcgui.Item("agent", "rig:vps", "vps/t1")
+        self.assertEqual(self.side.delete_question(item).title,
+                         "end v1? ends 3: v1 (claude-code), helper (claude-code), job (codex).")
+        self.assertEqual(self.side.infos["vps/t2"].space, "")  # spaces stay the home machine's
+        self.side.set_current("rig:vps")  # the tab bar's Close asks with the same list (the snapshot's "ends")
+        self.side.sync()
+        tab = next(t for t in hcgui.read_snapshot(self.win)["tabs"] if t["address"] == "vps/t1")
+        self.assertEqual(tab["ends"], [["vps/t2", "helper", "claude-code"], ["vps/t3", "job", "codex"]])
+        self.hc.infos["vps/t3"]["dies"] = False  # started with --outlive-parent: it stays
+        self.side.refresh_once(full=True)
+        self.assertEqual(self.side.delete_question(item).title,
+                         "end v1? ends 2: v1 (claude-code), helper (claude-code).")
+        self.hc.infos["vps/t2"]["parent"] = "vps/t1"  # the stand-in's kill goes by the full address
+        self.go(item)
+        self.key("d")
+        self.held()
+        self.key("y")
+        self.assertEqual(self.ends(), hcgui.end_steps("vps/t1") + hcgui.end_steps("vps/t2"))
+
     def test_end_an_unnamed_terminal_and_the_last_one_leaves_nothing(self):
         self.hc.terms.append(term("t20", "/Users/x/dev/solo", "python3"))
         self.side.refresh_once()
@@ -5355,6 +6747,7 @@ class ActionTests(unittest.TestCase):
                 raise hc_error("unreachable", "core went away")
             return real(*args, **kw)
 
+        hcgui.change_names({"space:dev": "Main", "term:t3": "Mine", "term:t1": "tr"}, self.state)
         self.go(hcgui.Item("group", "space:dev", ""))
         self.key("d")
         self.held()
@@ -5363,6 +6756,108 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(self.side.notice.current(), "end: 1 of 3 failed, t3: core went away")
         self.assertTrue(self.side.notice.bad)
         self.assertIn(("rm", "t1"), self.hc.calls)
+        # the names of what ended went; the terminal that still runs keeps its name, and its space too
+        self.assertEqual(hcgui.read_names(self.state), {"space:dev": "Main", "term:t3": "Mine"})
+
+    def test_a_terminal_that_outlives_its_kill_keeps_its_name_and_the_view(self):
+        """Delete space, and the program of one of its three terminals goes on running after its kill: the wait for
+        it is over, it is not removed, and the other two end."""
+        self.hc.slow.add("t2")
+        hcgui.change_names({"space:dev": "Main", "term:t2": "Mine", "term:t1": "tr"}, self.state)
+        self.go(hcgui.Item("group", "space:dev", ""))
+        self.key(10)
+        self.assertEqual(hcgui.current_target(self.win), "t2")
+        gen = (self.win / "gen").read_text()
+        self.key("d")
+        self.held()
+        self.key("y")
+        self.assertEqual(self.side.notice.current(), "end: 1 of 3 failed, t2: still running")
+        self.assertTrue(self.side.notice.bad)
+        self.assertEqual([c[0] for c in self.ends() if c[1] == "t2"], ["keep", "kill", "wait"])  # and no rm of it
+        self.assertIn(("rm", "t1"), self.hc.calls)
+        self.assertIn(("rm", "t3"), self.hc.calls)
+        # it still runs: its name and its space's stay, and so does the view
+        self.assertEqual(hcgui.read_names(self.state), {"space:dev": "Main", "term:t2": "Mine"})
+        self.assertEqual((hcgui.current_target(self.win), (self.win / "gen").read_text()), ("t2", gen))
+        self.assertEqual([t.address for t in self.side.find_group("space:dev").terms], ["t2"])
+        self.assertEqual(self.side.cursor, hcgui.Item("group", "space:dev", ""))
+
+    def test_a_delete_that_ended_nothing_keeps_every_name_and_the_view(self):
+        hcgui.change_names({"space:dev": "Main", "term:t2": "Mine"}, self.state)
+        self.go(hcgui.Item("group", "space:dev", ""))
+        self.key(10)
+        self.assertEqual(hcgui.current_target(self.win), "t2")
+        gen = (self.win / "gen").read_text()
+        self.key("d")
+        self.held()
+        real = self.hc.__call__
+
+        def silent(*args, **kw):
+            if args[0] in ("keep", "kill", "wait", "rm"):
+                raise subprocess.TimeoutExpired("hc", kw.get("timeout", 10.0))
+            return real(*args, **kw)
+
+        with mock.patch.object(hcgui, "run_hc", silent):
+            self.key("y")
+        self.assertTrue(self.side.notice.current().startswith("end: 3 of 3 failed, "), self.side.notice.current())
+        self.assertEqual(hcgui.read_names(self.state), {"space:dev": "Main", "term:t2": "Mine"})
+        self.assertEqual((hcgui.current_target(self.win), (self.win / "gen").read_text()), ("t2", gen))
+        self.assertEqual(len(self.side.find_group("space:dev").terms), 3)
+        # the cursor stays on the row that is still there: d again asks for the same space, not for its neighbour
+        self.assertEqual(self.side.cursor, hcgui.Item("group", "space:dev", ""))
+        self.go(hcgui.Item("agent", "space:dev", "t1"))
+        self.key("d")
+        self.held()
+        with mock.patch.object(hcgui, "run_hc", silent):
+            self.key("y")
+        self.assertEqual(self.side.notice.current(), "end: 1 of 1 failed, t1: hc did not answer")
+        self.assertEqual(self.side.cursor, hcgui.Item("agent", "space:dev", "t1"))
+
+    def test_an_agent_that_could_not_be_ended_keeps_the_cursor_when_it_changed_section_meanwhile(self):
+        """The wait for its end takes seconds. It stopped working meanwhile, and its row went from "agents" to "needs
+        you": the cursor is on that row, not on the next agent's, and d again asks for the same agent."""
+        hcgui.show("t4", self.win)
+        self.side.sync()
+        self.hc.slow.add("t2")  # it outlives its kill
+        self.go(hcgui.Item("agent", "space:dev", "t2"))
+        real = self.hc.__call__
+
+        def run(*args, **kw):
+            if args[0] == "wait":
+                at = self.hc.terms.index(self.hc.find("t2"))
+                self.hc.terms[at] = {**self.hc.terms[at], "status": "error"}  # a copy: TERMS is every test's
+                listing = threading.Thread(target=self.side.refresh_once)  # the refresh thread's round
+                listing.start()
+                listing.join(5)
+            return real(*args, **kw)
+
+        with mock.patch.object(hcgui, "run_hc", run):
+            self.key("d")
+            self.held()
+            self.key("y")
+        self.assertEqual(self.side.notice.current(), "end: 1 of 1 failed, t2: still running")
+        self.assertEqual(self.side.cursor, hcgui.Item("needs", "", "t2"))
+        self.key("d")
+        self.assertEqual((self.side.prompt.kind, self.side.prompt.address), ("delete", "t2"))
+
+    def test_a_delete_asks_a_machine_that_gives_no_answer_only_once(self):
+        asked = []
+        real = self.hc.__call__
+
+        def silent(*args, **kw):
+            if args[0] in ("keep", "kill", "wait", "rm"):
+                asked.append(args)
+                raise subprocess.TimeoutExpired("hc", kw["timeout"])
+            return real(*args, **kw)
+
+        self.go(hcgui.Item("group", "space:dev", ""))
+        self.key("d")
+        self.held()
+        with mock.patch.object(hcgui, "run_hc", silent):
+            self.key("y")
+        self.assertEqual(asked, [("keep", "t2", "--off")])  # one wait, not one for each of the three
+        self.assertEqual(self.side.notice.current(), "end: 3 of 3 failed, t2: hc did not answer")
+        self.assertEqual(len(self.side.find_group("space:dev").terms), 3)
 
     def test_forget_server(self):
         hcgui.change_names({"rig:vps": "Harry", "space:dev": "Main"}, self.state)
@@ -5377,6 +6872,49 @@ class ActionTests(unittest.TestCase):
         self.assertNotIn("rig:vps", [g.key for g in self.side.everything()])
         self.assertEqual(hcgui.read_names(self.state), {"space:dev": "Main"})
         self.assertEqual(self.side.cursor, hcgui.Item("group", "rig:mini", ""))  # the next server
+
+    def test_keys_typed_while_a_server_is_not_forgotten_are_dropped(self):
+        real = self.hc.__call__
+
+        def down(*args, **kw):
+            if args[:2] == ("machine", "rm"):
+                self.scr.typed = [*b"sdocs", 10]  # typed on during the wait
+                raise hc_error("machine_unreachable", "vps: not connected")
+            return real(*args, **kw)
+
+        self.go(hcgui.Item("group", "rig:vps", ""))
+        self.key("d")
+        with mock.patch.object(hcgui, "run_hc", down):
+            self.type("vps")
+        self.assertEqual(self.side.notice.current(), "forget: vps: not connected")
+        self.assertEqual(self.scr.typed, [])  # not left for the next round: no "new space" asked, nothing typed on
+        self.assertIn("rig:vps", [g.key for g in self.side.everything()])
+
+    def test_a_paste_made_while_a_server_is_forgotten_or_a_shell_starts_is_dropped_whole(self):
+        """Longer than the keys read at once: none of it is left for the next rounds, where its rest would be typed
+        into the shown terminal."""
+        real, down = self.hc.__call__, [True]
+
+        def slow(*args, **kw):
+            if args[:2] == ("machine", "rm") or args[0] == "run":
+                self.scr.typed = waiting_paste()  # pasted during the wait
+                if args[0] == "run":
+                    hcgui.show("t4", self.win)  # and another terminal picked: what is typed now is meant for it
+                elif down[0]:
+                    raise hc_error("machine_unreachable", "vps: not connected")
+            return real(*args, **kw)
+
+        with mock.patch.object(hcgui, "run_hc", slow):
+            for said in ("forget: vps: not connected", ""):
+                self.go(hcgui.Item("group", "rig:vps", ""))
+                self.key("d")
+                self.type("vps")
+                self.assertEqual((self.scr.typed, self.side.notice.current()), ([], said))
+                down[0] = False
+            self.go(hcgui.Item("group", "space:dev", ""))
+            self.key("n")
+            self.assertEqual((self.scr.typed, hcgui.current_target(self.win)), ([], "t4"))
+        self.assertNotIn("rig:vps", [g.key for g in self.side.everything()])
 
     def test_forget_needs_the_name_and_never_offers_this_mac_or_home(self):
         self.go(hcgui.Item("group", "rig:vps", ""))
@@ -5424,11 +6962,12 @@ class ScriptTests(unittest.TestCase):
         self.assertIn('"$py sidebar"', text)
         self.assertIn('"$py tabs"', text)
 
-    def setup_report(self, machines=(), zshrc="", pi=None, pi_at=".pi/agent", beside="", named=True, **env):
+    def setup_report(self, machines=(), zshrc="", pi=None, pi_at=".pi/agent", beside="", named=True, cwd=None,
+                     **env):
         """The last part of build.sh (its setup report), run alone with a stand-in hc and HOME. `pi`: Pi is on that
         Mac, with (True) or without hcGUI's extension; its folder is `pi_at` under HOME (another one than Pi's usual
         is named to it as Pi takes it, PI_CODING_AGENT_DIR; `named` False: only by `zshrc`), with a file `beside` in
-        its extensions."""
+        its extensions. `cwd`: the folder the shell is in when it runs."""
         text = (ROOT / "build.sh").read_text()
         part = text[text.index("# What is set up and what is left"):]
         with tempfile.TemporaryDirectory() as home:
@@ -5447,9 +6986,119 @@ class ScriptTests(unittest.TestCase):
             environ = {"PATH": "/usr/bin:/bin", "HOME": home, **env}
             if pi_at != ".pi/agent" and named:
                 environ["PI_CODING_AGENT_DIR"] = str(Path(home) / pi_at)
-            out = subprocess.run(["/bin/sh", "-c", part], env=environ, capture_output=True, text=True, timeout=30)
+            out = subprocess.run(["/bin/sh", "-c", part], env=environ, capture_output=True, text=True, timeout=30,
+                                 cwd=cwd)
         self.assertEqual(out.returncode, 0, out.stderr)
         return out.stdout
+
+    def build_part(self, first, last, before="", **env):
+        """A part of build.sh run alone, as build.sh runs it (sh -eu): from the line that starts with `first` to the
+        next line `last`, after the lines `before` (what the part needs from the lines above it)."""
+        text = (ROOT / "build.sh").read_text()
+        start = text.index("\n" + first) + 1
+        part = text[start:text.index("\n" + last + "\n", start) + len(last) + 2]
+        return subprocess.run(["/bin/sh", "-eu", "-c", before + part], env={"PATH": "/usr/bin:/bin", **env},
+                              capture_output=True, text=True, timeout=30)
+
+    def test_build_reads_tmuxs_and_ghosttys_version(self):
+        """Too old: it stops and says which version is needed. A version it cannot read: a note, and it goes on."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmux = Path(tmp) / "tmux"
+            tmux.write_text('#!/bin/sh\necho "$SAYS"\n')
+            tmux.chmod(0o755)
+            for says, code, words in (
+                    ("tmux 3.5a", 0, ""), ("tmux 3.5", 0, ""), ("tmux 3.10", 0, ""), ("tmux 4.0", 0, ""),
+                    ("tmux 3.4", 1, "hcGUI: tmux 3.5 or newer needed, found tmux 3.4 (brew upgrade tmux)\n"),
+                    ("tmux 2.9a", 1, "hcGUI: tmux 3.5 or newer needed, found tmux 2.9a (brew upgrade tmux)\n"),
+                    ("tmux next-3.7", 0, "hcGUI: note: could not read tmux's version (tmux next-3.7); 3.5 or newer "
+                                         "is needed\n"),
+                    ("tmux master", 0, "hcGUI: note: could not read tmux's version (tmux master); 3.5 or newer is "
+                                       "needed\n")):
+                out = self.build_part('tv=$("$tmux" -V', "esac", f"tmux={shlex.quote(str(tmux))}\n", SAYS=says)
+                self.assertEqual((out.returncode, out.stderr, out.stdout), (code, words, ""), says)
+        # Ghostty's version as its Info file has it; `defaults` is a function here, so the real one is not asked
+        before = 'ghostty=/Applications/Ghostty.app\ndefaults() { [ -z "$SAYS" ] || echo "$SAYS"; }\n'
+        for says, code, words in (
+                ("1.3.0", 0, ""), ("1.4.0", 0, ""), ("1.10.1", 0, ""), ("2.0", 0, ""), ("2", 0, ""),
+                ("1.3.0-dev", 0, ""),
+                ("1.2.3", 1, "hcGUI: Ghostty 1.3.0 or newer needed, found 1.2.3 (/Applications/Ghostty.app)\n"),
+                ("0.9", 1, "hcGUI: Ghostty 1.3.0 or newer needed, found 0.9 (/Applications/Ghostty.app)\n"),
+                ("", 0, "hcGUI: note: could not read Ghostty's version (''); 1.3.0 or newer is needed\n"),
+                ("tip-abc", 0, "hcGUI: note: could not read Ghostty's version ('tip-abc'); 1.3.0 or newer is "
+                               "needed\n")):
+            out = self.build_part("version=$(defaults read", "esac", before, SAYS=says)
+            self.assertEqual((out.returncode, out.stderr, out.stdout), (code, words, ""), says)
+
+    def test_a_failed_compile_keeps_the_old_app(self):
+        """The new app is made beside the old one, which goes only once the new one is there; what a failed compile
+        had written is removed."""
+        for compiles in (False, True):
+            with self.subTest(compiles=compiles), tempfile.TemporaryDirectory() as tmp:
+                apps, tools = Path(tmp) / "Applications", Path(tmp) / "bin"
+                (apps / "hcGUI.app").mkdir(parents=True)
+                (apps / "hcGUI.app" / "old").write_text("")
+                tools.mkdir()
+                # stands in for osacompile -o <app>: it takes the script, writes the app, and fails when told to
+                (tools / "osacompile").write_text('#!/bin/sh\ncat >"$SCRIPT"\nmkdir "$2" && : >"$2/new"\n'
+                                                  '[ "$COMPILES" = 1 ] || { echo "syntax error" >&2; exit 1; }\n')
+                (tools / "osacompile").chmod(0o755)
+                script = Path(tmp) / "script"
+                out = self.build_part('new="$apps/.hcgui-build-', "trap - EXIT",
+                                      f'apps={shlex.quote(str(apps))}\napp="$apps/hcGUI.app"\n',
+                                      PATH=f"{tools}:/usr/bin:/bin", COMPILES=str(int(compiles)), SCRIPT=str(script))
+                self.assertIn('tell application "Ghostty"', script.read_text())  # the whole script reached it
+                self.assertEqual(sorted(f.name for f in apps.iterdir()), ["hcGUI.app"])  # nothing half made stays
+                kept = sorted(f.name for f in (apps / "hcGUI.app").iterdir())
+                if compiles:
+                    self.assertEqual((out.returncode, out.stderr, kept), (0, "", ["new"]))
+                else:
+                    self.assertEqual((out.returncode, out.stderr, kept), (1, "syntax error\n", ["old"]))
+
+    def test_build_moves_the_state_folder_of_the_old_name_once(self):
+        part = 'old_state="$HOME/.local/state/mmini"', "fi"
+        with tempfile.TemporaryDirectory() as home:
+            state = Path(home) / ".local/state"
+            (state / "mmini").mkdir(parents=True)
+            (state / "mmini" / "names.json").write_text("{}\n")
+            out = self.build_part(*part, HOME=home)
+            self.assertEqual((out.returncode, out.stderr), (0, ""))
+            self.assertEqual(out.stdout, f"moved {state}/mmini to {state}/hcgui\n")
+            self.assertEqual(sorted(f.name for f in state.iterdir()), ["hcgui"])
+            self.assertEqual((state / "hcgui" / "names.json").read_text(), "{}\n")
+            # a folder of the old name that is there again, beside the new one: both stay as they are
+            (state / "mmini").mkdir()
+            (state / "mmini" / "width").write_text("40\n")
+            out = self.build_part(*part, HOME=home)
+            self.assertEqual((out.returncode, out.stdout, out.stderr), (0, "", ""))
+            self.assertEqual(sorted(f.name for f in (state / "hcgui").iterdir()), ["names.json"])
+            self.assertEqual(sorted(f.name for f in (state / "mmini").iterdir()), ["width"])
+        with tempfile.TemporaryDirectory() as home:  # a new install: nothing to move, nothing said
+            out = self.build_part(*part, HOME=home)
+            self.assertEqual((out.returncode, out.stdout, out.stderr, os.listdir(home)), (0, "", "", []))
+
+    def test_build_runs_no_python_file_of_the_folder_it_is_started_in(self):
+        """build.sh is started from any folder (`sh ~/.local/share/hcgui/build.sh`), a project's too: a json.py
+        there is not the json python3 loads for the list of servers."""
+        with tempfile.TemporaryDirectory() as project:
+            ran = Path(project) / "ran"
+            (Path(project) / "json.py").write_text(f"open({str(ran)!r}, 'w').close()\n")
+            out = self.setup_report(["box"], cwd=project)
+            self.assertFalse(ran.exists())
+            self.assertIn("home:   box, the only server", out)
+
+    def test_no_script_lets_python_look_in_the_shells_folder(self):
+        """`python3 -c` looks for a module in the folder the shell is in before its own: every such call is
+        `python3 -I -c`, which does not."""
+        for name in ("build.sh", "start.sh", "view.sh", "usage.sh", "role.sh"):
+            text = (ROOT / name).read_text()
+            self.assertNotRegex(text, r"python3 -c", name)
+        for name, calls in (("build.sh", 3), ("start.sh", 1), ("view.sh", 1)):
+            self.assertEqual((ROOT / name).read_text().count("python3 -I -c '"), calls, name)
+
+    def test_tmux_lets_a_program_set_the_clipboard_and_not_read_it(self):
+        lines = (ROOT / "hcgui.tmux.conf").read_text().splitlines()
+        self.assertIn("set -s set-clipboard on", lines)  # a selection and a program's own copy reach the terminal app
+        self.assertIn("set -sq get-clipboard off", lines)  # -q: a tmux before 3.7 does not know the option
 
     def test_build_ends_with_what_is_set_and_what_is_left(self):
         out = self.setup_report()
@@ -5463,11 +7112,139 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("servers: a b. If one of them is home: export HCGUI_FIRST=<name>", several)
         # from ~/.zshrc when the shell has none (an agent's shell may not read it), or from the shell
         out = self.setup_report(["a", "b"], 'export HCGUI_FIRST="b"\nexport HCGUI_MARKS="x=¹,y=²"\n')
-        self.assertIn("home:   b (HCGUI_FIRST)", out)
+        self.assertIn("home:   b (HCGUI_FIRST); a server is home only while a terminal runs there", out)
         self.assertIn("usage:  optional, set up on b", out)
         self.assertNotIn("marks:", out)
         self.assertIn("home:   a (HCGUI_FIRST)", self.setup_report(["a", "b"], "export HCGUI_FIRST=b\n",
                                                                HCGUI_FIRST="a"))
+
+    def test_build_reads_a_setting_with_a_space_from_zshrc(self):
+        """A value in quotes is read up to its closing quote: "this Mac" keeps this Mac the home machine beside one
+        server (first_machine), and the report then looks at this Mac's own usage lines."""
+        self.assertEqual(hcgui.first_machine(["box"], "this Mac"), hcgui.LOCAL)
+        for line in ('export HCGUI_FIRST="this Mac"\n', "export HCGUI_FIRST='this Mac'  # stays home\n"):
+            out = self.setup_report(["box"], line)
+            self.assertIn("home:   this Mac (HCGUI_FIRST)\n", out, line)
+            self.assertIn("usage:  off (optional)", out, line)
+            self.assertNotIn("set up on this", out, line)
+        out = self.setup_report(["box"], HCGUI_FIRST="this Mac")  # from the shell
+        self.assertIn("home:   this Mac (HCGUI_FIRST)\n", out)
+        self.assertIn("usage:  off (optional)", out)
+        # without quotes a value ends at a space or a comment, as the shell reads it
+        self.assertIn("home:   b (HCGUI_FIRST)", self.setup_report(["a", "b"], "export HCGUI_FIRST=b # the rig\n"))
+        self.assertIn("home:   a (HCGUI_FIRST)", self.setup_report(["a", "b"], 'export HCGUI_FIRST="b"\n'
+                                                               'export HCGUI_FIRST="a"\n'))  # the last line counts
+        out = self.setup_report(pi=True, pi_at="my pi/agent", named=False,
+                                zshrc='export PI_CODING_AGENT_DIR="$HOME/my pi/agent"\n')
+        self.assertIn("pi:     voice on for this Mac's Pi", out)
+        # without quotes, a backslash makes the next character part of the value, as the shell reads it
+        out = self.setup_report(["box"], "export HCGUI_FIRST=this\\ Mac\n")
+        self.assertIn("home:   this Mac (HCGUI_FIRST)\n", out)
+        self.assertIn("usage:  off (optional)", out)
+        self.assertIn("home:   b#1 (HCGUI_FIRST)", self.setup_report(["a"], "export HCGUI_FIRST=b\\#1 # the rig\n"))
+        self.assertIn("home:   a (HCGUI_FIRST)", self.setup_report(["a"], "export HCGUI_FIRST=a\\\n"))  # at the end
+        out = self.setup_report(pi=True, pi_at="my pi/agent", named=False,
+                                zshrc="export PI_CODING_AGENT_DIR=$HOME/my\\ pi/agent\n")
+        self.assertIn("pi:     voice on for this Mac's Pi", out)
+
+    def test_build_stops_at_a_python_before_3_9(self):
+        """build.sh checks the version README's table asks for: hcgui.py does not start with an older one."""
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp) / "python3"
+            old.write_text('#!/bin/sh\ncase "$*" in *version_info*) exit 1 ;; *--version*) echo "Python 3.8.9" ;; '
+                           'esac\n')
+            old.chmod(0o755)
+            out = self.build_part("command -v python3", "}", PATH=f"{tmp}:/usr/bin:/bin")
+            self.assertEqual(out.returncode, 1, out.stderr)
+            self.assertIn("hcGUI: python3 3.9 or newer needed, found Python 3.8.9", out.stderr)
+        out = self.build_part("command -v python3", "}")  # this Mac's own
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+
+    def test_the_documents_say_when_a_server_is_the_home_machine(self):
+        """The only server, or the one HCGUI_FIRST names, is the home machine only while a terminal of it is listed
+        (home_machine): README, SETUP-USAGE.md and build.sh's report say so."""
+        box = hcgui.first_machine(["box"], "")
+        self.assertEqual(hcgui.home_machine(hcgui.parse(ls(term("t1"))), box), hcgui.LOCAL)
+        self.assertEqual(hcgui.home_machine(hcgui.parse(ls(term("t1"), term("box/t1"))), box), "box")
+        readme = " ".join((ROOT / "README.md").read_text().split())
+        for words in ("Nothing: the server is the home machine while a terminal runs there",
+                      "A server is the home machine only while a terminal runs there; with none, this Mac is",
+                      "A new space (`s`) starts on the home server also while nothing runs there"):
+            self.assertIn(words, readme)
+        setup = " ".join((ROOT / "SETUP-USAGE.md").read_text().split())
+        self.assertIn("A server is the home machine only while a herdr-core terminal runs there", setup)
+        self.assertIn("home:   box, the only server, while a terminal runs there", self.setup_report(["box"]))
+        # beside one server this Mac stays home by its own name, as README's Setup and AGENTS.md have it
+        self.assertEqual(hcgui.first_machine(["box"], hcgui.LOCAL), hcgui.LOCAL)
+        self.assertEqual(hcgui.home_machine(hcgui.parse(ls(term("t1"), term("box/t1"))), hcgui.LOCAL), hcgui.LOCAL)
+        for name in ("README.md", "AGENTS.md"):
+            self.assertIn(f'`export HCGUI_FIRST="{hcgui.LOCAL}"`', (ROOT / name).read_text(), name)
+
+    def test_the_documents_say_that_hidden_servers_hide_their_agents(self):
+        """The servers section is hidden until it is shown, and while it is hidden the agents list has only the home
+        machine's agents (selectable_items): README and GUIDE.md say so, also for an agent on this Mac."""
+        with tempfile.TemporaryDirectory() as state:  # a first start: no file says "shown"
+            self.assertFalse(hcgui.read_servers_shown(Path(state)))
+        raw = ls(term("mini/t1", agent="claude-code", name="web", status="working"),
+                 term("vps/t1", "/home/me", "claude-code", "atlas", "working"),
+                 term("t1", "/Users/me/dev/app", "claude-code", "notes", "working"))
+        spaces, rigs = hcgui.build_groups(hcgui.parse(raw), "mini")
+        shown = [i.address for i in hcgui.selectable_items(spaces, rigs) if i.kind == "agent"]
+        hidden = [i.address for i in hcgui.selectable_items(spaces, rigs, servers=False) if i.kind == "agent"]
+        self.assertEqual(sorted(shown), ["mini/t1", "t1", "vps/t1"])
+        self.assertEqual(hidden, ["mini/t1"])
+        readme = " ".join((ROOT / "README.md").read_text().split())
+        self.assertIn("Hidden until shown (`v`), and with them the agents of every machine but the home machine, also "
+                      "this Mac's when a server is the home machine", readme)
+        self.assertIn("Listed by space, and by server while the servers are shown", readme)
+        guide = " ".join((ROOT / "GUIDE.md").read_text().split())
+        self.assertIn("and with them the agents of every machine but the home machine", guide)
+
+    def test_the_readme_says_what_hcgui_state_does_not_move(self):
+        """HCGUI_STATE moves the shared files only. The app makes each window's folder in the default folder
+        (build.sh's launcher), where view.sh sweeps only while the shared folder is that one; and the usage files are
+        read from the default folder (USAGE_SCRIPT) while usage.sh writes where the setting points."""
+        build = (ROOT / "build.sh").read_text()
+        self.assertIn('set stateDir to homeDir & ".local/state/hcgui"', build)
+        self.assertNotIn("HCGUI_STATE", build)
+        self.assertIn('[ "$(dirname "$state")" = "$shared" ] && sweep', (ROOT / "view.sh").read_text())
+        self.assertIn('"$HOME"/.local/state/hcgui/usage/', hcgui.USAGE_SCRIPT)
+        self.assertNotIn("HCGUI_STATE", hcgui.USAGE_SCRIPT)
+        self.assertIn("dir=${HCGUI_STATE:-$HOME/.local/state/hcgui}/usage", (ROOT / "usage.sh").read_text())
+        row = next(x for x in (ROOT / "README.md").read_text().splitlines() if x.startswith("| `HCGUI_STATE`"))
+        for words in ("the window folders of `hcGUI.app`, made in the default folder", "never removed",
+                      "reads only from the default folder on the home machine", "`usage.sh` writes where this points"):
+            self.assertIn(words, row)
+        self.assertIn("Or `HCGUI_STATE` is set where Claude Code runs", (ROOT / "SETUP-USAGE.md").read_text())
+
+    def test_the_readme_counts_the_tests_that_start_the_real_tmux_and_pi(self):
+        """README, Tests: how many tests start the real tmux (those of TmuxWindowCase's classes) and the real Pi."""
+        words = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+                 "sixteen seventeen eighteen nineteen twenty").split()
+        names = unittest.TestLoader().getTestCaseNames
+        tmux = sum(len(names(case)) for case in TmuxWindowCase.__subclasses__())
+        readme = " ".join((ROOT / "README.md").read_text().split())
+        self.assertIn(f"{words[tmux]} tests start the real tmux and are skipped without it", readme)
+        self.assertIn(f"{words[len(names(PiEndToEndTests))].capitalize()} start the real Pi", readme)
+
+    def test_the_readme_quotes_what_the_panes_say_as_the_code_says_it(self):
+        """README quotes what the panes say while they wait for hc, after a pick, on a full disk and after a copied
+        path, and names the characters a copied path is escaped for: each as the code has it."""
+        code = (ROOT / "hcgui.py").read_text()
+        readme = " ".join((ROOT / "README.md").read_text().split())
+        for said in ("starting a shell…", "moving…", "path copied, escaped for a shell", "cannot save: "):
+            self.assertIn(f'"{said}', code, said)
+            self.assertIn(f'"{said.strip()}', readme, said)
+        self.assertIn('f"closing {len(addresses)} terminal', code)
+        self.assertIn('"closing 2 terminals…"', readme)
+        self.assertIn('f"started {address}, not shown"', code)
+        self.assertIn('"started mini/t7, not shown"', readme)
+        files = readme[readme.index("- Files: at most"):]
+        files = files[:files.index(" - Team:")]
+        for sign in hcgui.SHELL_RUNS:
+            self.assertIn("a backtick" if sign == "`" else f"`{sign}`", files, sign)
+        self.assertIn("kept as `names.json.bad` when a name is next saved or removed", readme)
+        self.assertIn("That needs tmux 3.7 or newer (tried with 3.8)", readme)  # get-clipboard: hcgui.tmux.conf
 
     def test_build_says_whether_this_macs_pi_has_the_extension(self):
         self.assertNotIn("pi:", self.setup_report())  # no Pi on this Mac: nothing to say
@@ -5512,10 +7289,31 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("AGENTS.md", attributes)
         self.assertNotIn("CLAUDE.md", attributes)
 
+    def test_the_documents_say_the_same_of_a_pi_connected_in_openwhisperer(self):
+        """README's Limits and AGENTS.md, in the same words: OpenWhisperer reads a connected Pi only for a prompt sent
+        unchanged while Pi is idle. hcGUI's extension hears of every prompt (Pi's "input"), also one sent while Pi
+        works."""
+        self.assertIn('pi.on("input"', (ROOT / "pi" / "hcgui-voice.ts").read_text())
+        for name in ("README.md", "AGENTS.md"):
+            text = " ".join((ROOT / name).read_text().split())
+            for words in ("sent unchanged while Pi is idle", "sent while Pi works is",
+                          "a Pi that runs keeps OpenWhisperer's extension until `/reload` or its next start"):
+                self.assertIn(words, text, name)
+
     def test_build_needs_tmux_and_the_new_files(self):
         text = (ROOT / "build.sh").read_text()
         self.assertIn('echo "hcGUI: tmux not found (brew install tmux)" >&2; exit 1', text)
         self.assertIn("for f in hcgui.py view.sh start.sh hcgui.tmux.conf usage.sh role.sh; do", text)
+        # README, Install: what is checked (the two versions, curses, hc), and what is not
+        for line in ('echo "hcGUI: tmux 3.5 or newer needed, found $("$tmux" -V) (brew upgrade tmux)" >&2',
+                     'echo "hcGUI: Ghostty 1.3.0 or newer needed, found $version ($ghostty)" >&2',
+                     "python3 -I -c 'import curses' 2>/dev/null ||", '[ -x "$HOME/.local/bin/hc" ] ||',
+                     'echo "hcGUI: python3 3.9 or newer needed, found $(python3 --version 2>&1)" >&2'):
+            self.assertIn(line, text)
+        self.assertNotIn("hc --version", text)
+        self.assertIn("`build.sh` checks that Ghostty 1.3.0 or newer, tmux 3.5 or newer, `python3` 3.9 or newer with "
+                      "`curses` and `hc` are there; the version of herdr-core is not checked",
+                      " ".join((ROOT / "README.md").read_text().split()))
 
     def test_launcher_types_start_sh_into_one_window(self):
         text = (ROOT / "build.sh").read_text()
@@ -5534,6 +7332,10 @@ class ScriptTests(unittest.TestCase):
         for words in ("open, strip", "hidden (its pane closes", "\"›\", whose click", "untested", "brings the sidebar back at full",
                       "one click acts, in any pane", "‹ back"):
             self.assertIn(words, header)
+        # the title: what is seen, and not the setting that would change it. With that setting Claude Code reports
+        # no status (AGENTS.md: never set it)
+        self.assertIn("while a terminal is shown, its program may set its own title: claude code does", header)
+        self.assertNotIn("claude_code_disable_terminal_title", header)
 
     def test_build_header_says_what_to_expect_of_the_menu(self):
         text = (ROOT / "build.sh").read_text()
@@ -5552,7 +7354,8 @@ class ScriptTests(unittest.TestCase):
 
 class TmuxWindowCase(unittest.TestCase):
     """start.sh with the real tmux, in a pseudo terminal, against a stand-in hc (HC: a shell script). Skipped where
-    tmux is not installed. No tests of its own."""
+    tmux is not installed. What the window shows is kept in self.seen, as tmux writes it to the terminal app: tmux's
+    own menus and windows are in no pane, and are seen only there. No tests of its own."""
 
     HC = ('#!/bin/sh\ncase "$1 $2" in "ls --json") echo \'{"terminals": [{"address": "t1", '
           '"agent": "zsh", "cwd": "/tmp/work", "state": "live", "name": "one"}]}\' ;; '
@@ -5572,16 +7375,21 @@ class TmuxWindowCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         tmp = Path(self._tmp.name)
         self.tmp = tmp
-        self.win = tmp / "state" / "w-test01"
+        self.seen = bytearray()
+        # the tmux server is named after this folder: one name per process, so two runs at once keep their own
+        self.win = tmp / "state" / f"w-t{os.getpid()}"
         self.win.mkdir(parents=True)
         hc = tmp / "hc"
         hc.write_text(self.HC)
         hc.chmod(0o755)
         self.sock = "hcgui-" + self.win.name
+        self.addCleanup(self.remove_socket)  # runs after the two below: the server has ended by then
         env = {k: v for k, v in os.environ.items() if not k.startswith(("HCGUI_", "TMUX"))}
+        # HOME: the window's programs are processes of their own, and what this file sets in hcgui for the tests does
+        # not reach them. In the real home they would look at this Mac's OpenWhisperer folder, when there is one
         env.update(TERM="xterm-256color", HCGUI_HC=str(hc), HCGUI_STATE=str(tmp / "state"),
                    HCGUI_WINDOW=str(self.win), HCGUI_KEYCHAIN="0", HCGUI_BROWSER="0",
-                   PYTHONDONTWRITEBYTECODE="1")
+                   PYTHONDONTWRITEBYTECODE="1", HOME=str(tmp))
         env.update(self.extra_env(tmp))
         import pty
         pid, fd = pty.fork()
@@ -5595,6 +7403,16 @@ class TmuxWindowCase(unittest.TestCase):
         # closing the pty under that read blocks on macOS and the suite hangs
         self.addCleanup(lambda: subprocess.run([self.tmux, "-L", self.sock, "kill-server"], capture_output=True))
 
+    def remove_socket(self):
+        """tmux leaves its socket file behind when its server ends: one more in /tmp for every run of these tests.
+        The server was started without TMUX_TMPDIR (no TMUX setting of the shell reaches it), so the file is there."""
+        path = Path("/tmp") / f"tmux-{os.getuid()}" / self.sock
+        try:
+            if path.is_socket():
+                path.unlink()
+        except OSError:
+            pass
+
     def size(self, cols, rows):
         import fcntl
         import struct
@@ -5605,10 +7423,12 @@ class TmuxWindowCase(unittest.TestCase):
     def drain(self):
         while True:
             try:
-                if not os.read(self.fd, 65536):
-                    return
+                data = os.read(self.fd, 65536)
             except OSError:
                 return
+            if not data:
+                return
+            self.seen += data
 
     def close(self):
         """The window closes as a terminal app closes one: a hangup to its processes, then the pty goes. A bare close
@@ -5668,6 +7488,7 @@ class StartScriptTests(TmuxWindowCase):
                                  text=True).stdout
         self.assertIn("TERM=screen-256color", environ)
         self.assertNotIn("TERMINFO=", environ)
+        self.assertIn(f" HOME={self.tmp} ", environ + " ")  # the window's programs have the test's folder as home
 
         def laid_out(cols, rows):
             panes, active = self.panes()
@@ -5753,11 +7574,12 @@ class StartScriptTests(TmuxWindowCase):
         tabs = hcgui.read_panes(self.win)["tabs"]
         view = hcgui.read_panes(self.win)["view"]
         self.assertTrue(wait_for(lambda: hcgui.current_target(self.win) == "t1", 10))
+        self.seen.clear()
         os.write(self.fd, b"\x1b[<2;120;30M")
         time.sleep(0.05)
         os.write(self.fd, b"\x1b[<2;120;30m")
-        self.assertTrue(wait_for(lambda: not (self.win / "ask").exists(), 10))  # the tab bar took the request
-        time.sleep(0.5)
+        self.assertTrue(wait_for(lambda: b"New terminal" in self.seen, 10), bytes(self.seen[-2000:]))  # the popup
+        self.assertFalse((self.win / "ask").exists())  # the tab bar took the request
         self.assertNotIn("New terminal", self.t("capture-pane", "-p", "-t", tabs))
         self.assertEqual(self.panes()[1], view)
         os.write(self.fd, b"q")
@@ -5800,18 +7622,422 @@ class StartScriptTests(TmuxWindowCase):
         # zoomed: a right click in the view leaves the zoom (the tab bar is hidden then)
         self.t("resize-pane", "-Z", "-t", view)
         self.assertTrue(wait_for(lambda: self.t("display", "-p", "#{window_zoomed_flag}").strip() == "1", 10))
+        self.seen.clear()
         os.write(self.fd, b"\x1b[<2;120;30M")
         time.sleep(0.05)
         os.write(self.fd, b"\x1b[<2;120;30m")
         time.sleep(0.8)
+        self.assertNotIn(b"New terminal", self.seen)  # no popup: the file alone does not tell, the tab bar takes it
         self.assertEqual(self.t("display", "-p", "#{window_zoomed_flag}").strip(), "1")
         self.assertFalse((self.win / "ask").exists())
         self.close()  # the window closed: its tmux ends
         self.assertTrue(wait_for(lambda: subprocess.run([self.tmux, "-L", self.sock, "ls"],
                                                         capture_output=True).returncode != 0, 10))
 
+
+class StartEditorTests(TmuxWindowCase):
+    """start.sh with the real tmux in a shell whose EDITOR and VISUAL name vim: tmux takes its keys for a pane
+    scrolled back from them (vi keys, in which esc ends nothing) unless hcgui.tmux.conf says which."""
+
+    def extra_env(self, tmp):
+        return {"EDITOR": "vim", "VISUAL": "/usr/bin/vim"}
+
+    def test_esc_ends_scrolling_back(self):
+        self.assertTrue(wait_for(lambda: len(hcgui.read_panes(self.win)) == 3, 10))
+        view = hcgui.read_panes(self.win)["view"]
+        self.assertEqual(self.t("show", "-gv", "mode-keys").strip(), "emacs")
+        self.assertEqual(self.t("show", "-gv", "status-keys").strip(), "emacs")
+        # once the first terminal is shown: that pick ends a view scrolled back by itself
+        self.assertTrue(wait_for(lambda: hcgui.attach_pid(self.win) != 0, 10))
+        mode = lambda: self.t("display", "-p", "-t", view, "#{pane_in_mode}").strip()  # noqa: E731
+        self.t("copy-mode", "-e", "-t", view)  # as the mouse wheel does
+        self.assertTrue(wait_for(lambda: mode() == "1", 10))
+        self.t("send-keys", "-t", view, "Escape")
+        self.assertTrue(wait_for(lambda: mode() == "0", 10), mode())
+
+
+class ClipboardQueryTests(TmuxWindowCase):
+    """The clipboard and the program in the shown terminal, in the real tmux: what that program copies reaches the
+    terminal app, a selection does too, and the program's question for what was copied last gets no answer."""
+
+    # the attach asks for the clipboard, copies "mango", asks what terminal this is (tmux always answers that one, after
+    # the others), then writes "kiwi"
+    HC = ('#!/bin/sh\ncase "$1 $2" in "ls --json") echo \'{"terminals": [{"address": "t1", '
+          '"agent": "zsh", "cwd": "/tmp/work", "state": "live", "name": "one"}]}\' ;; '
+          '"machine ls") echo \'{"machines": []}\' ;; "get t1") echo "{}" ;; '
+          '"attach t1") stty raw -echo; : >"$ASKED.ready"; while [ ! -e "$ASKED.go" ]; do sleep 0.05; done; '
+          'printf "\\033]52;c;?\\007\\033]52;c;bWFuZ28=\\007\\033[ckiwi"; exec cat >>"$ASKED" ;; esac\nexit 0\n')
+
+    def extra_env(self, tmp):
+        return {"ASKED": str(tmp / "asked")}
+
+    def copied(self):
+        """Every text tmux handed to the terminal app for its clipboard."""
+        return [base64.b64decode(m).decode(errors="replace")
+                for m in re.findall(rb"\x1b\]52;[a-z]*;([A-Za-z0-9+/=]+)", bytes(self.seen))]
+
+    def test_a_program_in_the_terminal_copies_but_is_not_told_what_was_copied(self):
+        asked = self.tmp / "asked"
+        self.assertTrue(wait_for(lambda: (self.tmp / "asked.ready").exists(), 15))
+        self.assertTrue(self.t("show", "-sv", "set-clipboard").strip())  # the server answers: no answer is no skip
+        if not self.t("show", "-sv", "get-clipboard").strip():
+            self.skipTest("this tmux has no get-clipboard option")
+        view = hcgui.read_panes(self.win)["view"]
+        self.t("set-buffer", "papaya")  # as a selection, or a path copied in the files window, leaves it
+        (self.tmp / "asked.go").write_text("")
+
+        def got():
+            return asked.read_bytes() if asked.exists() else b""
+
+        self.assertTrue(wait_for(lambda: re.search(rb"\x1b\[\?[0-9;]*c", got()), 10), got())
+        self.assertNotIn(b"]52;", got())
+        self.assertNotIn(base64.b64encode(b"papaya"), got())
+        self.assertNotIn(b"papaya", got())
+        # the program's own copy reaches the terminal app as before
+        self.assertTrue(wait_for(lambda: "mango" in self.copied(), 10), bytes(self.seen[-2000:]))
+        # and so does a selection
+        self.assertTrue(wait_for(lambda: "kiwi" in self.t("capture-pane", "-p", "-t", view), 10))
+        self.t("copy-mode", "-t", view)
+        self.t("send-keys", "-X", "-t", view, "select-line")
+        self.t("send-keys", "-X", "-t", view, "copy-pipe-and-cancel")
+        self.assertTrue(wait_for(lambda: any("kiwi" in text for text in self.copied()), 10), self.copied())
+
+
+class HandedOnKeysTests(TmuxWindowCase):
+    """Keys typed in a pane of hcGUI that go on to the shown terminal (send_keys_to_view), in the real tmux: the
+    program there reads them byte for byte, and no tmux was started with them as its arguments."""
+
+    HC = ('#!/bin/sh\ncase "$1 $2" in "ls --json") echo \'{"terminals": [{"address": "t1", '
+          '"agent": "zsh", "cwd": "/tmp/work", "state": "live", "name": "one"}]}\' ;; '
+          '"machine ls") echo \'{"machines": []}\' ;; "get t1") echo "{}" ;; '
+          '"attach t1") stty raw -echo; : >"$TYPED.ready"; exec cat >>"$TYPED" ;; esac\nexit 0\n')
+
+    def extra_env(self, tmp):
+        return {"TYPED": str(tmp / "typed")}
+
+    def test_the_terminal_reads_them_and_no_process_list_shows_them(self):
+        typed = self.tmp / "typed"
+        self.assertTrue(wait_for(lambda: (self.tmp / "typed.ready").exists(), 15))
+        ids = hcgui.read_panes(self.win)
+        socket = self.t("display", "-p", "-t", ids["view"], "#{socket_path}").strip()
+        self.t("select-pane", "-t", ids["side"])
+        self.assertTrue(wait_for(lambda: self.panes()[1] == ids["side"], 10))
+        words = "gr\u00fc\u00dfe"
+        keys = [*b"my secret; ls -l", 10, 27, *b"[1;5D", *words.encode(), hcgui.curses.KEY_LEFT, ord(";"), 13]
+        want = b"my secret; ls -l\r\x1b[1;5D" + words.encode() + b"\x1b[D;\r"
+        lines = "".join(f"line {n:03}\n" for n in range(300))  # more than goes in one tmux call
+        started, real = [], subprocess.run
+
+        def run(args, **kwargs):
+            if args[1] != "-L":  # not this test's own questions to tmux (self.t)
+                started.append(list(args))
+            return real(args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"TMUX": f"{socket},0,0", "HCGUI_TMUX": "1"}), \
+                mock.patch.object(hcgui.subprocess, "run", run):
+            hcgui.send_keys_to_view(keys, self.win)
+            hcgui.send_keys_to_view(list(lines.encode()), self.win)
+        want += lines.replace("\n", "\r").encode()
+        self.assertTrue(wait_for(lambda: typed.read_bytes() == want, 10), typed.read_bytes())
+        self.assertEqual(self.panes()[1], ids["view"])  # and the view has the keyboard
+        self.t("select-pane", "-t", ids["side"])
+        self.assertTrue(wait_for(lambda: self.panes()[1] == ids["side"], 10))
+        with mock.patch.dict(os.environ, {"TMUX": f"{socket},0,0", "HCGUI_TMUX": "1"}), \
+                mock.patch.object(hcgui.subprocess, "run", run):
+            hcgui.send_keys_to_view([27], self.win)  # a lone esc: only the keyboard
+            self.assertTrue(wait_for(lambda: self.panes()[1] == ids["view"], 10))
+            hcgui.send_keys_to_view([ord("x")], self.win)
+        self.assertTrue(wait_for(lambda: typed.read_bytes() == want + b"x", 10), typed.read_bytes()[-40:])
+        self.assertGreater(len(started), 4)
+        for args in started:
+            self.assertEqual(args[1:], ["source-file", "-"])
+
+    def test_words_typed_into_the_sidebar_reach_the_terminal(self):
+        """The whole way in the window: words that arrive at once while the sidebar has the keyboard, as a dictation
+        program types them, are handed on by the sidebar's own program."""
+        typed = self.tmp / "typed"
+        self.assertTrue(wait_for(lambda: (self.tmp / "typed.ready").exists(), 15))
+        ids = hcgui.read_panes(self.win)
+        self.t("select-pane", "-t", ids["side"])
+        self.assertTrue(wait_for(lambda: self.panes()[1] == ids["side"], 10))
+        os.write(self.fd, b"now run the tests; all")
+        self.assertTrue(wait_for(lambda: typed.exists() and typed.read_bytes() == b"now run the tests; all", 10),
+                        typed.read_bytes() if typed.exists() else None)
+        self.assertTrue(wait_for(lambda: self.panes()[1] == ids["view"], 10))
+
+
+class BusyPasteTests(TmuxWindowCase):
+    """A paste made while the tab bar waits for hc, in the real tmux. It is longer than the bar's queue holds, so
+    tmux still feeds it when hc answers. The stand-in's `hc run` answers once the test lets it (the file "go"), then
+    lists a second terminal; each attach keeps what it is typed in a file of its own."""
+
+    HC = ('#!/bin/sh\nd=$(dirname "$0")\ntwo=\n[ -e "$d/made" ] && two=\', {"address": "t2", "agent": "zsh", '
+          '"cwd": "/tmp/work", "state": "live", "name": "two"}\'\n'
+          'case "$1 $2" in "ls --json") echo \'{"terminals": [{"address": "t1", "agent": "zsh", '
+          '"cwd": "/tmp/work", "state": "live", "name": "one"}\'"$two"\']}\' ;; '
+          '"machine ls") echo \'{"machines": []}\' ;; "get t"*) echo "{}" ;; '
+          '"run --bg") : >"$d/asked"; n=0; while [ ! -e "$d/go" ] && [ $n -lt 300 ]; do sleep 0.05; n=$((n + 1)); '
+          'done; : >"$d/made"; echo \'{"address": "t2"}\' ;; '
+          '"attach t"*) stty raw -echo; exec 3<&0; cat <&3 >>"$d/got.$2" & trap "kill $!; exit 0" TERM; '
+          'echo "$2" >>"$d/attached"; wait ;; esac\nexit 0\n')
+
+    def attached(self, address):
+        """Is that terminal the one shown, and the last one attached to?"""
+        return wait_for(lambda: hcgui.current_target(self.win) == address
+                        and hcgui.read_text(self.tmp / "attached").split()[-1:] == [address], 15)
+
+    def got(self, address):
+        path = self.tmp / ("got." + address)
+        return path.read_bytes() if path.exists() else b""
+
+    def unread(self, pane):
+        """The bytes tmux has written to that pane which its program has not read yet."""
+        import fcntl
+        import struct
+        import termios
+        fd = os.open(self.t("display", "-p", "-t", pane, "#{pane_tty}").strip(),
+                     os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0" * 4))[0]
+        finally:
+            os.close(fd)
+
+    def test_pasted_while_plus_waits_for_hc_it_reaches_no_terminal(self):
+        self.assertTrue(self.attached("t1"))
+        ids = hcgui.read_panes(self.win)
+        tabs, view = ids["tabs"], ids["view"]
+
+        def row():
+            return (self.t("capture-pane", "-p", "-t", tabs).splitlines() or [""])[0]
+
+        self.assertTrue(wait_for(lambda: "+" in row(), 10), row())
+        left, top = self.panes()[0][tabs][:2]
+        x, y = left + row().index("+") + 1, top + 1
+        os.write(self.fd, f"\x1b[<0;{x};{y}M".encode())  # a press on "+"
+        self.assertTrue(wait_for(lambda: (self.tmp / "asked").exists(), 10), row())  # hc is asked: the bar waits
+        self.assertTrue(wait_for(lambda: self.panes()[1] == tabs, 10))  # with the keyboard, from the press
+        os.write(self.fd, f"\x1b[<0;{x};{y}m".encode())  # the button let go
+        text = "".join(f"line{n:04} echo this is a pasted line\r" for n in range(400)).encode()
+        paste = b"\x1b[200~" + text + b"\x1b[201~"
+        while paste:
+            paste = paste[os.write(self.fd, paste):]
+        # it waits in the bar's queue (more than the button let go), as much as the queue holds: the rest comes
+        # from tmux as the bar reads
+        self.assertTrue(wait_for(lambda: self.unread(tabs) >= 64, 10), self.unread(tabs))
+        (self.tmp / "go").write_text("")
+        self.assertTrue(self.attached("t2"), hcgui.current_target(self.win))  # the new shell is shown
+        self.assertTrue(wait_for(lambda: self.panes()[1] == view, 10))  # with the keyboard
+        # Words typed into the bar now go on to the shown terminal, after all the bar had before them: they arrive
+        # alone, so nothing of the paste was typed there
+        self.t("select-pane", "-t", tabs)
+        self.assertTrue(wait_for(lambda: self.panes()[1] == tabs, 10))
+        os.write(self.fd, b"now run the tests; all")
+        self.assertTrue(wait_for(lambda: self.got("t2") == b"now run the tests; all", 10),
+                        (len(self.got("t2")), self.got("t2")[:60]))
+        self.assertEqual(self.got("t1"), b"")
+
+
+class ViewMouseTests(TmuxWindowCase):
+    """The wheel, a double, a triple and a middle click in the shown terminal, and the menu key with the keyboard in
+    the sidebar or the tab bar, in the real tmux. The stand-in attach writes more lines than the view has, then a
+    line of three words, and keeps what it is typed."""
+
+    HC = ('#!/bin/sh\ncase "$1 $2" in "ls --json") echo \'{"terminals": [{"address": "t1", '
+          '"agent": "zsh", "cwd": "/tmp/work", "state": "live", "name": "one"}]}\' ;; '
+          '"machine ls") echo \'{"machines": []}\' ;; "get t1") echo "{}" ;; '
+          '"attach t1") stty raw -echo; n=1; while [ $n -le 80 ]; do printf "line %s\\r\\n" $n; n=$((n + 1)); done; '
+          'printf "papaya mango kiwi\\r\\n"; : >"$TYPED.ready"; exec cat >>"$TYPED" ;; esac\nexit 0\n')
+
+    def extra_env(self, tmp):
+        return {"TYPED": str(tmp / "typed")}
+
+    def shown(self):
+        """Wait until the terminal is shown with its lines: the panes, and where the word "mango" is in the window
+        (1-based, as the mouse reports it)."""
+        self.assertTrue(wait_for(lambda: (self.tmp / "typed.ready").exists(), 15))
+        self.ids = hcgui.read_panes(self.win)
+        self.view = self.ids["view"]
+        self.assertTrue(wait_for(lambda: "papaya mango kiwi" in self.rows(self.view), 10), self.rows(self.view))
+        self.assertTrue(wait_for(lambda: self.panes()[1] == self.view, 10))
+        left, top = self.panes()[0][self.view][:2]
+        row = self.rows(self.view).index("papaya mango kiwi")
+        return left + len("papaya ma") + 1, top + row + 1
+
+    def rows(self, pane):
+        return self.t("capture-pane", "-p", "-t", pane).splitlines()
+
+    def asked(self, what):
+        return self.t("display", "-p", "-t", self.view, "#{" + what + "}").strip()
+
+    def typed(self):
+        return (self.tmp / "typed").read_bytes()
+
+    def mouse(self, button, x, y, times=1):
+        """`times` clicks at once, in one write: tmux counts two clicks as a double click only within 300 ms, and a
+        pause between them lasts several times its length when the tests run at low priority."""
+        os.write(self.fd, "".join(f"\x1b[<{button};{x};{y}{end}" for end in ("M", "m") * times).encode())
+
+    def wheel(self, x, y, down=False):
+        os.write(self.fd, f"\x1b[<{65 if down else 64};{x};{y}M".encode())
+
+    def copied(self):
+        """Every text tmux handed to the terminal app for its clipboard."""
+        return [base64.b64decode(m).decode(errors="replace")
+                for m in re.findall(rb"\x1b\]52;[a-z]*;([A-Za-z0-9+/=]+)", bytes(self.seen))]
+
+    def test_the_wheel_scrolls_back_and_q_esc_or_the_way_down_ends_it(self):
+        x, y = self.shown()
+        above = "line %d" % (int(self.rows(self.view)[0].split()[1]) - 1)  # the line just above the view's first
+        self.wheel(x, y)
+        self.assertTrue(wait_for(lambda: self.asked("pane_in_mode") == "1", 10))
+        self.assertEqual(self.asked("scroll_position"), "0")  # the first turn only holds the lines where they are
+        self.seen.clear()
+        self.wheel(x, y)
+        self.assertTrue(wait_for(lambda: int(self.asked("scroll_position") or 0) > 0, 10))
+        self.assertTrue(wait_for(lambda: above.encode() in self.seen, 10), above)  # earlier lines are in the window
+        os.write(self.fd, b"q")
+        self.assertTrue(wait_for(lambda: self.asked("pane_in_mode") == "0", 10))
+        os.write(self.fd, b"x")  # typed now, it reaches the terminal; the q did not
+        self.assertTrue(wait_for(lambda: self.typed() == b"x", 10), self.typed())
+        self.wheel(x, y)
+        self.assertTrue(wait_for(lambda: self.asked("pane_in_mode") == "1", 10))
+        os.write(self.fd, b"\x1b")
+        self.assertTrue(wait_for(lambda: self.asked("pane_in_mode") == "0", 10))
+        # turned back down to the end: the terminal's own lines again, without a key
+        self.wheel(x, y)
+        self.wheel(x, y)
+        self.assertTrue(wait_for(lambda: int(self.asked("scroll_position") or 0) > 0, 10))
+        self.wheel(x, y, down=True)
+        self.assertTrue(wait_for(lambda: self.asked("pane_in_mode") == "0", 10))
+        os.write(self.fd, b"y")
+        self.assertTrue(wait_for(lambda: self.typed() == b"xy", 10), self.typed())
+
+    def test_a_double_click_copies_the_word_and_a_triple_click_the_line(self):
+        x, y = self.shown()
+        self.seen.clear()
+        self.mouse(0, x, y, times=2)
+        self.assertTrue(wait_for(lambda: self.copied() == ["mango"], 10), self.copied())
+        self.assertTrue(wait_for(lambda: self.asked("pane_in_mode") == "0", 10))  # copied, and not left scrolled back
+        self.seen.clear()
+        self.mouse(0, x, y, times=3)
+        self.assertTrue(wait_for(lambda: self.copied() == ["papaya mango kiwi"], 10), self.copied())
+        self.assertTrue(wait_for(lambda: self.asked("pane_in_mode") == "0", 10))
+        self.assertEqual((self.panes()[1], self.typed()), (self.view, b""))  # no click was typed into the terminal
+
+    def test_a_middle_click_pastes_what_was_copied_last(self):
+        x, y = self.shown()
+        self.t("set-buffer", "guava")  # as a selection leaves it
+        self.mouse(1, x, y)
+        self.assertTrue(wait_for(lambda: self.typed() == b"guava", 10), self.typed())
+
+    def test_the_menu_key_in_the_sidebar_and_in_the_tab_bar(self):
+        """Shift+F10 with the keyboard in the sidebar: the menu of the row the cursor is on. In the tab bar: the
+        shown terminal's menu."""
+        self.shown()
+        side, tabs = self.ids["side"], self.ids["tabs"]
+        self.assertTrue(wait_for(lambda: any("\u2039 fold" in row for row in self.rows(side)), 10), self.rows(side))
+        before = self.rows(side)
+        self.t("select-pane", "-t", side)
+        self.assertTrue(wait_for(lambda: self.panes()[1] == side, 10))
+        os.write(self.fd, b"\x1b[21;2~")
+        self.assertTrue(wait_for(lambda: any("Show team" in row for row in self.rows(side)), 10), self.rows(side))
+        self.assertFalse(any("Show team" in row for row in before))
+        self.assertEqual(self.panes()[1], side)
+        self.assertNotIn("New terminal", "\n".join(self.rows(tabs)))  # the sidebar's menu, not the tab's
+        os.write(self.fd, b"q")
+        self.assertTrue(wait_for(lambda: not any("Show team" in row for row in self.rows(side)), 10), self.rows(side))
+        # the tab bar shows its tab: a key that comes in its first round, before the sidebar's first list of the
+        # tabs was read, is answered with "nothing shown"
+        self.assertTrue(wait_for(lambda: any(" one " in row for row in self.rows(tabs)), 10), self.rows(tabs))
+        self.t("select-pane", "-t", tabs)
+        self.assertTrue(wait_for(lambda: self.panes()[1] == tabs, 10))
+        os.write(self.fd, b"\x1b[21;2~")
+        self.assertTrue(wait_for(lambda: "New terminal" in "\n".join(self.rows(tabs)), 10), self.rows(tabs))
+        self.assertEqual(self.typed(), b"")  # none of these keys went on to the terminal
+
+
+class RightPaneWindowTests(TmuxWindowCase):
+    """The right pane in the real tmux: a shell that belongs beside the shown terminal gets its pane and its header,
+    is typed into, and is closed from the keyboard. The stand-in hc lists that shell while the file LIVE is there
+    (its kill takes the file away), and keeps what each terminal is typed in a file of its own."""
+
+    ONE = '{"address": "t1", "agent": "zsh", "cwd": "/tmp/work", "state": "live", "name": "one"}'
+    TWO = '{"address": "t2", "agent": "zsh", "cwd": "/tmp/work", "state": "live", "name": "two"}'
+    HC = ('#!/bin/sh\ncase "$1 $2" in\n'
+          '"ls --json") if [ -e "$LIVE" ]; then echo \'{"terminals": [' + ONE + ', ' + TWO + ']}\'; '
+          'else echo \'{"terminals": [' + ONE + ']}\'; fi ;;\n'
+          '"machine ls") echo \'{"machines": []}\' ;;\n'
+          '"get t1") echo "{}" ;;\n'
+          '"get t2") if [ -e "$LIVE" ]; then echo \'{"state": "live", "labels": {"pane": "right"}, "parent": "t1"}\'; '
+          'else echo \'{"error": {"kind": "not_found", "message": "no terminal t2"}}\' >&2; exit 3; fi ;;\n'
+          '"attach t1"|"attach t2") stty raw -echo; : >"$TYPED.$2.ready"; exec cat >>"$TYPED.$2" ;;\n'
+          '"kill t2") rm -f "$LIVE" ;;\n'
+          'esac\nexit 0\n')
+
+    def extra_env(self, tmp):
+        (tmp / "live").write_text("")
+        return {"LIVE": str(tmp / "live"), "TYPED": str(tmp / "typed"), "HCGUI_USAGE": "0"}
+
+    def roles(self):
+        """{role: pane id} of the panes that have one."""
+        rows = [line.split() for line in self.t("list-panes", "-F", "#{pane_id} #{@hcgui_role}").splitlines()]
+        return {row[1]: row[0] for row in rows if len(row) == 2}
+
+    def typed(self, address):
+        path = self.tmp / f"typed.{address}"
+        return path.read_bytes() if path.exists() else b""
+
+    def test_the_pane_opens_is_typed_into_and_closes_on_a_right_click_or_shift_f10_and_y(self):
+        self.assertTrue(wait_for(lambda: (self.tmp / "typed.t1.ready").exists(), 15))
+        view = hcgui.read_panes(self.win)["view"]
+        self.assertTrue(wait_for(lambda: {"right", "rhead"} <= set(self.roles()), 15), self.roles())
+        right, head = self.roles()["right"], self.roles()["rhead"]
+        self.assertTrue(wait_for(lambda: (self.tmp / "typed.t2.ready").exists(), 15))  # the shell is shown there
+
+        def widths():
+            panes = self.panes()[0]
+            return panes[view][2], panes.get(right, (0, 0, 0, 0))[2]
+
+        alone = 120 - hcgui.WIDTH - 1  # the view's columns without a right pane: the window's but the sidebar's
+        self.assertTrue(wait_for(lambda: 0 < widths()[1] and sum(widths()) + 1 == alone, 10), self.panes())
+        self.assertEqual(self.panes()[0][head][2], widths()[1])  # the header above it, as wide
+        # typed with the keyboard there: the shell gets it, the shown terminal does not
+        self.t("select-pane", "-t", right)
+        self.assertTrue(wait_for(lambda: self.panes()[1] == right, 10))
+        os.write(self.fd, b"ls -l")
+        self.assertTrue(wait_for(lambda: self.typed("t2") == b"ls -l", 10), self.typed("t2"))
+        self.assertEqual(self.typed("t1"), b"")
+        # a right click in the shell: Close's question in the header, which takes the keyboard; another key than y
+        # takes the question away and gives the keyboard back, and is not typed into the shell
+        asked = lambda: "\n".join(self.t("capture-pane", "-p", "-t", head).splitlines())  # noqa: E731
+        left, top = self.panes()[0][right][:2]
+        for end in ("M", "m"):
+            os.write(self.fd, f"\x1b[<2;{left + 4};{top + 4}{end}".encode())
+            time.sleep(0.03)
+        self.assertTrue(wait_for(lambda: f"{hcgui.CLOSE_YES} closes" in asked(), 10), asked())
+        self.assertIn("two", asked())  # the shell it names
+        self.assertTrue(wait_for(lambda: self.panes()[1] == head, 10))
+        os.write(self.fd, b"n")
+        self.assertTrue(wait_for(lambda: f"{hcgui.CLOSE_YES} closes" not in asked(), 10), asked())
+        self.assertTrue(wait_for(lambda: self.panes()[1] == right, 10))
+        self.assertTrue((self.tmp / "live").exists())
+        # shift+F10 with the keyboard there asks the same
+        os.write(self.fd, b"\x1b[21;2~")
+        self.assertTrue(wait_for(lambda: f"{hcgui.CLOSE_YES} closes" in asked(), 10), asked())
+        self.assertTrue(wait_for(lambda: self.panes()[1] == head, 10))
+        time.sleep(hcgui.DELETE_HOLD + 0.1)  # as a person reads it: a y typed with the key that asked is not taken
+        os.write(self.fd, hcgui.CLOSE_YES.encode())
+        self.assertTrue(wait_for(lambda: not {"right", "rhead"} & set(self.roles()), 15), self.roles())
+        self.assertFalse((self.tmp / "live").exists())  # the shell was ended
+        self.assertTrue(wait_for(lambda: self.panes()[0][view][2] == alone, 10), self.panes())  # its columns back
+        self.assertTrue(wait_for(lambda: self.panes()[1] == view, 10))
+        self.assertEqual((self.typed("t1"), self.typed("t2")), (b"", b"ls -l"))  # no key of these went to a terminal
+
+
 class StartFailureTests(unittest.TestCase):
-    def run_start(self, tmux_script, width="abc"):
+    def run_start(self, tmux_script, width="abc", window=""):
+        """start.sh with `tmux_script` as tmux: what it printed and the tmux calls. `window`: the name of a window
+        folder the shell already carries as HCGUI_WINDOW. self.folders: the window folders there are at the end."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             bad = tmp / "bin"
@@ -5821,8 +8047,11 @@ class StartFailureTests(unittest.TestCase):
             (bad / "tmux").chmod(0o755)
             env = {"HOME": str(tmp), "PATH": f"{bad}:/usr/bin:/bin", "HCGUI_STATE": str(tmp / "state"),
                    "HCGUI_WIDTH": width}
+            if window:
+                env["HCGUI_WINDOW"] = str(tmp / "state" / window)
             out = subprocess.run(["/bin/sh", str(ROOT / "start.sh")], env=env, input="\n", capture_output=True,
                                  text=True, timeout=20)
+            self.folders = sorted(f.name for f in (tmp / "state").glob("w-*"))
             return out, log.read_text().splitlines() if log.exists() else []
 
     def test_a_tmux_that_fails_is_said_and_leaves_nothing_behind(self):
@@ -5833,7 +8062,8 @@ class StartFailureTests(unittest.TestCase):
         self.assertTrue(calls[-1].startswith("-L hcgui-w-") and calls[-1].endswith(" kill-server"), calls)
 
     def test_a_split_that_fails_ends_the_server_and_a_junk_width_is_30(self):
-        script = 'case "$*" in *new-session*) echo %0 ;; *split-window*) echo "no space" >&2; exit 1 ;; esac\n'
+        script = ('case "$*" in *has-session*) exit 1 ;; *new-session*) echo %0 ;; '
+                  '*split-window*) echo "no space" >&2; exit 1 ;; esac\n')
         out, calls = self.run_start(script)
         self.assertIn("hcGUI: tmux could not make the sidebar: no space", out.stdout)
         split = next(c for c in calls if "split-window" in c)
@@ -5841,6 +8071,27 @@ class StartFailureTests(unittest.TestCase):
         self.assertTrue(calls[-1].endswith(" kill-server"))
         out, calls = self.run_start(script, width="7")
         self.assertIn(" -l 30 ", next(c for c in calls if "split-window" in c))  # out of 10-200
+
+    def test_a_start_in_the_folder_of_an_open_window_leaves_that_window_alone(self):
+        # typed in a shell that carries an open window's HCGUI_WINDOW: that window's tmux has the session already
+        script = ('case "$*" in\n'
+                  '  "-L hcgui-w-live has-session"*) exit 0 ;;\n'
+                  '  *has-session*) echo "no server running" >&2; exit 1 ;;\n'
+                  '  "-L hcgui-w-live "*new-session*) echo "duplicate session: hcGUI" >&2; exit 1 ;;\n'
+                  '  *new-session*) echo %0 ;;\n'
+                  '  *split-window*) echo "no space" >&2; exit 1 ;;\n'
+                  'esac\n')
+        out, calls = self.run_start(script, window="w-live")
+        self.assertNotIn("-L hcgui-w-live kill-server", calls)  # the open window's tmux is never ended
+        self.assertEqual([c for c in calls if c.startswith("-L hcgui-w-live ")],
+                         ["-L hcgui-w-live has-session -t hcGUI"])
+        self.assertNotIn("duplicate session", out.stdout)
+        # a folder and a tmux of its own instead; what fails there ends only that one
+        self.assertEqual(len(self.folders), 2, self.folders)
+        own = next(f for f in self.folders if f != "w-live")
+        self.assertIn(f"-L hcgui-{own} -f ", next(c for c in calls if "new-session" in c))
+        self.assertIn("hcGUI: tmux could not make the sidebar: no space", out.stdout)
+        self.assertEqual(calls[-1], f"-L hcgui-{own} kill-server")
 
 class ServerTests(unittest.TestCase):
     """The servers section: user@host names, the home machine's row, hidden by default, v and the menu switch. The
@@ -5884,6 +8135,15 @@ class ServerTests(unittest.TestCase):
     def go(self, item):
         self.side.cursor = item
         self.side.draw()
+
+    def test_s_goes_on_without_the_folder_answer_while_the_home_server_runs_terminals(self):
+        with mock.patch.object(hcgui, "probe_folder", side_effect=hc_error("machine_unreachable", "mini: no answer")):
+            self.key("s")
+            self.type("fresh")
+        run = [c for c in self.hc.calls if c[0] == "run"][-1]  # its home folder: from its terminals' folders
+        self.assertEqual(run[4:], ("--on", "mini", "--cwd", "/Users/x", "--label", "space=fresh"))
+        listing_came(self, self.side)
+        self.assertEqual(self.side.cur, "space:fresh")
 
     # names -----------------------------------------------------------------------------------------------------
     def test_user_at_host_from_the_ssh_target(self):
@@ -6666,6 +8926,7 @@ class WindowTitleTests(unittest.TestCase):
                 except (ProcessLookupError, PermissionError):  # it ended just now (macOS: "not permitted" for a group
                     pass  # that only waits to be collected); seen once in a full run, 26 Dec
                 proc.wait(timeout=5)
+            end_group(proc.pid)
 
         self.addCleanup(stop)
         self.assertTrue(wait_for(lambda: (self.win / "view.loop").exists()))
@@ -6779,9 +9040,11 @@ class MouseSetupTests(unittest.TestCase):
             "def main(scr):\n"
             "    hcgui.setup_curses(scr, right=True)\n"
             "    os.write(3, b'ready\\n')\n"
-            "    end = time.time() + 2\n"
+            "    end = time.time() + 4\n"
             "    while time.time() < end:\n"
             "        k = scr.getch()\n"
+            "        if k == ord('q'):\n"
+            "            break\n"
             "        if k == curses.KEY_MOUSE:\n"
             "            os.write(3, f'{time.time()} {hcgui.read_mouse()}\\n'.encode())\n"
             "curses.wrapper(main)\n")
@@ -6797,18 +9060,26 @@ class MouseSetupTests(unittest.TestCase):
         log = os.fdopen(r)
         try:
             self.assertEqual(log.readline().strip(), "ready")
-            sent = time.time()
-            os.write(fd, b"\x1b[M" + bytes([32, 33 + 5, 33 + 2]))  # left press at column 5, line 2
-            time.sleep(0.15)
-            os.write(fd, b"\x1b[M" + bytes([35, 33 + 5, 33 + 2]))  # its release
-            press, release = log.readline().split(" ", 1), log.readline().split(" ", 1)
+            clicks = []
+            for _ in range(3):
+                sent = time.time()
+                os.write(fd, b"\x1b[M" + bytes([32, 33 + 5, 33 + 2]))  # left press at column 5, line 2
+                time.sleep(0.15)
+                os.write(fd, b"\x1b[M" + bytes([35, 33 + 5, 33 + 2]))  # its release
+                (at, _, press), (came, _, release) = (log.readline().strip().partition(" ") for _ in range(2))
+                clicks.append((float(at or "inf") - sent, press, release))
+                if not came:  # a line that never came reads as an empty one: the child has ended at its limit
+                    break
+            else:
+                os.write(fd, b"q")  # the child ends now, not at its limit
         finally:
             os.waitpid(pid, 0)
             log.close()
             os.close(fd)
-        self.assertEqual(press[1].strip(), "(5, 2, 1)")
-        self.assertLess(float(press[0]) - sent, 0.08)  # before: at the release plus 166 ms, here about 0.3 s
-        self.assertEqual(release[1].strip(), "None")
+        self.assertEqual([click[1:] for click in clicks], [("(5, 2, 1)", "None")] * 3)
+        # before: at the release plus 166 ms, here about 0.3 s, for every press. The quickest of three: one press read
+        # late on a busy machine is no failure
+        self.assertLess(min(click[0] for click in clicks), 0.08, clicks)
 
 
 def _read(fd):
@@ -7043,6 +9314,7 @@ class ViewSwitchTests(unittest.TestCase):
                 except (ProcessLookupError, PermissionError):  # it ended just now (macOS: "not permitted" for a group
                     pass  # that only waits to be collected); seen once in a full run, 26 Dec
                 proc.wait(timeout=5)
+            end_group(proc.pid)
 
         self.addCleanup(stop)
         self.assertTrue(wait_for(lambda: (self.win / "view.loop").exists()))
@@ -7124,6 +9396,71 @@ class ViewSwitchTests(unittest.TestCase):
         self.assertIn("reset_modes", switch)
         for slow in ("clean_screen", "rm ", "stty", "gone"):
             self.assertNotIn(slow, switch, slow)
+
+    KEYS_HC = """#!/bin/sh
+# stands in for hc attach: it takes its keys raw, as the real one, and keeps them in a file of that terminal's own
+[ "$1" = attach ] || exit 0
+stty raw -echo
+: >"$KEYS/$2.ready"
+exec cat >>"$KEYS/$2"
+"""
+
+    def test_keys_typed_while_nothing_is_attached_reach_no_terminal(self):
+        """view.sh in a pseudo terminal, as in its pane: what was typed before a pick is thrown away, and what is
+        typed after it goes to the terminal picked, and to no other."""
+        import pty
+        hc = self.tmp / "hc"
+        hc.write_text(self.KEYS_HC)
+        hc.chmod(0o755)
+        env = dict(os.environ, HCGUI_HC=str(hc), HCGUI_STATE=str(self.win), KEYS=str(self.tmp))
+        env.pop("HCGUI_WINDOW", None)
+        pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                os.execve("/bin/sh", ["/bin/sh", str(ROOT / "view.sh")], env)
+            finally:
+                os._exit(127)
+        shown = bytearray()
+
+        def drain():
+            while True:
+                try:
+                    data = os.read(fd, 65536)
+                except OSError:
+                    return
+                if not data:
+                    return
+                shown.extend(data)
+
+        drainer = threading.Thread(target=drain, daemon=True)
+        drainer.start()
+
+        def end():  # the whole group: view.sh takes no interrupt, and its attach is a process of its own
+            for call in (lambda: os.killpg(pid, signal.SIGKILL), lambda: os.waitpid(pid, 0)):
+                try:
+                    call()
+                except OSError:
+                    pass
+            drainer.join(5)  # the read ends with the last process on that terminal; closing under it can block
+            os.close(fd)
+
+        self.addCleanup(end)
+
+        def typed(name):
+            path = self.tmp / name
+            return path.read_bytes() if path.exists() else b""
+
+        self.assertTrue(wait_for(lambda: b"Pick a terminal" in shown), bytes(shown))  # nothing is attached
+        os.write(fd, b"lost\r")
+        hcgui.show("t1", self.win)
+        self.assertTrue(wait_for(lambda: (self.tmp / "t1.ready").exists()))
+        os.write(fd, b"one")
+        self.assertTrue(wait_for(lambda: typed("t1").endswith(b"one")), typed("t1"))
+        hcgui.show("t2", self.win)
+        self.assertTrue(wait_for(lambda: (self.tmp / "t2.ready").exists()))
+        os.write(fd, b"two")
+        self.assertTrue(wait_for(lambda: typed("t2").endswith(b"two")), typed("t2"))
+        self.assertEqual((typed("t1"), typed("t2")), (b"one", b"two"))
 
     def test_flush_drops_pending_input(self):
         import fcntl
@@ -7214,6 +9551,61 @@ class TabDragTests(unittest.TestCase):
         self.assertIsNone(self.bar.tab_drag)
         self.assertEqual(self.labels(), ["alpha", "beta", "delta", "gamma", "omega"])
         self.assertFalse((self.state / "order.json").exists())
+
+    def seg_of(self, label):
+        return next(s for s in self.bar.layout.segs if s.kind == "tab" and s.text.split()[-1] == label)
+
+    def dragged(self, label, columns):
+        """The tab `label` held and moved over `columns`, one move for each: the order each time it changed."""
+        seg = self.seg_of(label)
+        self.mouse(seg.x + 2, seg.y, PRESS1)
+        orders = [self.labels()]
+        for x in columns:
+            self.mouse(x, seg.y, MOTION)
+            if self.labels() != orders[-1]:
+                orders.append(self.labels())
+        return orders[1:]
+
+    def test_a_tab_dragged_over_a_wider_one_changes_places_once(self):
+        """Once the narrow tab has the wide one's place, the pointer is still over the wide one: that must not put
+        it back, move after move, until the pointer is past it."""
+        self.scr.width = 100
+        self.snap["tabs"][0]["label"], self.snap["tabs"][1]["label"] = "a", "a-much-longer-name"
+        self.bar.draw(self.snap, "t1")
+        narrow, wide = self.seg_of("a"), self.seg_of("a-much-longer-name")
+        changes = self.dragged("a", range(narrow.x + 3, wide.end))  # to the right, to the wide tab's last column
+        self.assertEqual(changes, [["a-much-longer-name", "a", "delta", "gamma", "omega"]])
+        with mock.patch.object(hcgui, "poke_engine"):
+            self.mouse(wide.end - 1, 0, RELEASE1)
+        self.assertEqual(hcgui.read_order(self.state), {"space:app": ["t2", "t1", "t4", "t3", "t5"]})
+
+    def test_a_tab_dragged_left_over_a_wider_one_changes_places_once(self):
+        self.scr.width = 100
+        self.snap["tabs"][0]["label"], self.snap["tabs"][1]["label"] = "a-much-longer-name", "a"
+        self.bar.draw(self.snap, "t1")
+        narrow = self.seg_of("a")
+        changes = self.dragged("a", range(narrow.x + 1, -1, -1))  # to the left, to the bar's first column
+        self.assertEqual(changes, [["a", "a-much-longer-name", "delta", "gamma", "omega"]])
+
+    def test_a_wide_tab_dragged_over_a_narrow_one_changes_places_once(self):
+        self.scr.width = 100
+        self.snap["tabs"][0]["label"], self.snap["tabs"][1]["label"] = "a-much-longer-name", "a"
+        self.bar.draw(self.snap, "t1")
+        wide, narrow = self.seg_of("a-much-longer-name"), self.seg_of("a")
+        changes = self.dragged("a-much-longer-name", range(wide.x + 3, narrow.end + 1))
+        self.assertEqual(changes, [["a", "a-much-longer-name", "delta", "gamma", "omega"]])
+
+    def test_a_held_tab_goes_before_or_after_the_tab_under_the_pointer_by_its_half(self):
+        """A quick move may jump over tabs: the held one lands beside the tab under the pointer, on the side the
+        pointer is on."""
+        self.scr.width = 100
+        self.bar.draw(self.snap, "t1")
+        gamma = self.seg_of("gamma")
+        self.assertEqual(self.dragged("alpha", [gamma.x + 1]), [["beta", "delta", "alpha", "gamma", "omega"]])
+        self.mouse(gamma.x + 1, 0, RELEASE1)
+        self.bar.dropped = None
+        self.bar.draw(self.snap, "t1")
+        self.assertEqual(self.dragged("alpha", [gamma.end - 2]), [["beta", "delta", "gamma", "alpha", "omega"]])
 
     def test_over_plus_is_the_last_place(self):
         self.bar.draw(self.snap, "t1")
@@ -7472,7 +9864,7 @@ class ShellClaudeTests(unittest.TestCase):
         self.front("rig/t9", "claude", account="work")
         gets = [c[1] for c in self.hc.calls if c[0] == "get"]
         self.assertIn("rig/t9", gets)
-        self.assertNotIn("rig/t8", gets)
+        self.assertIn("rig/t8", gets)  # for its parent: it is named when that one is ended
         self.assertEqual(self.side.infos["rig/t9"],
                          hcgui.Info(account="work", foreground="claude-code", folder="/Users/x/dev/app"))
         found = self.side.term_of("rig/t9")
@@ -8134,6 +10526,13 @@ class KeychainTests(unittest.TestCase):
         self.assertEqual(parse('{"code": 0, "stderr": 5}'), "failed")
         self.assertEqual(parse('{"code": 0, "stderr": "%%%"}'), "failed")
 
+    def test_a_machine_without_the_security_program_is_not_locked(self):
+        parse = hcgui.parse_keychain  # no Mac: the answer is the shell's own, there is no keychain to be locked
+        self.assertEqual(parse(exec_json(127, "/bin/sh: 1: exec: /usr/bin/security: not found\n")), "failed")
+        self.assertEqual(parse(exec_json(126, "/bin/sh: line 0: exec: /usr/bin/security: cannot execute: No such "
+                                              "file or directory\n")), "failed")
+        self.assertEqual(parse(exec_json(2, "")), "locked")  # an exit of security itself, as before
+
     def test_check_keychain_reports_hc_failures_as_failed(self):
         hc = FakeHc([])
         self.assertEqual(hcgui.check_keychain("mini", hc), "unlocked")
@@ -8152,6 +10551,20 @@ class KeychainTests(unittest.TestCase):
         self.assertTrue(due(100.0, "locked", 160.0))
         self.assertFalse(due(100.0, "failed", 399.0))
         self.assertTrue(due(100.0, "failed", 400.0))
+
+    def test_the_documents_say_when_it_is_checked_and_what_a_click_shows(self):
+        hours, locked = hcgui.KEYCHAIN_SECONDS / 3600, hcgui.KEYCHAIN_LOCKED_SECONDS
+        self.assertEqual((hours, locked), (4, 60))
+        readme = " ".join((ROOT / "README.md").read_text().split())
+        for words in (f"Checked at the start, then every {hours:g} hours, and at once on `r`; while locked, every "
+                      "minute",
+                      f"shows the home machine's terminal named `{hcgui.UNLOCK_NAME}`, whatever runs in it, or starts "
+                      "a shell of that name there",
+                      "`security unlock-keychain` typed there asks for the password itself",
+                      "On another system no keychain line is shown"):
+            self.assertIn(words, readme)
+        self.assertIn("then type `security unlock-keychain` in the terminal it shows",
+                      " ".join((ROOT / "GUIDE.md").read_text().split()))
 
     def test_failed_checks_back_off_to_the_four_hours(self):
         due = hcgui.keychain_due
@@ -8320,6 +10733,28 @@ class DevServerTests(unittest.TestCase):
         self.assertEqual(hangs.returncode, 0)
         self.assertIn(f"n127.0.0.1:{port}", hangs.stdout)
         self.assertLess(took, 15)
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.path.exists("/usr/sbin/lsof"), "needs macOS's lsof")
+    def test_the_real_script_keeps_other_letters_without_a_locale(self):
+        # a core started without LANG: lsof wrote the "é" of a folder as "\xc3\xa9" then, and ps as "M-CM-)"
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd, page = Path(tmp).resolve() / "café", Path(tmp).resolve() / "pagés"
+            cwd.mkdir()
+            page.mkdir()
+            server = subprocess.Popen([sys.executable, "-u", "-m", "http.server", "0", "--bind", "127.0.0.1",
+                                       "--directory", str(page)], stdout=subprocess.PIPE, text=True, cwd=cwd)
+            self.addCleanup(server.stdout.close)
+            self.addCleanup(server.wait)
+            self.addCleanup(server.kill)
+            port = int(re.search(r"port (\d+)", server.stdout.readline())[1])
+            fake = Path(tmp) / "tailscale"
+            fake.write_text(f'#!/bin/sh\necho \'{{"TCP": {{"{port}": {{"TCPForward": "127.0.0.1:{port}"}}}}}}\'\n')
+            fake.chmod(0o755)
+            out = subprocess.run(["/bin/sh", "-c", hcgui.DEV_SCRIPT], capture_output=True, encoding="utf-8",
+                                 errors="replace", timeout=30, env={"PATH": f"{tmp}:/usr/bin:/bin"})
+        row = next(d for d in hcgui.parse_dev_servers(out.stdout) if d.port == port)
+        # the folder it runs in is lsof's answer, the name of the page it serves ps's
+        self.assertEqual((row.folder, row.label), (str(cwd), f":{port} pagés"))
 
     def test_the_schedule(self):
         self.assertTrue(hcgui.dev_due(None, 5.0))
@@ -8593,6 +11028,63 @@ class ExtrasSidebarTests(unittest.TestCase):
         self.key(-1)
         self.assertIn("tracker", " ".join(self.needs_lines()))
 
+    def test_the_cursor_stays_on_an_agent_that_comes_to_need_you(self):
+        # an agent that finishes or blocks moves from its row under "agents" to one under "needs you", and back:
+        # the cursor goes with it, so enter, d or a never act on the neighbour that took its place
+        gecko = self.hc.find("mini/t5")
+        self.side.cursor = hcgui.Item("agent", "space:dev", "mini/t5")
+        self.side.draw()
+        self.assertEqual(self.side.cursor, hcgui.Item("agent", "space:dev", "mini/t5"))
+        gecko["status"], gecko["turn"] = "done", 1
+        self.side.refresh_once()
+        self.key(-1)
+        self.assertEqual(self.side.cursor, hcgui.Item("needs", "", "mini/t5"))
+        gecko["status"] = "working"  # its next prompt: back among the agents
+        self.side.refresh_once()
+        self.key(-1)
+        self.assertEqual(self.side.cursor, hcgui.Item("agent", "space:dev", "mini/t5"))
+        self.side.cursor = hcgui.Item("needs", "", "mini/t3")
+        self.side.draw()
+        self.key(10)  # shown: its "needs you" row goes, the cursor is on the agent just opened
+        self.assertEqual(hcgui.current_target(self.win), "mini/t3")
+        self.assertEqual(self.side.cursor, hcgui.Item("agent", "space:other", "mini/t3"))
+
+    def test_m_and_n_on_a_needs_you_row(self):
+        # a "needs you" row is an agent too: m moves it, n starts a shell in its space, as on its row under "agents"
+        blocked = hcgui.Item("needs", "", "mini/t3")
+        self.side.cursor = blocked
+        self.side.draw()
+        self.key("m")
+        self.assertEqual((self.side.prompt.kind, self.side.prompt.address), ("move", "mini/t3"))
+        self.assertEqual(self.side.prompt.title, "move o1 to space:")
+        self.key(27)
+        self.assertEqual(self.side.cursor, blocked)
+        self.key("n")
+        run = [c for c in self.hc.calls if c[0] == "run"][-1]
+        self.assertEqual(run[run.index("--on") + 1], "mini")
+        self.assertEqual(run[run.index("--label") + 1], "space=other")
+        listing_came(self, self.side)
+        self.assertEqual(self.side.group_of(hcgui.current_target(self.win)).key, "space:other")
+        self.side.cursor = hcgui.Item("needs", "", "guest/t1")  # on a server, its section hidden: no space
+        self.side.draw()
+        self.key("m")
+        self.assertEqual((self.side.prompt, self.side.notice.current()), (None, "m: servers have no spaces"))
+        self.key("n")  # a shell on that server, as on the agent's row while the servers show; it is shown alone
+        run = [c for c in self.hc.calls if c[0] == "run"][-1]
+        self.assertEqual((run[run.index("--on") + 1], "--label" in run), ("guest", False))
+        new = hcgui.current_target(self.win)
+        self.assertEqual((hcgui.machine_of(new), new == "guest/t1", self.side.notice.current()), ("guest", False, ""))
+        listing_came(self, self.side)
+        self.assertEqual((hcgui.current_target(self.win), self.side.cur), (new, "space:other"))
+        ran = len([c for c in self.hc.calls if c[0] == "run"])
+        self.side.cursor = hcgui.Item("dev", "", "3917")
+        self.side.draw()
+        self.key("n")  # no row of a space or a server: said, as e and d say it
+        self.assertEqual(self.side.notice.current(), "n: cursor on a space, server or agent first")
+        self.key("m")
+        self.assertEqual((self.side.prompt, self.side.notice.current()), (None, "m: cursor on an agent first"))
+        self.assertEqual(len([c for c in self.hc.calls if c[0] == "run"]), ran)
+
     def test_a_click_on_a_needs_row_of_a_hidden_server_shows_it(self):
         self.assertFalse(self.side.servers_shown())
         y = next(i for i, line in enumerate(self.lines()) if "harry" in line)
@@ -8644,7 +11136,7 @@ class ExtrasSidebarTests(unittest.TestCase):
         self.assertFalse([c for c in self.hc.calls if c[0] == "get"])  # known: no hc get until the next full round
         self.side.refresh_once(full=True)
         self.assertIn(("get", "guest/t1", "--json"), self.hc.calls)
-        self.assertEqual(self.side.infos["guest/t1"], hcgui.Info())  # no space, no parent off the home machine
+        self.assertEqual(self.side.infos["guest/t1"], hcgui.Info())  # no space off the home machine
 
     def test_keychain_line_only_while_locked(self):
         self.assertNotIn("keychain", " ".join(self.lines()))
@@ -8665,6 +11157,18 @@ class ExtrasSidebarTests(unittest.TestCase):
         self.side.draw()
         self.assertEqual(self.side.keychain, "failed")
         self.assertNotIn("keychain", " ".join(self.lines()))  # unknown: nothing
+
+    def test_no_keychain_line_on_a_home_machine_that_is_no_mac(self):
+        self.hc.keychain = (127, "/bin/sh: 1: exec: /usr/bin/security: not found\n")
+        self.now += hcgui.KEYCHAIN_SECONDS
+        self.side.refresh_extras(self.now)
+        self.side.draw()
+        self.assertEqual(self.side.keychain, "failed")
+        self.assertNotIn("keychain", " ".join(self.lines()))
+        checks = [c for c in self.hc.calls if hcgui.KEYCHAIN_SCRIPT in c]
+        self.now += hcgui.KEYCHAIN_LOCKED_SECONDS  # not asked again every minute, as a locked one is
+        self.side.refresh_extras(self.now)
+        self.assertEqual([c for c in self.hc.calls if hcgui.KEYCHAIN_SCRIPT in c], checks)
 
     def test_keychain_checked_at_start_then_every_four_hours(self):
         calls = lambda: sum(1 for c in self.hc.calls if hcgui.KEYCHAIN_SCRIPT in c)
@@ -8696,6 +11200,75 @@ class ExtrasSidebarTests(unittest.TestCase):
         self.assertEqual(len([c for c in self.hc.calls if c[0] == "run"]), 1)
         self.assertEqual(hcgui.current_target(self.win), address)
         self.assertFalse([c for c in self.hc.calls if c[0] in ("send", "keys", "put")])
+
+    def test_the_unlock_terminal_is_shown_before_it_is_listed_and_made_once(self):
+        """Its listing is the refresh thread's: the click neither makes one nor waits for one that is running."""
+        self.lock()
+        runs = lambda: len([c for c in self.hc.calls if c[0] == "run"])  # noqa: E731
+        with pressed(3, self.side.keychain_y):
+            self.assertTrue(while_a_listing_runs(self.side, lambda: self.side.on_key(hcgui.curses.KEY_MOUSE)))
+        first = hcgui.current_target(self.win)
+        self.assertEqual((self.hc.find(first)["name"], runs()), ("unlock", 1))
+        self.assertIsNone(self.side.group_of(first))  # in no listing yet
+        hcgui.show("mini/t1", self.win)
+        self.side.mouse_quiet = 0.0  # not a double click's second press
+        self.mouse(3, self.side.keychain_y)
+        self.assertEqual((hcgui.current_target(self.win), runs()), (first, 1))  # that one again, no second shell
+        listing_came(self, self.side)
+        self.assertEqual(self.side.cur, self.side.group_of(first).key)  # listed: the tabs are its group's
+        self.hc.end(first)  # it ended, and a listing that began after it was started says so
+        self.side.wake.set()
+        listing_came(self, self.side)
+        self.side.mouse_quiet = 0.0
+        self.mouse(3, self.side.keychain_y)
+        self.assertEqual(runs(), 2)  # a new one
+        self.assertNotEqual(hcgui.current_target(self.win), first)
+
+    def test_a_listing_that_ran_while_the_unlock_terminal_started_makes_no_second_one(self):
+        """hc was asked for the listing before the click, and answered after it: the new shell is not in it, and
+        that does not say that it has gone. Only a listing that began after the shell was started does."""
+        self.lock()
+        real, clicked = self.hc.__call__, []
+
+        def slow(*args, **kw):
+            out = real(*args, **kw)
+            if args[0] == "ls" and not clicked:
+                clicked.append(True)
+                self.mouse(3, self.side.keychain_y)  # hc has made the listing, and it is not here yet
+            return out
+
+        runs = lambda: len([c for c in self.hc.calls if c[0] == "run"])  # noqa: E731
+        with mock.patch.object(hcgui, "run_hc", slow):
+            self.side.refresh_once()
+        first = hcgui.current_target(self.win)
+        self.assertEqual((self.hc.find(first)["name"], runs(), clicked), ("unlock", 1, [True]))
+        self.assertIsNone(self.side.group_of(first))  # not in that listing
+        hcgui.show("mini/t1", self.win)
+        self.side.mouse_quiet = 0.0  # not a double click's second press
+        self.mouse(3, self.side.keychain_y)
+        self.assertEqual((hcgui.current_target(self.win), runs()), (first, 1))  # that one again, no second shell
+
+    def test_a_terminal_picked_while_the_unlock_terminal_starts_stays_shown(self):
+        self.lock()
+        hcgui.show("mini/t1", self.win)
+        real = self.hc.__call__
+
+        def picks(*args, **kw):
+            out = real(*args, **kw)
+            if args[0] == "run":
+                hcgui.show("mini/t5", self.win)  # a tab picked during the wait
+            return out
+
+        with mock.patch.object(hcgui, "run_hc", picks), mock.patch.object(hcgui, "focus_view") as focus:
+            self.mouse(3, self.side.keychain_y)
+        address = self.hc.terms[-1]["address"]
+        self.assertEqual(self.hc.find(address)["name"], "unlock")
+        self.assertEqual(hcgui.current_target(self.win), "mini/t5")
+        focus.assert_not_called()
+        self.assertEqual(self.side.notice.current(), f"started {address}, not shown")
+        self.side.mouse_quiet = 0.0  # not a double click's second press
+        self.mouse(3, self.side.keychain_y)  # it exists now: the next click shows it
+        self.assertEqual(hcgui.current_target(self.win), address)
 
     def test_dev_servers_section_and_open(self):
         lines = self.lines()
@@ -9083,6 +11656,27 @@ class SettingsTests(unittest.TestCase):
             now[0] += hcgui.GONE_SECONDS + 1  # it stays away
             second.sync()
             self.assertNotEqual(hcgui.read_text(first.state / "group"), "space:api")
+
+    def test_the_sidebar_too_keeps_the_saved_space_while_the_home_server_is_left_out(self):
+        """The same start in the sidebar's own program: what it keeps of a terminal it started takes nothing from
+        what the engine keeps of its own start."""
+        hc = FakeHc([term("mini/t1", "/Users/x/dev/api", "claude-code"), term("t1", "/Users/me", "claude-code")],
+                    machines=[("mini", "me@mini")])
+        self.engine(hc, "mini").set_current("space:api")
+        hc.unlisted = {"mini/t1"}
+        now = [1000.0]
+        with mock.patch.object(hcgui.time, "monotonic", lambda: now[0]), \
+                mock.patch.object(hcgui.curses, "color_pair", lambda n: n << 8):
+            side = hcgui.Sidebar(FakeScr(40, 30), self.state, self.win)
+            side.refresh_once()
+            side.begin(False)
+            side.sync()
+            self.assertTrue(side.home_awaited())
+            self.assertEqual(hcgui.read_text(self.state / "group"), "space:api")
+            now[0] += hcgui.GONE_SECONDS + 1  # it stays away
+            side.sync()
+            self.assertFalse(side.home_awaited())
+            self.assertNotEqual(hcgui.read_text(self.state / "group"), "space:api")
 
     def test_a_start_while_the_home_server_is_left_out_shows_a_terminal_later(self):
         for away, want in ((4, "mini/t1"), (hcgui.GONE_SECONDS + 1, "t1")):
@@ -9637,6 +12231,13 @@ class RoleScriptTests(unittest.TestCase):
             shutil.copy(file, self.agents)
             self.role("agent:" + file.stem)
             self.assertIn(text.strip(), self.told("SessionStart", "startup"), file.stem)  # whole: not over the limit
+        # the limit is on the text without the head (role.sh's MAX): the tech lead's file is over it as a file
+        limit = int(re.search(r"^MAX=(\d+)$", (ROOT / "role.sh").read_text(), re.M).group(1))
+        lead = (ROOT / "roles" / "0tech-lead.md").read_bytes()
+        self.assertGreater(len(lead), limit)
+        self.assertLessEqual(len(lead.partition(b"\n---\n")[2]), limit)
+        self.assertIn(f"Of a file whose text, without the head between its two `---` lines, is over {limit:,} bytes",
+                      " ".join(readme.split()))
 
     def test_a_role_of_one_character(self):
         self.role("1")
@@ -10558,6 +13159,34 @@ class DictatedTests(unittest.TestCase):
             self.scr.typed = [*b"words"]
             self.assertEqual((hcgui.read_words(self.scr, key), len(self.scr.typed)), ([], 5))
 
+    def test_a_key_held_down_gives_back_no_more_than_curses_holds(self):
+        """A key held down while the pane was busy: hundreds of the same character wait. curses takes back about 137
+        keys and raises at the next one, which ended the pane."""
+
+        class Small(FakeScr):
+            room = 137
+
+            def unget(self, key):
+                if self.room <= 0:
+                    raise hcgui.curses.error("ungetch() returned ERR")
+                self.room -= 1
+                super().unget(key)
+
+        for held in ("j" * 300, "jk" * 150):
+            scr = Small(4, 60)
+            scr.typed = list(held.encode())[1:]
+            self.assertEqual(hcgui.read_words(scr, ord(held[0])), [], held)
+            self.assertEqual(bytes(scr.typed).decode(), held[1:hcgui.KEYS_BACK], held)  # the first ones, in order
+        scr = Small(4, 60)
+        scr.typed = [*b"j" * 300, hcgui.curses.KEY_UP, ord("x")]  # the key that ended the run is kept
+        self.assertEqual(hcgui.read_words(scr, ord("j")), [])
+        self.assertEqual(scr.typed, [*b"j" * (hcgui.KEYS_BACK - 1), hcgui.curses.KEY_UP, ord("x")])
+        scr = Small(4, 60)
+        scr.room = 40  # keys given back elsewhere took room: what does not fit is dropped, nothing raised
+        scr.typed = [ord("j")] * 300
+        self.assertEqual(hcgui.read_words(scr, ord("j")), [])
+        self.assertEqual(scr.typed, [ord("j")] * 40)
+
     def test_a_short_dictation_is_no_key(self):
         """A dictated "No." started a new terminal (n), "OK" opened the sidebar. OpenWhisperer's note of the words,
         there before the first of them is typed, tells them from keys typed by hand."""
@@ -10592,6 +13221,86 @@ class DictatedTests(unittest.TestCase):
         self.key("i")
         self.assertEqual((self.say("quit that"), self.side.help), ("quit that", False))
 
+    def test_typed_while_hc_works_is_dropped(self):
+        """m, a role and d wait for hc and a refresh. Keys typed on by hand meanwhile ("s", a name, enter) arrive
+        at once afterwards, as dictated words do: they went to the shown agent, as a prompt."""
+        real, said = self.hc.__call__, []
+
+        def slow(*args, **kw):
+            if args[0] in ("label", "kill"):
+                said.append(self.side.notice.current())
+                self.scr.typed = [*b"sdocs", 10]  # typed during the wait
+            return real(*args, **kw)
+
+        def loop():
+            """The rounds of the loop that follow: each waiting key read."""
+            self.tm.calls.clear()
+            while self.scr.typed:
+                self.side.on_key(self.scr.typed.pop(0))
+            return self.typed(), self.side.prompt
+
+        with mock.patch.object(hcgui, "run_hc", slow):
+            self.side.move_agent("mini/t1", "other")
+            self.assertEqual((list(self.scr.typed), loop()), ([], ("", None)))
+            self.assertEqual(self.hc.infos["mini/t1"]["labels"]["space"], "other")
+            self.assertEqual(self.side.notice.current(), "")
+            self.side.set_role("mini/t1", "words")
+            self.assertEqual((list(self.scr.typed), loop()), ([], ("", None)))
+            self.assertEqual(self.side.notice.current(), "role set for its next prompt")
+            self.side.cursor = hcgui.Item("agent", "space:other", "mini/t1")
+            self.key("d")
+            self.side.asked_at -= self.side.yes_hold
+            self.key("y")
+            self.assertEqual((list(self.scr.typed), loop()), ([], ("", None)))
+        self.assertIsNone(self.hc.find("mini/t1"))
+        self.assertEqual(said, ["moving…", "saving the role…", "ending 1 terminal…"])
+        self.assertEqual([c for c in self.hc.calls if c[0] == "run"], [])
+
+    def test_a_paste_made_while_hc_works_is_dropped_whole(self):
+        """A paste is longer than the keys read at once. Cut there, its start was dropped and the rest was no paste
+        any more: it went to the shown agent as words typed at once, each line with its enter."""
+        real = self.hc.__call__
+
+        def slow(*args, **kw):
+            if args[0] in ("label", "kill"):
+                self.scr.typed = waiting_paste()  # pasted during the wait
+            return real(*args, **kw)
+
+        def left():
+            """The keys left for the loop's next rounds, and what those rounds sent to the view: typed, pasted."""
+            keys = len(self.scr.typed)
+            self.tm.calls.clear()
+            self.tm.inputs.clear()
+            while self.scr.typed:
+                self.side.on_key(self.scr.typed.pop(0))
+            return keys, self.typed(), self.tm.inputs
+
+        with mock.patch.object(hcgui, "run_hc", slow):
+            self.side.move_agent("mini/t1", "other")
+            self.assertEqual(left(), (0, "", []), "m")
+            self.side.set_role("mini/t1", "words")
+            self.assertEqual(left(), (0, "", []), "a role")
+            self.side.cursor = hcgui.Item("agent", "space:other", "mini/t1")
+            self.key("d")
+            self.side.asked_at -= self.side.yes_hold
+            self.key("y")
+            self.assertEqual(left(), (0, "", []), "d")
+        self.assertIsNone(self.hc.find("mini/t1"))
+        self.assertEqual(hcgui.current_target(self.win), "mini/t5")
+
+    def test_typed_while_hc_fails_is_dropped_too(self):
+        def down(*args, **kw):
+            if args[0] == "label":
+                self.scr.typed = [*b"sdocs", 10]
+                raise hc_error("machine_unreachable", "mini: not connected")
+            return self.hc(*args, **kw)
+
+        with mock.patch.object(hcgui, "run_hc", down):
+            self.side.move_agent("mini/t1", "other")
+            self.assertEqual((self.scr.typed, self.side.notice.current()), ([], "move: mini: not connected"))
+            self.assertEqual(self.side.set_role("mini/t1", "words"), "mini: not connected")
+            self.assertEqual((self.scr.typed, self.side.notice.current()), ([], "role: mini: not connected"))
+
     def test_in_one_piece(self):
         """The next part of a long text is there only a moment later, as a dictation program types it."""
         text, parts = "now run the tests and tell me", [" which of them", " fail", "\r"]
@@ -10612,10 +13321,53 @@ class DictatedTests(unittest.TestCase):
         self.assertEqual((len(ran), self.typed()), (1, "now run the tests and tell me which of them fail"))
         self.assertIn("Enter", ran[0])
 
+    def test_what_is_typed_stands_in_no_process_list(self):
+        """Every account of this Mac can read a running program's arguments (ps): the keys are no part of tmux's, in
+        any form. tmux reads them on its stdin."""
+        text = "my secret words"
+        self.assertEqual(self.say(text), text)
+        pairs = {f"{byte:02x}" for byte in text.encode()}
+        for started in self.tm.started:
+            self.assertFalse(pairs & set(started), started)
+            self.assertNotIn("send-keys", started)
+        self.assertEqual(self.tm.started[-1], ("source-file", "-"))
+        self.assertEqual(self.tm.inputs, [])  # nor are they left in a buffer of tmux's, as a paste is
+        self.assertEqual(self.tm.selected()[-1], "%0")  # and the view has the keyboard, as before
+
     def test_a_very_long_text(self):
         text = "All of it, in order. " * 600
         self.assertEqual(self.say(text), text)
         self.assertLess(max(len(" ".join(call)) for call in map(list, self.tm.calls)), 16000)
+
+    def test_a_long_text_of_short_lines_stays_under_tmuxs_limit(self):
+        """An enter is a tmux command of its own, some 25 bytes where a character takes 3. Counted by keys alone,
+        a part of a text of short lines made a command over 16 KB: tmux refused it and that part was lost."""
+
+        def sent():
+            """The keys of every tmux call, in order, and the size of the largest call (its arguments)."""
+            keys, most = [], 0
+            for call in map(list, self.tm.calls):
+                most = max(most, sum(len(arg.encode()) + 1 for arg in call))
+                command = []
+                for arg in call + [";"]:
+                    if arg != ";":
+                        command.append(arg)
+                        continue
+                    if command[:3] == ["send-keys", "-t", "%0"]:
+                        keys += [int(x, 16) for x in command[4:]] if command[3] == "-H" else [command[3]]
+                    command = []
+            return keys, most
+
+        page = hcgui.curses.KEY_NPAGE
+        with mock.patch.object(hcgui, "key_name", lambda key: "C-S-M-NPage"):  # the longest name a key has
+            for keys in (([ord("a")] * 5 + [10]) * 1000, [ord("a"), 10] * 2500, [10] * 5000, [page] * 5000,
+                         [ord("a")] * 9000):
+                self.tm.calls.clear()
+                hcgui.send_keys_to_view(keys, self.win)
+                got, most = sent()
+                self.assertLess(most, 16000, keys[:6])
+                self.assertEqual(got, [{10: "Enter", page: "C-S-M-NPage"}.get(k, k) for k in keys], keys[:6])
+                self.assertEqual(list(self.tm.calls[-1][-3:]), ["select-pane", "-t", "%0"])  # then the keyboard
 
     def test_a_question_keeps_them_or_is_not_answered(self):
         self.key("s")
@@ -10785,6 +13537,45 @@ class FakeOpenWhisperer:
         self.stopped.append(spoken)
 
 
+class FakeMark:
+    """hcGUI's side on the agent for one terminal, as VoiceTests' hc answers for it: what role.sh and VOICE_SCRIPT keep
+    for Claude Code, hcGUI's extension and VOICE_SCRIPT_PI for Pi. A dictated prompt that is sent marks its answer as
+    asked for; "take" gives that answer once, "drop" gives it up, a typed prompt takes the mark off."""
+
+    def __init__(self, pi=False):
+        self.pi = pi
+        self.noted = self.asked = self.new = False  # there is a note; an answer is asked for; it is there
+        self.text = ""  # the last answer
+
+    def sent(self, dictated):
+        """A person's prompt is sent, with the label on the terminal or without."""
+        self.noted, self.asked, self.new = self.noted or dictated, dictated, False
+
+    def ended(self, text, person=True):
+        """A turn ends with `text`. Not a person's turn (another agent's message, a task that ended): an answer that
+        waits stays the one that is asked for."""
+        if person or not (self.asked and self.new):
+            self.text, self.new = text, True
+
+    def __getitem__(self, how):
+        """What the script answers: its exit code and what it prints."""
+        if not self.noted:
+            return 3, ""
+        if how == "again":
+            return (0, self.text) if self.text else (6, "")
+        if not self.asked:
+            return 4, ""
+        if how == "look":
+            return 0, ""
+        if how == "drop" and not self.pi:
+            self.asked = False
+            return 0, ""
+        if not self.new or not (self.text or how == "drop"):
+            return 6, ""  # Pi's extension writes its note at the end of the run
+        self.asked = False
+        return 0, "" if how == "drop" else self.text
+
+
 class VoiceTests(unittest.TestCase):
     """Voice with an OpenWhisperer, an hc and a tmux of its own; its two steps called by hand."""
 
@@ -10813,6 +13604,9 @@ class VoiceTests(unittest.TestCase):
         hcgui.write_voice_on(True, self.state)
         hcgui.show("mini/t1", self.win)
         self.voice = hcgui.Voice(self.win, self.state, self.hc, self.app)
+        # No wait by the clock between two looks for a label that is still on the terminal (Voice.not_dictated): it
+        # would hold a test for VOICE_HOOK each time. The looks themselves stay
+        self.voice.stopped.wait = lambda seconds=None: self.voice.stopped.is_set()
         self.voice.listen()
 
     def hc(self, *args, timeout=10.0):
@@ -11175,14 +13969,14 @@ class VoiceTests(unittest.TestCase):
         self.labels.clear()
         del self.app.notes[words]
         self.wait()
-        self.turn("done")
-        self.assertEqual((self.said, self.labels), (["It works."], []))
+        self.turn("done")  # the prompt sent last there is the one its own hook has: the end of that turn is said by it
+        self.assertEqual((self.said, self.labels, self.scripts), ([], [], ["drop"]))
         words = self.dictate()
         self.sent()
         del self.app.notes[words]  # OpenWhisperer deletes it itself after 15 minutes
         with mock.patch.object(hcgui.time, "time", lambda: self.voice.heard + 901):
             self.turn("done")
-        self.assertEqual(self.said, ["It works."] * 2)
+        self.assertEqual(self.said, ["It works."])
 
     def test_the_label_when_enter_follows_at_once(self):
         """With the words' SHA-256 the label counts for this prompt only: it may come after it."""
@@ -11844,10 +14638,54 @@ class VoiceTests(unittest.TestCase):
         for age, said in ((55, ["It works."]), (65, [])):
             self.dictate()
             self.turn("working", turn=self.term["turn"])
-            self.term["status_ms"] = int((time.time() - age) * 1000)
-            self.turn("done")
+            ended = time.time()
+            self.term["status_ms"] = int(ended * 1000)
+            with mock.patch.object(hcgui.time, "time", lambda: ended + age):  # nobody looked until then: the Mac slept
+                self.turn("done")
             self.assertEqual((list(self.said), self.voice.asked), (said, {}), age)
             del self.said[:]
+
+    def test_a_server_whose_clock_is_behind_is_answered_aloud_too(self):
+        """Since when a terminal has its status is its own machine's time: on a server over a minute behind this Mac
+        every answer counted as old, and none was read aloud, without a word."""
+        for behind, looked in ((90, True), (500, True), (90, False)):
+            self.dictate()
+            if looked:  # while it worked; else it had ended by the first look
+                self.term["status_ms"] = int((time.time() - behind) * 1000)
+                self.turn("working", turn=self.term["turn"])
+            self.term["status_ms"] = int((time.time() - behind) * 1000)
+            self.turn("done")
+            self.assertEqual((list(self.said), self.voice.asked), (["It works."], {}), (behind, looked))
+            del self.said[:]
+
+    def test_a_long_turn_of_such_a_server_is_answered_aloud_too(self):
+        """The agent works for minutes; or the prompt waits that long before it is sent, and is answered between two
+        looks. The words were typed long ago by then, and the server's own time for the end is behind: only the last
+        look that did not show the end tells that the answer is new."""
+        behind = 90
+        for works in (True, False):
+            self.dictate()
+            typed = time.time()
+            self.term["status_ms"] = int((typed - behind) * 1000)
+            if works:
+                self.turn("working", turn=self.term["turn"])
+            with mock.patch.object(hcgui.time, "time", lambda: typed + 298):  # five minutes on, and nothing new
+                self.wait()
+            self.term["status_ms"] = int((typed + 299 - behind) * 1000)
+            with mock.patch.object(hcgui.time, "time", lambda: typed + 300):
+                self.turn("done")
+            self.assertEqual((list(self.said), self.voice.asked), (["It works."], {}), works)
+            del self.said[:]
+
+    def test_an_old_answer_of_such_a_server_is_not_read_either(self):
+        for behind in (0, 90):
+            self.dictate()
+            self.turn("working", turn=self.term["turn"])
+            looked = time.time()
+            self.term["status_ms"] = int((looked + 5 - behind) * 1000)  # it ended 5 seconds after that look
+            with mock.patch.object(hcgui.time, "time", lambda: looked + 300):  # the Mac slept, and looks again now
+                self.turn("done")
+            self.assertEqual((list(self.said), self.voice.asked), ([], {}), behind)
 
     def test_only_its_own_words_are_stopped(self):
         hcgui.show("mini/t2", self.win)
@@ -12045,8 +14883,9 @@ class VoiceTests(unittest.TestCase):
 
     def test_and_when_that_dictation_came_to_nothing(self):
         """Then the answer that was fetched is said after all, without a second fetch: it is given only once."""
+        self.keeps = True  # the label of words that were not typed is still on the terminal
         self.dictate()
-        self.turn("working", turn=4)
+        self.sent()
         words = []
         self.meanwhile = lambda: words.append(self.dictate())
         self.turn("done")
@@ -12055,6 +14894,30 @@ class VoiceTests(unittest.TestCase):
         self.wait()
         self.wait()
         self.assertEqual((self.said, self.scripts, self.voice.asked), (["It works."], ["take"], {}))
+
+    def test_and_when_a_prompt_dictated_before_the_end_keeps_it(self):
+        """The next prompt was dictated while the agent worked, and is not sent: it is the one waited for when the
+        turn ends, and the one that keeps the answer fetched while the key is down. The words dictated then are not
+        typed: the answer is said, and not fetched again for the prompt it answers, which got nothing and was
+        forgotten without a word."""
+        for app in hcgui.VOICE_AGENTS:
+            self.setUp()
+            mark = self.both(app)
+            self.dictate()
+            self.wait()
+            self.prompt()
+            self.dictate()  # the next one, while it works
+            self.wait()
+            self.meanwhile = lambda: self.app.now.update(recording=True)  # the key goes down while it is fetched
+            self.ends("Done.\n\U0001f50a The first.")
+            self.meanwhile = lambda: None
+            self.assertEqual((self.said, self.scripts, mark.asked), ([], ["take"], False), app)
+            self.app.now = {}
+            words = self.dictate()
+            del self.app.notes[words]  # OpenWhisperer could not type it
+            for _ in range(2):
+                self.wait()
+            self.assertEqual((self.said, self.scripts, self.voice.asked), (["The first."], ["take"], {}), app)
 
     def test_the_listener_counts_as_dictating_before_it_asks(self):
         """The turn ends and the next prompt is dictated within one second: the listener's last look at OpenWhisperer
@@ -12375,8 +15238,10 @@ class VoiceTests(unittest.TestCase):
         self.ow(muted=False)
         self.dictate()
         self.turn("working", turn=5)
-        self.term["status_ms"] = int((time.time() - 300) * 1000)  # the Mac slept
-        self.turn("done")
+        ended = time.time()
+        self.term["status_ms"] = int(ended * 1000)
+        with mock.patch.object(hcgui.time, "time", lambda: ended + 300):  # the Mac slept
+            self.turn("done")
         self.assertEqual((self.said, self.voice.asked), ([], {}))
         self.app.now = None
         for _ in range(3):
@@ -12561,6 +15426,43 @@ class VoiceTests(unittest.TestCase):
         self.turn("done")
         self.assertEqual(held[-1], ("label", "voice=", True))
 
+    def test_words_that_came_to_nothing_leave_the_label_of_the_next_dictation(self):
+        """`follow` finds that the words before were not typed and asks the terminal; while it asks, `listen` takes
+        in the next dictation to the same terminal and sets its label. That label is the new prompt's: it stays."""
+        self.keeps = True
+        first = self.dictate()
+        self.wait()
+        del self.app.notes[first]  # OpenWhisperer could not type it
+        hc, began, second = self.voice.hc, [], []
+
+        def meanwhile(*args, **kwargs):
+            if args[0] == "get" and not began:
+                began.append(True)
+                second.append(self.dictate())  # the listener, while the follower waits for hc
+            return hc(*args, **kwargs)
+
+        self.voice.hc = meanwhile
+        self.wait()
+        self.assertEqual(len(second), 1)
+        self.assertEqual(self.voice.asked["mini/t1"].words, second[0])
+        self.assertTrue(self.term["labels"]["voice"], self.labels)  # not taken off
+
+    def test_words_that_came_to_nothing_lose_their_label_under_the_lock(self):
+        """With no dictation after them the label comes off, as `listen` sets one: under the one lock. Also when
+        voice was switched off meanwhile and nothing is waited for."""
+        for cleared in (False, True):
+            self.keeps = True
+            self.dictate()
+            old = self.voice.asked["mini/t1"]
+            if cleared:
+                self.voice.asked.clear()
+            held, hc = [], self.voice.hc
+            self.voice.hc = lambda *a, **k: (held.append((a[0], a[-1], self.voice.marking.locked())), hc(*a, **k))[1]
+            self.voice.not_dictated(old)
+            self.voice.hc = hc
+            self.assertEqual(held, [("get", "--json", False), ("label", "voice=", True)], cleared)
+            self.assertEqual((self.term["labels"]["voice"], self.voice.asked), ("", {}), cleared)
+
     def test_nothing_is_said_into_a_dictation(self):
         """OpenWhisperer holds a text while it records and starts it when the key is let go (review, 26 Dec)."""
         self.dictate()
@@ -12651,6 +15553,22 @@ class VoiceTests(unittest.TestCase):
         self.voice.listen()
         self.assertEqual(hcgui.read_text(self.win / "voice"), "")
 
+    def test_the_sign_with_a_full_disk(self):
+        """The sign cannot be written: the look goes on to its end all the same, and the sign is tried again a second
+        later, not at every look. Each look ended there on an error, and the next one came a second later by the
+        clock, not with the next note: its label was set up to a second after the words."""
+        full = full_disk(self, "voice")
+        full[0] = True
+        self.ow(recording=True)  # the key is down: the sign is to be "listening"
+        self.assertEqual((self.voice.sign, hcgui.read_text(self.win / "voice")), ("voice", "voice"))
+        self.dictate()
+        self.assertEqual(len(self.labels), 1)
+        full[0] = False
+        self.dictate()  # within that second: not tried yet
+        self.assertEqual((self.voice.sign, hcgui.read_text(self.win / "voice")), ("voice", "voice"))
+        self.ow()
+        self.assertEqual((self.voice.sign, hcgui.read_text(self.win / "voice")), ("listening", "listening"))
+
     def test_the_thread_ends(self):
         with mock.patch.object(hcgui.OpenWhisperer, "ask", side_effect=OSError(hcgui.VOICE_AWAY)):
             voice = hcgui.Voice(self.win, self.state, self.hc)
@@ -12659,6 +15577,563 @@ class VoiceTests(unittest.TestCase):
             voice.stop()
             thread.join(10)
             self.assertFalse(thread.is_alive())
+
+    # An agent on this Mac that OpenWhisperer reads aloud itself: its own hook for Claude Code, its own extension for Pi
+    def both(self, app="claude-code"):
+        """hcGUI's side on the agent keeps its mark (FakeMark), and hc its labels. The mark."""
+        self.keeps = True
+        self.term["status"]["app"] = app
+        self.mark = self.by_term["t1.pi" if app == "pi" else "t1"] = FakeMark(app == "pi")
+        return self.mark
+
+    def prompt(self, taken=""):
+        """The prompt in the field is sent: hcGUI's side on the agent takes the label off and marks the answer when the
+        label was there. `taken`: the prompt is these dictated words and no others, so OpenWhisperer's own hook takes
+        its note of them and speaks the answer itself."""
+        self.mark.sent(bool(self.term["labels"].get("voice")))
+        self.term["labels"] = {}
+        if taken:
+            del self.app.notes[taken]
+        self.term["status"]["state"] = "working"
+        self.wait()
+
+    def ends(self, text, person=True, state="done"):
+        """The turn ends with this answer. `person`: a person sent its prompt."""
+        self.mark.ended(text, person)
+        self.turn(state)
+
+    def test_what_openwhisperer_speaks_is_not_said_when_the_next_prompt_is_dictated_meanwhile(self):
+        """A prompt sent as it was dictated: OpenWhisperer's own hook takes its note and speaks the answer, and hcGUI
+        steps back. hcGUI's side on the agent has marked that answer as asked for all the same. The next prompt is
+        dictated while the agent works, and not sent: the answer that ends then was said a second time."""
+        for app in hcgui.VOICE_AGENTS:
+            self.setUp()
+            mark = self.both(app)
+            first = self.dictate()
+            self.wait()
+            self.prompt(first)
+            self.dictate()  # the next one, while it works
+            self.wait()
+            self.ends("Done.\n\U0001f50a The first.")
+            self.wait()
+            self.assertEqual((self.said, list(self.voice.notices)), ([], []), app)
+            self.assertEqual((mark.asked, list(self.voice.asked), self.scripts), (False, ["mini/t1"], ["drop"]), app)
+            self.prompt()  # changed by hand: nobody took its note, and hcGUI speaks
+            self.ends("Done.\n\U0001f50a The second.")
+            self.assertEqual((self.said, self.voice.asked), (["The second."], {}), app)
+
+    def test_and_when_the_next_prompt_is_dictated_in_two_parts(self):
+        """The second part takes the place of the first: it knows as well whose turn ends first. So does a third."""
+        for app in hcgui.VOICE_AGENTS:
+            for parts in (2, 3):
+                self.setUp()
+                mark = self.both(app)
+                first = self.dictate()
+                self.wait()
+                self.prompt(first)
+                for _ in range(parts):
+                    last = self.dictate()
+                    self.wait()
+                self.ends("Done.\n\U0001f50a The first.")
+                self.wait()
+                self.assertEqual((self.said, mark.asked, self.voice.asked["mini/t1"].words), ([], False, last),
+                                 (app, parts))
+                self.prompt()
+                self.ends("Done.\n\U0001f50a The second.")
+                self.assertEqual((self.said, self.voice.asked), (["The second."], {}), (app, parts))
+
+    def test_what_openwhisperer_spoke_is_not_read_after_a_turn_nobody_sent(self):
+        """Nobody took the answer OpenWhisperer spoke: it stayed marked as asked for. Much later a turn runs there that
+        no person sent (Pi: another agent's message; Claude Code: a task in the background ended), the next prompt is
+        dictated meanwhile, and at that turn's end the old answer was read aloud."""
+        for app in hcgui.VOICE_AGENTS:
+            self.setUp()
+            mark = self.both(app)
+            first = self.dictate()
+            self.wait()
+            self.prompt(first)
+            self.ends("Done.\n\U0001f50a The first.")
+            self.wait()
+            self.clock += 3600
+            self.term["status"]["state"] = "working"  # nobody's prompt
+            self.wait()
+            self.dictate()
+            self.wait()
+            self.ends("Noted.", person=False)
+            self.wait()
+            self.assertEqual((self.said, list(self.voice.notices)), ([], []), app)
+            self.assertEqual((mark.asked, self.scripts[0], list(self.voice.asked)), (False, "drop", ["mini/t1"]), app)
+
+    def test_the_next_prompt_sent_into_the_turn_openwhisperer_speaks_for(self):
+        """Then the end of that turn is the new prompt's too, and nobody took its note (OpenWhisperer's extension does
+        not hear of a prompt sent while Pi works; for Claude Code: changed by hand): said, as ever."""
+        for app in hcgui.VOICE_AGENTS:
+            self.setUp()
+            mark = self.both(app)
+            first = self.dictate()
+            self.wait()
+            self.prompt(first)
+            self.dictate()
+            self.wait()
+            self.prompt()
+            self.ends("Done.\n\U0001f50a Both are done.")
+            self.assertEqual((self.said, self.voice.asked, mark.asked, self.scripts),
+                             (["Both are done."], {}, False, ["take"]), app)
+
+    def test_words_not_typed_with_the_marks_kept(self):
+        """The note goes with the label still on the terminal: the words were not typed. All as before them, and the
+        label comes off; nothing on the agent's side is asked or changed."""
+        for app in hcgui.VOICE_AGENTS:
+            self.setUp()
+            mark = self.both(app)
+            words = self.dictate()
+            self.wait()
+            del self.app.notes[words]
+            self.wait()
+            self.assertEqual((self.labels[-1], self.voice.asked, self.scripts, mark.noted),
+                             (("mini/t1", "voice="), {}, [], False), app)
+
+    def test_alone_the_next_prompt_dictated_while_the_first_works(self):
+        """No other program takes a note: the answer to the first prompt is said when its turn ends with the next
+        prompt dictated and not sent, and the answer to that one after it."""
+        for app in hcgui.VOICE_AGENTS:
+            self.setUp()
+            mark = self.both(app)
+            self.dictate()
+            self.wait()
+            self.prompt()
+            self.dictate()
+            self.wait()
+            self.ends("Done.\n\U0001f50a The first.")
+            self.assertEqual((self.said, list(self.voice.asked), mark.asked), (["The first."], ["mini/t1"], False), app)
+            self.prompt()
+            self.ends("Done.\n\U0001f50a The second.")
+            self.assertEqual((self.said, self.voice.asked, self.scripts),
+                             (["The first.", "The second."], {}, ["take", "take"]), app)
+
+    def test_alone_the_first_is_sent_and_the_next_words_are_not_typed(self):
+        """All as before those words: the answer to the first prompt is waited for, also when no look at its terminal
+        came between its sending and the next dictation."""
+        for app in hcgui.VOICE_AGENTS:
+            for looked in (True, False):
+                self.setUp()
+                mark = self.both(app)
+                self.dictate()
+                self.wait()
+                mark.sent(True)
+                self.term["labels"] = {}
+                self.term["status"]["state"] = "working"
+                if looked:
+                    self.wait()
+                words = self.dictate()
+                del self.app.notes[words]
+                self.wait()
+                self.assertEqual((self.labels[-1], list(self.voice.asked)), (("mini/t1", "voice="), ["mini/t1"]),
+                                 (app, looked))
+                self.ends("Done.\n\U0001f50a The first.")
+                self.assertEqual((self.said, self.voice.asked, mark.asked), (["The first."], {}, False), (app, looked))
+
+    def test_alone_the_answer_to_a_question_is_dictated(self):
+        """An answer to a question is no prompt: its label comes off again, with it the label of the prompt dictated
+        before the question and not sent, and the prompt sent before that one is waited for again. The question was
+        said for that one too: it was said a second time, just after the person had answered it."""
+        for app in hcgui.VOICE_AGENTS:
+            self.setUp()
+            mark = self.both(app)
+            self.dictate()
+            self.wait()
+            self.prompt()
+            self.dictate()  # the next prompt, while it works: not sent
+            self.wait()
+            self.turn("blocked", "May I?")
+            self.assertEqual(self.said, ["It waits for you. May I?"], app)
+            self.dictate()  # the answer to the question
+            for _ in range(2):
+                self.wait()
+            self.assertEqual((self.said, self.term["labels"]), (["It waits for you. May I?"], {"voice": ""}), app)
+            self.turn("working", turn=self.term["turn"])
+            self.ends("Done.\n\U0001f50a The first.")
+            self.assertEqual((self.said[1:], self.voice.asked, mark.asked, self.scripts),
+                             (["The first."], {}, False, ["look", "take"]), app)
+
+    def test_alone_the_words_dictated_before_a_question_are_not_typed(self):
+        """All as before those words, but for the question: it was said while they waited, and is not said again for
+        the prompt before them, also when no look at its terminal had shown that one as sent."""
+        for app in hcgui.VOICE_AGENTS:
+            for looked in (True, False):
+                self.setUp()
+                mark = self.both(app)
+                self.dictate()
+                self.wait()
+                mark.sent(True)
+                self.term["labels"] = {}
+                self.term["status"]["state"] = "working"
+                if looked:
+                    self.wait()
+                words = self.dictate()
+                self.wait()
+                self.turn("blocked", "May I?")
+                del self.app.notes[words]
+                for _ in range(2):
+                    self.wait()
+                self.assertEqual((self.said, self.labels[-1]), (["It waits for you. May I?"], ("mini/t1", "voice=")),
+                                 (app, looked))
+                self.turn("working", turn=self.term["turn"])
+                self.ends("Done.\n\U0001f50a The first.")
+                self.assertEqual((self.said[1:], self.voice.asked, mark.asked, self.scripts),
+                                 (["The first."], {}, False, ["look", "take"]), (app, looked))
+
+    def theirs(self, app):
+        """A prompt sent as it was dictated, to an agent that OpenWhisperer reads aloud itself; its turn runs."""
+        self.setUp()
+        mark = self.both(app)
+        self.prompt(self.dictate())
+        self.assertEqual((self.voice.asked["mini/t1"].theirs, mark.asked, self.labels[1:]), (True, True, []), app)
+        return mark
+
+    def test_the_turn_openwhisperer_speaks_for_is_followed_to_its_end(self):
+        """Nothing of it is said, and at its end the mark on the agent's side is used up. Nothing is waited for then."""
+        for app in hcgui.VOICE_AGENTS:
+            mark = self.theirs(app)
+            for _ in range(3):
+                self.wait()
+            self.assertEqual((self.scripts, list(self.voice.asked)), ([], ["mini/t1"]), app)
+            self.ends("Done.\n\U0001f50a The first.")
+            self.wait()
+            self.assertEqual((self.said, list(self.voice.notices)), ([], []), app)
+            self.assertEqual((self.scripts, self.readers), (["drop"], [app]), app)
+            self.assertEqual((mark.asked, self.voice.asked), (False, {}), app)
+            self.voice.again("mini/t1")  # p reads it all the same: a person asked
+            self.assertEqual(self.said, ["The first."], app)
+
+    def test_a_question_in_the_turn_openwhisperer_speaks_for(self):
+        """hcGUI has stepped back for that prompt: what the agent waits for is not said either, and the turn goes on."""
+        for app in hcgui.VOICE_AGENTS:
+            mark = self.theirs(app)
+            self.turn("blocked", "Allow Bash?")
+            self.wait()
+            self.assertEqual((self.said, self.scripts, mark.asked), ([], [], True), app)
+            self.turn("working", turn=self.term["turn"])
+            self.dictate()  # the next prompt, while it goes on
+            self.turn("blocked", "Allow it again?")
+            self.assertEqual((self.said, self.scripts), ([], []), app)
+            self.turn("working", turn=self.term["turn"])
+            self.ends("Done.\n\U0001f50a The first.")
+            self.assertEqual((self.said, self.scripts, mark.asked, list(self.voice.asked)),
+                             ([], ["drop"], False, ["mini/t1"]), app)
+
+    def test_the_turn_openwhisperer_speaks_for_ends_while_the_next_prompt_is_dictated(self):
+        """Nothing is fetched while somebody dictates. The mark is used up once the words are there, with the new
+        prompt waiting: it stayed when that prompt was never sent, for the end of a turn nobody sent."""
+        for app in hcgui.VOICE_AGENTS:
+            mark = self.theirs(app)
+            self.app.now = {"recording": True}
+            self.ends("Done.\n\U0001f50a The first.")
+            self.assertEqual((self.scripts, mark.asked), ([], True), app)
+            self.app.now = {}
+            self.dictate()
+            self.wait()
+            self.assertEqual((self.said, self.scripts, mark.asked, list(self.voice.asked)),
+                             ([], ["drop"], False, ["mini/t1"]), app)
+            self.prompt()
+            self.ends("Done.\n\U0001f50a The second.")
+            self.assertEqual((self.said, self.voice.asked), (["The second."], {}), app)
+
+    def test_read_aloud_while_the_turn_openwhisperer_speaks_for_runs(self):
+        for app in hcgui.VOICE_AGENTS:
+            mark = self.theirs(app)
+            mark.text = "\U0001f50a The one before."
+            hcgui.say_again(self.win)
+            self.wait()
+            self.assertEqual((self.said, self.scripts), (["The one before."], ["again"]), app)
+            self.ends("Done.\n\U0001f50a The first.")
+            self.assertEqual((self.said, self.voice.asked, mark.asked), (["The one before."], {}, False), app)
+
+    def test_voice_switched_off_and_on_while_the_turn_openwhisperer_speaks_for_runs(self):
+        """Nothing is waited for with voice off, but that turn's end: the mark on the agent's side is used up there.
+        Else a turn nobody sent gave the old answer later, with voice on again and a prompt dictated meanwhile."""
+        for app in hcgui.VOICE_AGENTS:
+            for on_again in (False, True):
+                mark = self.theirs(app)
+                self.dictate()  # the next prompt: not waited for with voice off
+                hcgui.write_voice_on(False, self.state)
+                self.voice.listen()
+                self.wait()
+                theirs = self.voice.asked["mini/t1"]
+                self.assertEqual((theirs.theirs, theirs.before), (True, None), app)
+                if on_again:
+                    hcgui.write_voice_on(True, self.state)
+                    self.voice.listen()
+                    self.wait()
+                self.ends("Done.\n\U0001f50a The first.")
+                self.assertEqual((self.said, self.scripts, mark.asked, self.voice.asked), ([], ["drop"], False, {}),
+                                 (app, on_again))
+                hcgui.write_voice_on(True, self.state)
+                self.voice.listen()
+                self.term["status"]["state"] = "working"  # nobody's prompt
+                self.wait()
+                self.dictate()
+                self.ends("Noted.", person=False)
+                self.assertEqual(self.said, [], (app, on_again))
+
+    def test_the_terminal_ends_in_the_turn_openwhisperer_speaks_for(self):
+        for app in hcgui.VOICE_AGENTS:
+            self.theirs(app)
+            self.voice.hc = mock.Mock(side_effect=subprocess.CalledProcessError(
+                1, ["hc"], stderr=json.dumps({"error": {"kind": "not_found", "message": "no such terminal"}})))
+            self.wait()
+            self.assertEqual((self.voice.asked, self.scripts), ({}, []), app)
+
+    def test_the_machine_is_silent_at_the_end_of_the_turn_openwhisperer_speaks_for(self):
+        """The mark could not be used up: once more, and at the next end there if it still cannot."""
+        for app in hcgui.VOICE_AGENTS:
+            mark = self.theirs(app)
+            hc = self.voice.hc
+            self.voice.hc = lambda *a, **k: (_ for _ in ()).throw(OSError("no")) if a[0] == "exec" else hc(*a, **k)
+            self.ends("Done.\n\U0001f50a The first.")
+            self.voice.hc = hc
+            self.assertEqual((mark.asked, list(self.voice.asked)), (True, ["mini/t1"]), app)
+            self.wait()  # it answers again
+            self.assertEqual((mark.asked, self.voice.asked, self.scripts), (False, {}, ["drop"]), app)
+            mark = self.theirs(app)
+            self.voice.hc = lambda *a, **k: (_ for _ in ()).throw(OSError("no")) if a[0] == "exec" else hc(*a, **k)
+            self.ends("Done.\n\U0001f50a The first.")
+            for _ in range(hcgui.VOICE_TRIES + 2):
+                self.wait()
+            self.assertEqual((mark.asked, self.voice.asked["mini/t1"].theirs, self.said), (True, True, []), app)
+            self.voice.hc = hc
+            self.term["status"]["state"] = "working"
+            self.wait()
+            self.ends("Noted.", person=False)
+            self.assertEqual((mark.asked, self.voice.asked, self.said), (False, {}, []), app)
+
+    def test_pi_counts_an_end_before_the_run_openwhisperer_speaks_for_is_over(self):
+        """Pi's extension writes its note at the end of the run, from what it remembers: a mark given up before that
+        were back with the answer. So it is given up when the answer is there."""
+        mark = self.theirs("pi")
+        self.turn("idle")  # herdr-core counted a turn, and the run goes on
+        self.wait()
+        self.assertEqual((self.scripts, mark.asked, self.voice.asked["mini/t1"].theirs), (["drop"], True, True))
+        self.turn("working", turn=self.term["turn"])
+        self.ends("Done.\n\U0001f50a The first.")
+        self.assertEqual((self.said, self.scripts, mark.asked, self.voice.asked), ([], ["drop", "drop"], False, {}))
+
+    def test_a_prompt_of_its_own_sent_into_that_turn_and_the_next_one_dictated(self):
+        """The prompt sent last there is hcGUI's own: the end is said, whatever is dictated after it and not sent."""
+        for app in hcgui.VOICE_AGENTS:
+            mark = self.theirs(app)
+            self.dictate()
+            self.wait()
+            self.prompt()  # nobody took its note
+            self.dictate()  # and the next one, not sent
+            self.wait()
+            self.ends("Done.\n\U0001f50a Both are done.")
+            self.assertEqual((self.said, list(self.voice.asked), mark.asked), (["Both are done."], ["mini/t1"], False),
+                             app)
+            self.prompt()
+            self.ends("Done.\n\U0001f50a The third.")
+            self.assertEqual((self.said[1:], self.voice.asked), (["The third."], {}), app)
+
+    def test_a_prompt_of_its_own_sent_at_once_into_that_turn(self):
+        """Enter follows the words at once, and the label is gone before the first look at the terminal: a prompt took
+        it. The next one is dictated before the next look: the prompt sent last there is still hcGUI's own."""
+        for app in hcgui.VOICE_AGENTS:
+            mark = self.theirs(app)
+            hc = self.voice.hc
+
+            def at_once(*args, **kwargs):
+                out = hc(*args, **kwargs)
+                if args[0] == "label":
+                    mark.sent(True)
+                    self.term["labels"] = {}
+                return out
+
+            self.voice.hc = at_once
+            self.dictate()
+            self.voice.hc = hc
+            self.dictate()
+            self.ends("Done.\n\U0001f50a Both are done.")
+            self.assertEqual((self.said, mark.asked, self.scripts), (["Both are done."], False, ["take"]), app)
+
+    def test_words_not_typed_after_the_end_that_was_waited_for(self):
+        """What was waited for before them has had its end: nothing is waited for then, and nothing is fetched again."""
+        for app in hcgui.VOICE_AGENTS:
+            for taken in (False, True):  # the first prompt is hcGUI's own, or OpenWhisperer's hook has it
+                self.setUp()
+                self.both(app)
+                first = self.dictate()
+                self.wait()
+                self.prompt(first if taken else "")
+                words = self.dictate()
+                self.wait()
+                self.ends("Done.\n\U0001f50a The first.")
+                del self.app.notes[words]
+                for _ in range(3):
+                    self.wait()
+                self.assertEqual((self.said, self.voice.asked, self.scripts),
+                                 ([], {}, ["drop"]) if taken else (["The first."], {}, ["take"]), (app, taken))
+
+    def test_words_not_typed_while_the_turn_openwhisperer_speaks_for_runs(self):
+        """A dictation that came to nothing leaves all as before it: the turn is theirs still, and the label is off."""
+        for app in hcgui.VOICE_AGENTS:
+            mark = self.theirs(app)
+            self.dictate()
+            self.wait()
+            words = self.dictate()  # in two parts, and OpenWhisperer could not type the second
+            self.wait()
+            del self.app.notes[words]
+            self.wait()
+            theirs = self.voice.asked["mini/t1"]
+            self.assertEqual((theirs.theirs, self.labels[-1]), (True, ("mini/t1", "voice=")), app)
+            self.ends("Done.\n\U0001f50a The first.")
+            self.assertEqual((self.said, mark.asked, self.voice.asked), ([], False, {}), app)
+
+    def test_dictated_at_its_question_while_the_turn_openwhisperer_speaks_for_runs(self):
+        """An answer to a question is no prompt: the label comes off again, with it the label of the prompt dictated
+        before and not sent. The turn is theirs still."""
+        for app in hcgui.VOICE_AGENTS:
+            mark = self.theirs(app)
+            self.dictate()
+            self.wait()
+            self.turn("blocked", "Allow Bash?")
+            self.dictate()
+            self.assertEqual((self.term["labels"], self.voice.asked["mini/t1"].theirs), ({"voice": ""}, True), app)
+            self.turn("working", turn=self.term["turn"])
+            self.ends("Done.\n\U0001f50a The first.")
+            self.assertEqual((self.said, mark.asked, self.voice.asked), ([], False, {}), app)
+
+    def test_the_next_prompt_waits_longer_than_a_label_lasts_while_that_turn_runs(self):
+        """A turn of more than ten minutes: the prompt dictated meanwhile still knows whose turn ends."""
+        for app in hcgui.VOICE_AGENTS:
+            mark = self.theirs(app)
+            self.dictate()
+            self.wait()
+            self.wait(hcgui.VOICE_LASTS + 60)
+            self.ends("Done.\n\U0001f50a The first.")
+            self.assertEqual((self.said, mark.asked, self.scripts), ([], False, ["drop"]), app)
+
+    def test_its_own_answer_is_said_and_the_next_prompt_is_openwhisperers(self):
+        """A prompt changed by hand is hcGUI's; the next one is dictated while it works, and sent as it is after that
+        answer: OpenWhisperer's own hook takes it. The second answer was said by both."""
+        for app in hcgui.VOICE_AGENTS:
+            self.setUp()
+            mark = self.both(app)
+            self.dictate()
+            self.wait()
+            self.prompt()
+            second = self.dictate()
+            self.wait()
+            self.ends("Done.\n\U0001f50a The first.")
+            self.assertEqual(self.said, ["The first."], app)
+            self.prompt(second)
+            self.assertTrue(self.voice.asked["mini/t1"].theirs, app)
+            self.ends("Done.\n\U0001f50a The second.")
+            self.assertEqual((self.said, mark.asked, self.voice.asked, self.scripts),
+                             (["The first."], False, {}, ["take", "drop"]), app)
+
+    def test_its_own_answer_ends_while_the_prompt_openwhisperer_takes_is_dictated(self):
+        """The answer is fetched and kept while the next prompt is dictated to the same agent. That one is sent as it
+        is: nothing is waited for but the end of its turn, which OpenWhisperer speaks. It was said by both."""
+        for app in hcgui.VOICE_AGENTS:
+            self.setUp()
+            mark = self.both(app)
+            self.dictate()
+            self.wait()
+            self.prompt()
+            words = []
+            self.meanwhile = lambda: words.append(self.dictate())
+            self.ends("Done.\n\U0001f50a The first.")
+            self.meanwhile = lambda: None
+            self.assertEqual((self.said, self.scripts, len(words)), ([], ["take"], 1), app)
+            self.prompt(words[0])
+            self.assertTrue(self.voice.asked["mini/t1"].theirs, app)
+            self.ends("Done.\n\U0001f50a The second.")
+            self.assertEqual((self.said, mark.asked, self.voice.asked, self.scripts), ([], False, {}, ["take", "drop"]),
+                             app)
+
+    def test_openwhisperers_hook_is_faster_than_role_sh(self):
+        """Claude Code runs the two hooks side by side: the note can be gone while the label is still there. It is
+        looked for a moment longer, and not taken for words that were not typed: role.sh marks the answer then, and
+        nobody waited for the end of that turn."""
+        mark = self.both()
+        words = self.dictate()
+        self.wait()
+        mark.sent(True)
+        del self.app.notes[words]  # the label is still on the terminal
+        self.term["status"]["state"] = "working"
+        hc, looks = self.voice.hc, []
+
+        def later(*args, **kwargs):
+            looks.append(args[0])
+            if looks.count("get") == 2:
+                self.term["labels"] = {}  # role.sh got there
+            return hc(*args, **kwargs)
+
+        self.voice.hc = later
+        self.wait()
+        self.voice.hc = hc
+        self.assertEqual((self.voice.asked["mini/t1"].theirs, looks.count("label")), (True, 0))
+        self.dictate()
+        self.ends("Done.\n\U0001f50a The first.")
+        self.assertEqual((self.said, mark.asked), ([], False))
+
+    def test_that_moment_is_over_by_the_clock(self):
+        """The label of words that were not typed is looked for until VOICE_HOOK is over, and once more at least, not
+        five more times however long a look takes: at two seconds each, the thread that follows every answer was
+        held for twelve, and each other agent's answer came that much later."""
+        self.both()
+        words = self.dictate()
+        self.wait()
+        hc, looks = self.voice.hc, []
+
+        def slow(*args, **kwargs):
+            if args[0] == "get":
+                looks.append(self.clock)
+                self.clock += 2.0
+            return hc(*args, **kwargs)
+
+        self.voice.hc = slow
+        del self.app.notes[words]  # OpenWhisperer could not type it
+        self.wait()
+        self.assertEqual((len(looks), self.labels[-1], self.voice.asked), (2, ("mini/t1", "voice="), {}))
+
+    def test_prompt_note_taken_and_answer_all_within_one_slow_look(self):
+        """The note is looked for first, then the terminal is asked: when that takes as long as the whole turn, the
+        note is looked for once more before the answer is taken. Both spoke."""
+        for app in hcgui.VOICE_AGENTS:
+            self.setUp()
+            mark = self.both(app)
+            words = self.dictate()
+            self.wait()
+            hc = self.voice.hc
+
+            def slow(*args, **kwargs):
+                if args[0] == "get" and words in self.app.notes:
+                    mark.sent(True)
+                    del self.app.notes[words]
+                    mark.ended("Done.\n\U0001f50a The first.")
+                    self.term.update(labels={}, turn=self.term["turn"] + 1)
+                    self.term["status"]["state"] = "done"
+                return hc(*args, **kwargs)
+
+            self.voice.hc = slow
+            self.wait()
+            self.voice.hc = hc
+            self.assertEqual((self.said, self.voice.asked["mini/t1"].theirs), ([], True), app)
+            self.wait()
+            self.assertEqual((self.said, mark.asked, self.voice.asked, self.scripts), ([], False, {}, ["drop"]), app)
+
+    def test_pi_takes_the_label_before_openwhisperers_extension_hears_of_the_prompt(self):
+        """So a note that is gone with the label still there was not typed: the label comes off at once."""
+        self.both("pi")
+        words = self.dictate()
+        self.wait()
+        del self.app.notes[words]
+        looks = []
+        hc = self.voice.hc
+        self.voice.hc = lambda *a, **k: (looks.append(a[0]), hc(*a, **k))[1]
+        self.wait()
+        self.assertEqual((looks, self.voice.asked), (["get", "label"], {}))
 
 
 @unittest.skipUnless(hasattr(select, "kqueue"), "kqueue: macOS")
@@ -13151,6 +16626,26 @@ class VoiceScriptTests(unittest.TestCase):
         self.assertEqual((self.read("take"), self.read("look")), ((4, ""), (4, "")))  # once
         self.assertEqual(self.read("again"), (0, "Noted."))  # asked for by hand: what is on the screen
 
+    def test_an_answer_somebody_else_speaks_is_given_up(self):
+        """ "drop" takes "asked" out of role.sh's note and leaves where the conversation is kept: no later "take" finds
+        the answer, also not after a turn nobody sent, and p still reads it."""
+        self.assertEqual(self.read("drop"), (3, ""))
+        self.labels(voice=str(int(time.time())))
+        self.told()
+        self.write(("user", "now", {}), ("assistant", [{"type": "text", "text": "Done.\n\n\U0001f50a It works."}], {}))
+        self.assertEqual((self.read("look"), self.read("drop")), ((0, ""), (0, "")))
+        self.assertEqual(self.note.read_text(), f"{self.talk}\n\n")
+        self.write(("user", "<task-notification>", {"origin": {"kind": "task-notification"}}),
+                   ("assistant", [{"type": "text", "text": "Noted."}], {}))
+        self.assertEqual(self.told(source="system"), "")  # Claude Code goes on by itself
+        self.assertEqual([self.read(how) for how in ("take", "look", "drop")], [(4, ""), (4, ""), (4, "")])
+        self.assertEqual((self.read("again"), self.note.read_text()), ((0, "Noted."), f"{self.talk}\n\n"))
+        self.labels(voice=str(int(time.time())))
+        self.told()  # the next dictated prompt is asked for as ever
+        self.assertEqual((self.note.read_text(), self.read("look")), (f"{self.talk}\nasked\n", (0, "")))
+        self.assertEqual(self.read("drop"), (0, ""))  # before its answer is written too: role.sh writes with a prompt
+        self.assertEqual(self.read("take"), (4, ""))
+
     def test_a_prompt_sent_while_it_works(self):
         """Claude Code keeps it as an "attachment"; the line of the answer before is none to it."""
         def queued(kind):
@@ -13186,10 +16681,33 @@ class VoicePiScriptTests(unittest.TestCase):
         return out.returncode, out.stdout
 
     def test_no_note(self):
-        for how in ("take", "look", "again"):
+        for how in ("take", "look", "again", "drop"):
             self.assertEqual(self.read(how), (3, ""))
         (self.note.parent / "t7").write_text("/x/talk.jsonl\nasked\n")  # Claude Code's, of the same terminal
-        self.assertEqual(self.read("take"), (3, ""))
+        self.assertEqual((self.read("take"), self.read("drop")), ((3, ""), (3, "")))
+
+    def test_an_answer_somebody_else_speaks_is_given_up(self):
+        """ "drop" writes the note anew without "asked", as "take" does, and prints nothing: no later "take" finds the
+        answer, and p still reads it."""
+        answer = "Done.\n\n\U0001f50a It works.\n"
+        self.note.write_text("asked\nnew\n" + answer)
+        self.assertEqual(self.read("drop"), (0, ""))
+        self.assertEqual(self.note.read_text(), "\nnew\n" + answer)
+        self.assertEqual(oct(self.note.stat().st_mode & 0o777), "0o600")
+        self.assertEqual([self.read(how) for how in ("take", "look", "drop", "again")],
+                         [(4, ""), (4, ""), (4, ""), (0, answer)])
+        self.assertEqual([p.name for p in self.note.parent.iterdir()], ["t7.pi"])
+        self.note.write_text("asked\nnew\n")  # the run ended without a word: nothing to take, and given up all the same
+        self.assertEqual((self.read("take"), self.read("drop"), self.note.read_text()), ((6, ""), (0, ""), "\nnew\n"))
+
+    def test_not_given_up_before_the_run_is_over(self):
+        """The extension writes "asked" at the end of the run from what it remembers: a note changed before that were
+        as it was again, with the answer in it. 6, and the note as it is: given up at the end."""
+        for note in ("asked\n\nThe answer before.", "asked\n\n"):
+            self.note.write_text(note)
+            self.assertEqual((self.read("drop"), self.note.read_text()), ((6, ""), note))
+        self.note.write_text("\nnew\nTyped for.")
+        self.assertEqual((self.read("drop"), self.note.read_text()), ((4, ""), "\nnew\nTyped for."))
 
     def test_the_answer_once(self):
         answer = "Done.\n\n\U0001f50a It works.\n"
@@ -13725,6 +17243,26 @@ class PiExtensionTests(unittest.TestCase):
         out, _ = self.pi(self.says("By the way."), self.ends(), self.NOTE)
         self.assertEqual(out[-1], "\nnew\nBy the way.")
 
+    def test_an_answer_somebody_else_speaks_is_given_up_when_the_run_is_over(self):
+        """hcGUI gives such an answer up (VOICE_SCRIPT_PI, "drop"). Not while the run goes on: the extension writes
+        "asked" at its end from what it remembers. After it: a run nobody sent leaves its own answer then, which
+        nobody asked for, in place of the one that waited."""
+        def drop():
+            args = hcgui.exec_args("mini", hcgui.VOICE_SCRIPT_PI)
+            env = {"PATH": "/nowhere", "HOME": str(self.home), "HCGUI_STATE": str(self.state)}
+            out = subprocess.run([*args[args.index("/bin/sh"):], "voice", "t7", "drop"], capture_output=True, text=True,
+                                 timeout=30, env=env)
+            return out.returncode, out.stdout + out.stderr
+
+        out, _ = self.pi({"label": self.now}, self.sent(), self.got(), self.NOTE)
+        self.assertEqual((out[-1], drop(), self.note.read_text()), ("asked\n\n", (6, ""), "asked\n\n"))
+        out, _ = self.pi({"label": self.now}, self.sent(), self.got(), self.says(SPOKEN), self.ends(), self.NOTE)
+        self.assertEqual((out[-1], drop()), ("asked\nnew\n" + SPOKEN, (0, "")))
+        self.assertEqual(self.note.read_text(), "\nnew\n" + SPOKEN)
+        letter = '<hc from="t3 lead">Free?</hc>'
+        out, _ = self.pi(self.sent(letter), self.got(letter), self.says("Yes."), self.ends(), self.NOTE)
+        self.assertEqual(out[-1], "\nnew\nYes.")
+
     def test_a_request_as_it_may_come(self):
         plain = {**self.prompt("Plain"), "content": "Plain"}
         shown = {**self.prompt("Plain"),
@@ -14147,6 +17685,28 @@ class VoiceListTests(unittest.TestCase):
         with mock.patch.object(hcgui, "ask_roles", lambda *a: ([], True, None, "")):
             self.side.ask_role(self.AGENT)
         self.assertEqual(self.scr.typed, [])
+
+    def test_a_paste_made_while_a_list_is_asked_for_or_a_voice_is_set_is_dropped_whole(self):
+        """Longer than the keys read at once: its rest would pick entries of the list by their letters, or go to the
+        shown agent as a prompt."""
+        self.scr.typed = waiting_paste()
+        self.open_list()
+        self.assertEqual((self.scr.typed, self.side.menu.title), ([], "voice of atlas"))
+        run = hcgui.run_hc
+
+        def slow(*args, **more):
+            if args[0] == "label":
+                self.scr.typed = waiting_paste()
+            return run(*args, **more)
+
+        self.key("v")
+        with mock.patch.object(hcgui, "run_hc", slow):
+            self.key(10)
+        self.assertEqual((self.scr.typed, self.labels()), ([], [("label", "mini/t1", "speaker=pocket:vera")]))
+        self.scr.typed = waiting_paste()
+        with mock.patch.object(hcgui, "ask_roles", lambda *a: ([], True, None, "")):
+            self.side.ask_role(self.AGENT)
+        self.assertEqual((self.scr.typed, self.side.menu.title), ([], "role of atlas"))
 
     def test_a_second_enter_while_the_label_is_set(self):
         """The list is gone while hc sets the label, and what is typed meanwhile is dropped: a second enter showed the
@@ -14918,9 +18478,11 @@ class UsageSidebarTests(unittest.TestCase):
         self.right_click(35)
         self.assertIsNotNone(self.side.menu)
         hcgui.write_usage_shown(False, self.state)  # another window hides them
-        self.side.draw()
+        with mock.patch.object(hcgui, "focus_view") as focus:
+            self.side.draw()
         self.assertIsNone(self.side.menu)
         self.assertIsNone(self.side.menu_at)
+        focus.assert_called_once_with(self.win)  # the right click took the keyboard: back to the terminal
         hcgui.write_usage_shown(True, self.state)
         self.side.draw()  # back at the next draw
         self.right_click(35)
@@ -15374,6 +18936,28 @@ class DropDecisionTests(unittest.TestCase):
                          "drop: .zshrc not sent: a hidden file")  # the first such file
         self.assertEqual(hcgui.drop_refusal([str(self.shot)]), "")  # this test's files, with the real home
 
+    def test_the_library_folder_under_another_name_is_never_sent(self):
+        """macOS shows the same folder under other paths too (/System/Volumes/Data/Users/me/Library, and below the
+        startup disk's name in /Volumes): a link to the home folder stands for them here."""
+        home = self.dir / "home"
+        for folder in ("Library/Cookies", "Library/CloudStorage/Dropbox", "Documents"):
+            (home / folder).mkdir(parents=True)
+            (home / folder / "a.png").write_bytes(b"png")
+        (self.dir / "alias").symlink_to(home)
+        (self.dir / "lib").symlink_to(home / "Library")
+        (self.dir / "desk").symlink_to(home / "Library/CloudStorage/Dropbox")  # as a Desktop kept in cloud storage
+        (home / "Library/CloudStorage/back").symlink_to(home / "Library")
+        refused = "drop: a.png not sent: in the Library folder"
+        for path, want in (("home/Library/Cookies/a.png", refused), ("alias/Library/Cookies/a.png", refused),
+                           ("lib/Cookies/a.png", refused),  # a link to the Library folder itself
+                           ("alias/Library/CloudStorage/back/Cookies/a.png", refused),  # and one back into it
+                           ("alias/Library/CloudStorage/Dropbox/a.png", ""), ("lib/CloudStorage/Dropbox/a.png", ""),
+                           ("desk/a.png", ""), ("alias/Documents/a.png", ""), ("home/Documents/a.png", ""),
+                           ("alias/Library/CloudStorage/gone/a.png", "")):  # a folder that is not there
+            self.assertEqual(hcgui.drop_refusal([str(self.dir / path)], str(home)), want, path)
+        self.assertEqual(hcgui.drop_refusal([str(self.dir / "alias/Library/CloudStorage")], str(home)),
+                         "drop: CloudStorage not sent: in the Library folder")  # the open folder itself, as by name
+
 
 class DropSendTests(unittest.TestCase):
     """send_drop and put_file with a stand-in hc: what is sent, the 8 MB path, and the notice on a failure."""
@@ -15634,13 +19218,19 @@ while True:
 """
 
 RELAY_HC = """#!/bin/sh
-# stands in for hc put: logs, waits a little (keys typed meanwhile must follow the paste), lands the file in /remote
+# stands in for hc put: logs, waits a little (keys typed meanwhile must follow the paste), lands the file in /remote.
+# With HC_HOLD it waits for that file instead, 5 s at most: the test says when the put is over
 printf '%s\\n' "$*" >>"$HC_LOG"
 [ "$1 $2" = "put --json" ] || exit 1
 case "$4" in
   *fail*) echo '{"error":{"kind":"invalid_params","message":"at most 8 MB per put"}}' >&2; exit 6 ;;
 esac
-sleep 0.3
+if [ -n "${HC_HOLD:-}" ]; then
+  n=0
+  while [ ! -e "$HC_HOLD" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n + 1)); done
+else
+  sleep 0.3
+fi
 printf '{"bytes":%s,"path":"/remote/in/%s"}\\n' "$(wc -c <"$4" | tr -d ' ')" "$(basename "$4" | tr ' ' '_')"
 """
 
@@ -15810,18 +19400,38 @@ class RelayTests(unittest.TestCase):
         self.assertFalse(self.hc_log.exists())
 
     def test_a_pick_while_a_drop_is_sent_pastes_nothing(self):
+        sent = self.tmp / "sent"
+        self.env["HC_HOLD"] = str(sent)  # the put lasts until this test has picked, however long that takes
         self.start()
         shot = self.tmp / "shot.png"
         shot.write_bytes(b"\x89PNG")
         os.write(self.fd, OPEN + str(shot).encode() + CLOSE)
-        self.assertTrue(wait_for(self.hc_log.exists))  # the put has started; it takes 0.3 s
+        self.assertTrue(wait_for(self.hc_log.exists))  # the put has started
         hcgui.write_atomic(self.win / "target", "rig/t2\n")  # a pick: another terminal of the same machine
         os.write(self.fd, b"k")
+        sent.write_text("")  # and now the put is over
         self.assertTrue(self.wait_got(b"k"), self.got())  # the key that waited goes on, and no paste
         time.sleep(0.2)
         self.assertEqual(self.got(), b"k")
         self.assertEqual(hcgui.read_text(self.win / "ask").splitlines()[-1],
                          "notice drop: not pasted: another terminal is shown now")
+
+    def test_words_typed_before_a_pick_while_a_drop_is_sent_are_not_typed_into_the_terminal_picked(self):
+        sent = self.tmp / "sent"
+        self.env["HC_HOLD"] = str(sent)  # the put lasts until this test has typed and picked
+        self.start()
+        shot = self.tmp / "shot.png"
+        shot.write_bytes(b"\x89PNG")
+        os.write(self.fd, OPEN + str(shot).encode() + CLOSE)
+        self.assertTrue(wait_for(self.hc_log.exists))  # the put has started
+        os.write(self.fd, b"delete all\r" + hcgui.OPTION_SPACE)  # for rig/t1, with its enter
+        # the relay has read them: Option+Space, typed after them, is answered at once and in order
+        self.assertTrue(wait_for((self.win / hcgui.NEXT_FILE).exists))
+        hcgui.write_atomic(self.win / "target", "rig/t2\n")  # a pick
+        sent.write_text("")  # and now the put is over
+        self.assertTrue(wait_for(lambda: "not pasted" in hcgui.read_text(self.win / "ask")))
+        os.write(self.fd, b"z")
+        self.assertTrue(self.wait_got(b"z"), self.got())  # in order: what waited would stand before it
 
     def test_closing_the_pane_ends_the_child(self):
         self.start()
@@ -15890,7 +19500,7 @@ class RelayDropTests(unittest.TestCase):
         self.fds = dict(zip(("in_r", "in_w"), os.pipe()))
         self.fds.update(zip(("out_r", "out_w"), os.pipe()))
         self.during = lambda args: None  # runs inside each put
-        self.fail = False
+        self.put_fails = False
         self.puts = []
         self.threads = set()
         self.go = threading.Event()  # a put that waits, waits for this
@@ -15912,7 +19522,7 @@ class RelayDropTests(unittest.TestCase):
         self.threads.add(threading.current_thread())
         self.puts.append(args[3])
         self.during(args)
-        if self.fail:
+        if self.put_fails:
             raise subprocess.CalledProcessError(6, "hc", stderr=json.dumps(
                 {"error": {"kind": "invalid_params", "message": "at most 8 MB per put"}}))
         return json.dumps({"bytes": 1, "path": "/remote/" + os.path.basename(args[3]).replace(" ", "_")})
@@ -15974,14 +19584,15 @@ class RelayDropTests(unittest.TestCase):
                 self.during = lambda args, shown=shown: hcgui.write_atomic(self.win / "target", shown + "\n")
                 self.type(paste)
                 self.assertTrue(self.relay.busy)
-                self.type(b"k")  # typed meanwhile: it waits
+                self.assertTrue(wait_for(lambda: hcgui.current_target(self.win) == shown))  # the pick, in the put
+                self.type(b"k")  # typed after it, for the terminal shown now: it waits
                 self.assertEqual(self.got(), b"")
                 self.sent()
                 self.assertFalse(self.relay.busy)
                 self.assertEqual(self.got(), b"k")  # no paste, neither the new one nor the original; the key goes on
                 self.assertEqual(hcgui.take_ask(self.win), ["notice drop: not pasted: another terminal is shown now"])
         hcgui.write_atomic(self.win / "target", "mini/t7\n")
-        self.fail = True
+        self.put_fails = True
         self.during = lambda args: hcgui.write_atomic(self.win / "target", "mini/t8\n")
         self.type(paste)
         self.sent()
@@ -15989,7 +19600,7 @@ class RelayDropTests(unittest.TestCase):
         self.assertEqual(hcgui.take_ask(self.win), ["notice drop: shot one.png not sent: at most 8 MB per put; "
                                                     "not pasted: another terminal is shown now"])
         hcgui.write_atomic(self.win / "target", "mini/t7\n")
-        self.fail = False
+        self.put_fails = False
 
         def away_and_back(args):
             hcgui.write_atomic(self.win / "target", "mini/t8\n")
@@ -16000,6 +19611,124 @@ class RelayDropTests(unittest.TestCase):
         self.sent()
         self.assertEqual(self.got(), OPEN + b"/remote/shot_one.png" + CLOSE)  # the terminal it was dropped on
         self.assertEqual(hcgui.take_ask(self.win), [])
+
+    def drop_type_and_pick(self, steps, behind=b""):
+        """A drop on mini/t7 whose put lasts until every step is done; a step is bytes typed meanwhile, or the
+        address of a terminal picked meanwhile. What the terminal shown at the end was typed. `behind`: typed right
+        behind the drop, read with it."""
+        hcgui.write_atomic(self.win / "target", "mini/t7\n")
+        self.go.clear()
+        self.during = lambda args: self.go.wait(5)
+        self.type(self.paste_of(self.shot) + behind)
+        self.assertTrue(self.relay.busy)
+        for step in steps:
+            if isinstance(step, bytes):
+                self.type(step)
+            else:
+                hcgui.write_atomic(self.win / "target", step + "\n")
+        self.assertEqual(self.got(), b"")  # all of it waits
+        self.go.set()
+        self.sent()
+        self.assertFalse(self.relay.busy)
+        return self.got()
+
+    def test_words_typed_for_a_terminal_while_a_drop_is_sent_are_never_typed_into_the_one_picked_meanwhile(self):
+        # they went on, enter included, into the terminal shown when the put ended
+        new = OPEN + b"/remote/shot_one.png" + CLOSE
+        self.assertEqual(self.drop_type_and_pick([b"delete all\r", "mini/t8", b"ls\r"]), b"ls\r")  # only its own
+        self.assertEqual(self.drop_type_and_pick([b"delete all\r", "mini/t8"]), b"")
+        self.assertEqual(self.drop_type_and_pick([b"delete all\r", "rig/t1", b"a", "mini/t8", b"ls\r"]), b"ls\r")
+        self.assertEqual(hcgui.take_ask(self.win), ["notice drop: not pasted: another terminal is shown now"] * 3)
+        # away and back, nothing typed for the other terminal: the paste and the words, as without a pick
+        self.assertEqual(self.drop_type_and_pick([b"look\r", "mini/t8", "mini/t7", b"at it\r"]),
+                         new + b"look\rat it\r")
+        # back after something was typed for the other terminal: that is not typed here, what waited for this one is
+        self.assertEqual(self.drop_type_and_pick([b"look\r", "mini/t8", b"ls\r", "mini/t7"]), new + b"look\r")
+        self.assertEqual(self.drop_type_and_pick([b"look\r", "mini/t8", b"ls\r", "mini/t7", b"at it\r"]),
+                         new + b"look\rat it\r")
+        self.assertEqual(hcgui.take_ask(self.win), [])
+
+    def test_words_typed_for_a_terminal_while_a_drop_is_sent_are_kept_whatever_comes_for_another_one(self):
+        """They were thrown away at the first byte that came while another terminal was shown. tmux itself writes
+        such bytes: a focus report when the keyboard reaches the view with the pick, for a program that asked for
+        them. A look at another tab and back lost the words."""
+        new = OPEN + b"/remote/shot_one.png" + CLOSE
+        self.assertEqual(self.drop_type_and_pick([b"look\r", "mini/t8", b"\x1b[I", "mini/t7"]), new + b"look\r")
+        self.assertEqual(self.drop_type_and_pick([b"look\r", "mini/t8", b"\x1b[I", "rig/t1", b"\x1b[O\x1b[I", "mini/t7",
+                                                  b"at it\r"]), new + b"look\rat it\r")
+        # typed right behind the drop, in one read with it: for the terminal it was dropped on, as what follows
+        self.assertEqual(self.drop_type_and_pick(["mini/t8", b"ls\r", "mini/t7"], behind=b"look\r"), new + b"look\r")
+        self.assertEqual(self.drop_type_and_pick(["mini/t8", b"ls\r"], behind=b"delete all\r"), b"ls\r")
+        self.assertEqual(hcgui.take_ask(self.win), ["notice drop: not pasted: another terminal is shown now"])
+        # what waited for the other terminals goes when the drop ends: it is not typed at a later pick of them
+        self.assertEqual(self.drop_type_and_pick([b"look\r", "mini/t8", b"ls\r", "mini/t7"]), new + b"look\r")
+        hcgui.write_atomic(self.win / "target", "mini/t8\n")
+        self.type(b"x")
+        self.assertEqual(self.got(), b"x")
+        self.assertEqual(self.drop_type_and_pick([b"pwd\r"]), new + b"pwd\r")
+
+    def test_the_paste_and_the_keys_that_waited_go_by_one_look_at_the_shown_terminal(self):
+        """A pick between two looks pasted for one terminal and took the keys of the other: they would be typed behind
+        the paste, into the terminal it was dropped on."""
+        hcgui.write_atomic(self.win / "target", "mini/t7\n")
+        self.during = lambda args: self.go.wait(5)
+        self.type(self.paste_of(self.shot))
+        self.type(b"look\r")
+        hcgui.write_atomic(self.win / "target", "mini/t8\n")
+        self.type(b"ls\r")
+        self.go.set()
+        looks = iter(["mini/t7"])  # shown as the drop ends, and mini/t8 right after
+        with mock.patch.object(hcgui, "current_target", lambda win=None: next(looks, "mini/t8")):
+            self.sent()
+        self.assertEqual(self.got(), OPEN + b"/remote/shot_one.png" + CLOSE + b"look\r")
+
+    def test_a_second_drop_that_waited_is_for_the_terminal_the_first_one_ended_on(self):
+        """The drop that ends reads the shown terminal once. A second drop among the keys that waited read it again:
+        a pick between the two looks sent that drop, and the words behind it, to the terminal picked."""
+        self.during = lambda args: self.go.wait(5)
+        self.type(self.paste_of(self.shot))
+        self.type(self.paste_of(self.note) + b"delete all\r")
+        self.go.set()
+        looks = iter(["mini/t7"])  # the first look; every later one finds mini/t8 shown
+        with mock.patch.object(hcgui, "current_target", lambda win=None: next(looks, "mini/t8")):
+            self.sent()
+            self.assertEqual(self.got(), OPEN + b"/remote/shot_one.png" + CLOSE)
+            self.assertEqual(self.relay.drop.target, "mini/t7")
+            self.sent()
+        self.assertEqual(self.got(), b"")  # neither the second path nor the words reach mini/t8
+        self.assertEqual(hcgui.take_ask(self.win), ["notice drop: not pasted: another terminal is shown now"])
+
+    def test_an_esc_typed_behind_a_drop_waits_for_the_terminal_it_was_typed_for(self):
+        """What the parser still holds when a drop starts (an esc at the end of the same read) waits with the keys
+        of that terminal: left in the parser it would go in front of what was typed for the one picked meanwhile."""
+        self.assertEqual(self.drop_type_and_pick(["mini/t8", b"[A"], behind=b"\x1b"), b"[A")
+
+    def test_the_keys_that_wait_for_a_drop_count_for_every_terminal(self):
+        """The bytes held for a terminal that is not shown count in `queued`, by which the loop stops reading at
+        RELAY_QUEUE."""
+        self.during = lambda args: self.go.wait(5)
+        self.assertEqual(self.relay.queued, 0)
+        self.type(self.paste_of(self.shot) + b"look\r")
+        hcgui.write_atomic(self.win / "target", "mini/t8\n")
+        self.type(b"ls -l\r")
+        self.assertEqual(self.relay.queued, len(b"look\r") + len(b"ls -l\r"))
+        self.go.set()
+        self.sent()
+        self.assertEqual(self.got(), b"ls -l\r")
+        self.assertEqual(self.relay.queued, 0)  # none kept for a terminal that was not the one shown at the end
+        self.assertEqual(hcgui.take_ask(self.win), ["notice drop: not pasted: another terminal is shown now"])
+
+    def test_a_drop_given_up_after_a_pick_types_nothing_that_waited_for_the_first_terminal(self):
+        self.during = lambda args: self.go.wait(5)
+        self.type(self.paste_of(self.shot))
+        drop = self.relay.drop
+        self.type(b"delete all\r")
+        hcgui.write_atomic(self.win / "target", "mini/t8\n")
+        self.relay.on_time(drop.started + hcgui.DROP_TIMEOUT)
+        self.assertFalse(self.relay.busy)
+        self.assertEqual(self.got(), b"")  # neither the paste nor the words
+        self.type(b"y")
+        self.assertEqual(self.got(), b"y")  # no longer held
 
     def test_a_slow_drop_says_so_and_then_that_it_was_sent(self):
         self.during = lambda args: self.go.wait(5)
@@ -16161,6 +19890,135 @@ class RelayViewTests(unittest.TestCase):
                     pass
                 if fd >= 0:
                     os.close(fd)
+
+    HC = """#!/bin/sh
+# stands in for hc attach: "ended" has ended already, "stall" stays and reads nothing, any other terminal takes its
+# keys raw, as the real one, and records them
+[ "$1" = attach ] || exit 0
+case "$2" in
+  ended) exit 0 ;;
+  stall) echo "start $2" >>"$STUB_LOG"; while :; do sleep 0.02; done ;;
+esac
+stty raw -echo
+echo "start $2" >>"$STUB_LOG"
+exec cat >>"$STUB_IN"
+"""
+
+    def start_view(self):
+        """The relay around the real view.sh in a pseudo terminal, with HC as hc. What the pane shows is kept in
+        self.shown, what a recording terminal was typed in self.typed; the end closes the pane."""
+        import pty
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.win, self.log, self.typed = self.tmp / "state", self.tmp / "log", self.tmp / "in.bin"
+        self.log.write_text("")
+        self.typed.write_bytes(b"")
+        hc = self.tmp / "hc"
+        hc.write_text(self.HC)
+        hc.chmod(0o755)
+        env = dict(os.environ, HCGUI_HC=str(hc), HCGUI_STATE=str(self.win), STUB_LOG=str(self.log),
+                   STUB_IN=str(self.typed), PYTHONDONTWRITEBYTECODE="1")
+        env.pop("HCGUI_WINDOW", None)
+        pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                os.execve(sys.executable, [sys.executable, str(ROOT / "hcgui.py"), "view"], env)
+            finally:
+                os._exit(127)
+        self.fd, self.shown = fd, b""
+        stop = threading.Event()
+
+        def drain():  # never blocked in a read when the fd is closed: select first
+            while not stop.is_set():
+                if select.select([fd], [], [], 0.05)[0]:
+                    try:
+                        data = os.read(fd, 65536)
+                    except OSError:
+                        return
+                    if not data:
+                        return
+                    self.shown += data
+
+        drainer = threading.Thread(target=drain, daemon=True)
+        drainer.start()
+
+        def end():
+            stop.set()
+            drainer.join()
+            os.close(fd)  # the pane is closed: the relay ends view.sh and its attach
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and os.waitpid(pid, os.WNOHANG) == (0, 0):
+                time.sleep(0.02)
+            try:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            except (OSError, ChildProcessError):
+                pass
+
+        self.addCleanup(end)
+        self.assertTrue(wait_for(lambda: (self.win / "view.loop").exists()))
+
+    def type_all(self, data):
+        """Type `data` into the pane and wait until the relay has taken all of it: Option+Space, typed after it, is
+        answered at once and in order (a line in the file "next"), twice, as the first one may have been read
+        together with the end of `data`."""
+        lines = len(hcgui.read_text(self.win / hcgui.NEXT_FILE).splitlines())
+        for n in (1, 2):
+            os.write(self.fd, data + hcgui.OPTION_SPACE)
+            data = b""
+            self.assertTrue(wait_for(lambda: len(hcgui.read_text(self.win / hcgui.NEXT_FILE).splitlines())
+                                     == lines + n))
+
+    def pick_and_type_ok(self):
+        """Pick the terminal "next" and type "ok" into it: what did that terminal get? "ok" comes last, as the
+        relay keeps the order."""
+        hcgui.show("next", self.win)
+        self.assertTrue(wait_for(lambda: "start next" in self.log.read_text()), self.log.read_text())
+        os.write(self.fd, b"ok")
+        self.assertTrue(wait_for(lambda: self.typed.read_bytes().endswith(b"ok")), self.typed.read_bytes())
+        return self.typed.read_bytes()
+
+    def test_a_paste_while_nothing_is_shown_never_reaches_the_next_terminal(self):
+        # more than the kernel keeps for view.sh's terminal (which view.sh throws away before the next attach): the
+        # rest waited in the relay and was typed into the terminal picked next, line by line
+        self.start_view()
+        hcgui.show("ended", self.win)
+        self.assertTrue(wait_for(lambda: b"is not shown any more" in self.shown), self.shown)
+        self.type_all(b"".join(b"echo line %06d\r" % n for n in range(375)))  # 6000 bytes
+        self.assertEqual(self.pick_and_type_ok(), b"ok")
+
+    def test_a_paste_the_shown_terminal_did_not_read_never_reaches_the_next_one(self):
+        self.start_view()
+        hcgui.show("stall", self.win)
+        self.assertTrue(wait_for(lambda: "start stall" in self.log.read_text()))
+        self.type_all(OPEN + b"".join(b"echo line %06d\r" % n for n in range(375)) + CLOSE)
+        self.assertEqual(self.pick_and_type_ok(), b"ok")  # not the paste's end with its end marker
+
+    def test_keys_typed_after_a_pick_are_kept_when_what_waited_before_it_is_thrown_away(self):
+        """Step by step, with pipes in place of the pane and of view.sh's terminal: the two tests above type their
+        "ok" only once the next attach runs, when nothing waits in the relay any more."""
+        with tempfile.TemporaryDirectory() as tmp:
+            win = Path(tmp)
+            hcgui.write_atomic(win / "gen", "1\n")
+            unread, master = os.pipe()  # view.sh's terminal: nothing reads it, so it takes what the kernel holds
+            os.set_blocking(master, False)
+            keys, pane = os.pipe()
+            for fd in (unread, keys, pane):
+                self.addCleanup(os.close, fd)
+            relay = hcgui.ViewRelay(master, 0, win, fd_in=keys)
+            self.addCleanup(relay.close)
+            relay.take([("bytes", b"p" * 200000)])  # a long paste: most of it waits in the relay
+            relay.flush_child()
+            self.assertTrue(relay.to_child)
+            hcgui.write_atomic(win / "gen", "2\n")  # a pick
+            os.write(pane, b"ok")  # typed for the terminal picked, before anything made room
+            self.assertTrue(relay.from_outer())
+            self.assertEqual(bytes(relay.to_child), b"ok")
+            while select.select([unread], [], [], 0)[0]:  # view.sh throws away what the kernel holds
+                os.read(unread, 65536)
+            relay.flush_child()
+            self.assertEqual(os.read(unread, 65536), b"ok")
 
 
 class StartDropTests(TmuxWindowCase):
@@ -16355,6 +20213,60 @@ class RightPaneTests(unittest.TestCase):
         calls, opened = self.sync(None, "mini/t3", pane="%7")  # no snapshot: the pane stays
         self.assertEqual(calls, [])
 
+    def test_a_switch_ends_a_right_pane_scrolled_back(self):
+        """Both tabs have a right shell, so the pane stays and only its shell changes: scrolled back (tmux's copy
+        mode) it kept the first shell's lines under the second one's header, and took the keys."""
+        terms = [hcgui.Term("mini/t1", "mini", "alpha", "claude-code", "idle", "/x"),
+                 hcgui.Term("mini/t2", "mini", "", "zsh", "", "/x"),
+                 hcgui.Term("mini/t3", "mini", "beta", "claude-code", "idle", "/x"),
+                 hcgui.Term("mini/t4", "mini", "", "zsh", "", "/x")]
+        infos = {"mini/t2": hcgui.Info(parent="mini/t1", pane="right"),
+                 "mini/t4": hcgui.Info(parent="mini/t3", pane="right")}
+        group = hcgui.Group("space:x", "x", "space", "mini", "", terms=terms)
+        hcgui.write_snapshot(group, self.win, everything=terms, infos=infos)
+        snap = hcgui.read_snapshot(self.win)
+        calls, opened = self.sync(snap, "mini/t1")  # the pane is made: nothing to end in it
+        self.assertTrue(opened)
+        self.assertNotIn("%7", [arg for call in calls if call[0] == "if-shell" for arg in call])
+        calls, opened = self.sync(snap, "mini/t3", pane="%7", head="%8")
+        self.assertFalse(opened)
+        self.assertEqual(hcgui.current_target(self.win / hcgui.RIGHT_DIR), "mini/t4")
+        self.assertIn(("if-shell", "-F", "-t", "%7", "#{pane_in_mode}", "send-keys -X -t %7 cancel"), calls)
+        calls, opened = self.sync(snap, "mini/t3", pane="%7", head="%8")  # nothing changed: no tmux call
+        self.assertEqual((calls, opened), ([], False))
+
+    def test_a_right_shell_not_shown_on_a_full_disk_is_shown_at_the_next_look(self):
+        """Only the counter the pane's view waits for could not be written. The target named the new shell by then,
+        so nothing showed it again: the pane stayed without a shell, with room on the disk again, until another tab
+        was picked."""
+        terms = [hcgui.Term("mini/t1", "mini", "alpha", "claude-code", "idle", "/x"),
+                 hcgui.Term("mini/t2", "mini", "", "zsh", "", "/x"),
+                 hcgui.Term("mini/t3", "mini", "beta", "claude-code", "idle", "/x"),
+                 hcgui.Term("mini/t4", "mini", "", "zsh", "", "/x")]
+        infos = {"mini/t2": hcgui.Info(parent="mini/t1", pane="right"),
+                 "mini/t4": hcgui.Info(parent="mini/t3", pane="right")}
+        hcgui.write_snapshot(hcgui.Group("space:x", "x", "space", "mini", "", terms=terms), self.win,
+                             everything=terms, infos=infos)
+        snap = hcgui.read_snapshot(self.win)
+        full, folder = full_disk(self, "gen"), self.win / hcgui.RIGHT_DIR
+        state = lambda: (hcgui.current_target(folder), hcgui.read_text(folder / "gen"))  # noqa: E731
+        self.sync(snap, "mini/t1")
+        first = state()[1]
+        full[0] = True
+        with self.assertRaises(OSError):  # the loop says "cannot save" (unsaved)
+            self.sync(snap, "mini/t3", pane="%7", head="%8")
+        self.assertEqual(state(), ("mini/t4", first))
+        full[0] = False
+        self.sync(snap, "mini/t3", pane="%7", head="%8")  # nothing changed, and it is not time to look again
+        self.assertEqual(state(), ("mini/t4", first))
+        self.bar.right_look = 0.0  # RIGHT_LOOK later
+        self.sync(snap, "mini/t3", pane="%7", head="%8")
+        second = state()[1]
+        self.assertNotEqual(second, first)  # the view is told: it shows the shell
+        self.bar.right_look = 0.0
+        self.sync(snap, "mini/t3", pane="%7", head="%8")  # shown: not once more at every look
+        self.assertEqual(state(), ("mini/t4", second))
+
     def test_a_header_without_its_pane_goes(self):
         snap = self.snapshot()
         calls, opened = self.sync(snap, "mini/t3", pane="", head="%8")
@@ -16446,6 +20358,7 @@ class RightPaneTests(unittest.TestCase):
         head.s.scr.getch.return_value = -1  # nothing typed ahead
         head.folder, head.win = self.win / hcgui.RIGHT_DIR, self.win
         head.text, head.close_x, head.prompt, head.asked_at, head.cut = "t2", width - 3, None, 0.0, False
+        head.asked_rows = (0, 0)
         hcgui.show("mini/t2", head.folder)
         hcgui.write_snapshot(self.group()[0], self.win, everything=self.group()[1], infos=self.group()[2])
         return head
@@ -16486,6 +20399,136 @@ class RightPaneTests(unittest.TestCase):
             head.answer(ord("y"))
         end.assert_not_called()
 
+    def test_a_header_question_asked_again_gets_the_rows_it_needs(self):
+        """The shell started a child meanwhile: the longer question is asked in a header made higher for it, else
+        its last row, the one that names the key, is cut off and y does nothing, without a word."""
+        head = self.head(self.snapshot(), width=40)
+        with mock.patch.object(hcgui, "own_pane", return_value="%8"), mock.patch.object(hcgui, "tmux"), \
+                mock.patch.object(hcgui, "size_pane") as size, mock.patch.object(hcgui, "end_terminal") as end:
+            head.ask_close()
+            size.assert_called_with("%8", rows=2)
+            group, terms, infos = self.group()
+            terms.append(hcgui.Term("mini/t4", "mini", "a-child-terminal", "node", "", "/x"))
+            infos["mini/t4"] = hcgui.Info(parent="mini/t2")
+            hcgui.write_snapshot(group, self.win, everything=terms, infos=infos)
+            head.asked_at -= hcgui.DELETE_HOLD
+            head.answer(ord("y"))
+            end.assert_not_called()
+            self.assertEqual(head.prompt.data, ("mini/t2", "mini/t4"))
+            rows = len(head.question_lines(40))
+            self.assertGreater(rows, 2)
+            size.assert_called_with("%8", rows=rows)
+            head.s.size.return_value = (rows, 40)  # tmux made it that high
+            head.s.put.reset_mock()
+            head.draw()
+            self.assertFalse(head.cut)
+            self.assertEqual(head.s.put.call_args[0][:3], (rows - 1, 0, " y closes · any other key cancels"))
+            head.asked_at -= hcgui.DELETE_HOLD
+            head.answer(ord("y"))
+            self.assertEqual([c[0][0] for c in end.call_args_list], ["mini/t2", "mini/t4"])
+
+    def long_question(self, head):
+        names = ", ".join(f"child-number-{n} (zsh)" for n in range(20, 40))
+        head.prompt = hcgui.Prompt("close", f"close t2? ends 21: t2 (zsh), {names}", address="mini/t2",
+                                   data=("mini/t2",))
+
+    def test_a_header_question_that_does_not_fit_says_that_the_list_is_cut(self):
+        """Its last rows are not names of what ends then, but why y does nothing and what does."""
+        head = self.head(self.snapshot(), height=hcgui.HEAD_MAX_ROWS, width=60)
+        self.long_question(head)
+        self.assertGreater(len(head.question_lines(60)), hcgui.HEAD_MAX_ROWS)
+        with mock.patch.object(hcgui, "ask_attr", return_value=77):
+            head.draw()
+            self.assertTrue(head.cut)
+            puts = [c[0] for c in head.s.put.call_args_list]
+            self.assertEqual([p[0] for p in puts], list(range(hcgui.HEAD_MAX_ROWS)))  # every row, each once
+            self.assertEqual(puts[-1], (hcgui.HEAD_MAX_ROWS - 1, 0, " " + hcgui.HEAD_CUT, 77))
+            self.assertEqual([p[2] for p in puts[:-1]], head.question_lines(60)[:hcgui.HEAD_MAX_ROWS - 1])
+            self.assertTrue(all(p[3] == hcgui.curses.A_BOLD for p in puts[:-1]))
+            with mock.patch.object(hcgui, "end_terminal") as end:
+                head.asked_at = 0.0
+                head.answer(ord("y"))
+            end.assert_not_called()
+            self.assertIsNotNone(head.prompt)  # still asked: any other key cancels
+
+    def test_a_header_question_gets_the_rows_it_needs_when_the_pane_is_made_narrower(self):
+        """The header was sized for the width the question was asked at. Narrower, the question needs a row more: it
+        was called cut and y did nothing, with rows free to take. Asked of tmux once for a width: a window with
+        no more rows to give is not asked again and again."""
+        scr = FakeScr(2, 70)
+        head = hcgui.RightHead(scr, self.win / hcgui.RIGHT_DIR, self.win)
+        hcgui.show("mini/t2", head.folder)
+        question = hcgui.Prompt("close", "close two? ends two (zsh) and worker (claude-code)", address="mini/t2",
+                                data=("mini/t2",))
+        head.prompt = question
+        waiting = []
+
+        def getch():
+            if not waiting:
+                raise KeyboardInterrupt  # the loop would wait here
+            return waiting.pop(0)
+
+        def resized(*keys):
+            """The header's loop reads that its size changed; the rows it then asked tmux for."""
+            waiting.extend(keys)
+            with mock.patch.object(hcgui, "size_pane") as size, self.assertRaises(KeyboardInterrupt):
+                head.run()
+            return [call[1]["rows"] for call in size.call_args_list]
+
+        with mock.patch.multiple(hcgui, setup_curses=mock.DEFAULT, own_pane=lambda: "%8", ask_attr=lambda: 0,
+                                 pane_active=lambda pane: True), mock.patch.object(scr, "getch", getch):
+            self.assertEqual((resized(hcgui.curses.KEY_RESIZE), head.cut), ([], False))  # it fits: nothing asked
+            scr.width = 34
+            self.assertEqual(len(head.question_lines(34)), 3)
+            self.assertEqual(resized(hcgui.curses.KEY_RESIZE, hcgui.curses.KEY_RESIZE), [3])  # once
+            self.assertTrue(head.cut)  # no more rows came (tmux is not here): said as before
+            scr.height = 3  # tmux made it higher
+            self.assertEqual((resized(hcgui.curses.KEY_RESIZE), head.cut), ([], False))
+            scr.width = 70  # wide again: the row it no longer needs goes back to the shell
+            self.assertEqual(resized(hcgui.curses.KEY_RESIZE), [2])
+            head.end_question()
+            head.prompt = question  # asked again later, in a pane that stayed narrow: sized afresh
+            scr.height, scr.width = 2, 34
+            self.assertEqual(resized(hcgui.curses.KEY_RESIZE), [3])
+            head.prompt = None
+            self.assertEqual(resized(hcgui.curses.KEY_RESIZE), [])  # no question: the header keeps its row
+
+    def test_the_cut_line_of_a_narrow_header_wraps(self):
+        head = self.head(self.snapshot(), height=hcgui.HEAD_MAX_ROWS, width=36)
+        self.long_question(head)
+        with mock.patch.object(hcgui, "ask_attr", return_value=77):
+            head.draw()
+        puts = [c[0] for c in head.s.put.call_args_list]
+        said = [p[2] for p in puts if p[3] == 77]
+        self.assertEqual(" ".join(line.strip() for line in said), hcgui.HEAD_CUT)  # all of it, on the last rows
+        self.assertGreater(len(said), 1)
+        self.assertTrue(all(len(line) <= 34 for line in said), said)
+        self.assertEqual([p[0] for p in puts], list(range(hcgui.HEAD_MAX_ROWS)))
+
+    def test_a_header_not_grown_yet_shows_the_start_of_its_question(self):
+        """Right after the question is asked the header still has its one row (tmux makes it higher, curses learns
+        that a moment later): no "the list is cut" for that moment."""
+        head = self.head(self.snapshot(), height=hcgui.HEAD_ROWS, width=40)
+        with mock.patch.object(hcgui, "own_pane", return_value="%8"), mock.patch.object(hcgui, "tmux"), \
+                mock.patch.object(hcgui, "size_pane"):
+            head.ask_close()
+        self.assertTrue(head.cut)
+        self.assertEqual(head.s.put.call_args[0][:3], (0, 0, " close t2? ends 1: t2 (zsh)"))
+
+    def test_header_question_shows_a_long_name_whole(self):
+        head = self.head(self.snapshot(), width=24)
+        names = ("refactor-the-whole-authentication-api", "refactor-the-whole-authentication-web")
+        head.prompt = hcgui.Prompt("close", f"close t2? ends 3: t2 (zsh), {names[0]} (zsh), {names[1]} (zsh)",
+                                   data=("mini/t2",))
+        lines = head.question_lines(24)
+        for name in names:  # cut with "…" the two read the same, and y was taken
+            self.assertIn(name, "".join(line.strip() for line in lines[:-1]))
+        self.assertNotIn("…", "".join(lines))
+        self.assertTrue(all(len(line) <= 22 for line in lines[:-1]), lines)
+        head.s.size.return_value = (len(lines), 24)  # the rows the header asks tmux for
+        head.draw()
+        self.assertFalse(head.cut)
+
     def test_header_y_closes_after_the_hold(self):
         snap = self.snapshot()
         head = self.head(snap, height=8, width=60)
@@ -16504,6 +20547,73 @@ class RightPaneTests(unittest.TestCase):
             focus.assert_called_once_with(self.win)
             self.assertIsNone(head.prompt)
 
+    def test_a_failed_close_from_the_header_keeps_the_shells_name(self):
+        snap = self.snapshot()
+        head = self.head(snap, height=8, width=60)
+        with mock.patch.object(hcgui, "own_pane", return_value=""), mock.patch.object(hcgui, "tmux"):
+            head.ask_close()
+            head.draw()
+            head.asked_at -= hcgui.DELETE_HOLD
+            with mock.patch.object(hcgui, "end_terminal", side_effect=hc_error("io", "core gone")) as end, \
+                    mock.patch.object(hcgui, "poke_engine"), mock.patch.object(hcgui, "ask_notice") as said, \
+                    mock.patch.object(hcgui, "change_names") as names, mock.patch.object(hcgui, "focus_view"):
+                head.answer(ord("y"))
+            end.assert_called_once_with("mini/t2")
+            said.assert_called_once_with("close: 1 of 1 failed, mini/t2: core gone", self.win)
+            names.assert_not_called()  # the shell still runs: its display name stays
+
+    def test_typed_while_the_header_closes_reaches_no_shell(self):
+        """A server that gives no answer is waited for up to 25 seconds, with the keyboard in the header. What was
+        typed meanwhile went on to the right shell afterwards, with its enter: to the one whose Close had just
+        failed, or to the shell of another tab picked meanwhile."""
+        scr = FakeScr(4, 60)
+        head = hcgui.RightHead(scr, self.win / hcgui.RIGHT_DIR, self.win)
+        sent, empty, real = [], [], scr.getch
+
+        def silent(address):
+            scr.typed = [*b"make deploy", 10]  # typed while hc was asked
+            raise subprocess.TimeoutExpired("hc", 25.0)
+
+        class Idle(Exception):
+            """Nothing is left to read, a second time: the header's loop would go on waiting."""
+
+        def getch():
+            if not scr.typed:
+                empty.append(True)
+                if len(empty) > 1:
+                    raise Idle()
+            return real()
+
+        with mock.patch.multiple(
+                hcgui, end_terminal=silent, own_pane=lambda: "", setup_curses=mock.DEFAULT, focus_view=mock.DEFAULT,
+                right_pane=lambda win: "%7",
+                send_keys_to_view=lambda keys, win, pane="": sent.append((bytes(keys), pane))) as used:
+            head.close(("mini/t2",))
+            self.assertEqual(scr.typed, [])
+            used["focus_view"].assert_called_once_with(self.win)
+            scr.typed = [ord("x")]  # typed after it: for the shell, as ever
+            with mock.patch.object(scr, "getch", getch), self.assertRaises(Idle):
+                head.run()
+        self.assertEqual(sent, [(b"x", "%7")])
+        self.assertIn("close: 1 of 1 failed", hcgui.read_text(self.win / "ask"))
+
+    def test_a_close_from_the_header_on_a_full_disk_gives_the_keyboard_back_too(self):
+        """Neither the engine's poke nor the line for the tab bar could be written: the header ended with the error."""
+        snap = self.snapshot()
+        head = self.head(snap, height=8, width=60)
+        full = OSError(hcgui.errno.ENOSPC, "No space left on device")
+        with mock.patch.object(hcgui, "own_pane", return_value=""), mock.patch.object(hcgui, "tmux"):
+            for failed in (hc_error("io", "core gone"), None):  # the shell could not be ended; it ended
+                head.ask_close()
+                head.asked_at -= hcgui.DELETE_HOLD
+                with mock.patch.object(hcgui, "end_terminal", side_effect=failed), \
+                        mock.patch.object(hcgui, "write_atomic", side_effect=full), \
+                        mock.patch.object(hcgui, "append_ask", side_effect=full), \
+                        mock.patch.object(hcgui, "change_names"), mock.patch.object(hcgui, "focus_view") as focus:
+                    head.answer(ord("y"))
+                focus.assert_called_once_with(self.win)
+                self.assertIsNone(head.prompt)
+
     def test_a_right_click_in_the_shell_reaches_the_header(self):
         snap = self.snapshot()
         head = self.head(snap)
@@ -16513,6 +20623,46 @@ class RightPaneTests(unittest.TestCase):
                 mock.patch.object(hcgui, "tmux"), self.assertRaises(KeyboardInterrupt):
             head.run()
         self.assertEqual(head.prompt.kind, "close")
+        self.assertFalse((head.folder / "ask").exists())
+
+    def asking(self, active, shown="mini/t2", ask=""):
+        """A header that asks Close for mini/t2, run for two rounds. `active`: it has the keyboard; `shown`: the shell
+        its pane shows by then; `ask`: a line in the pane's request file. Returns it, and what it sized its pane to
+        and typed into the shell."""
+        head = self.head(self.snapshot(), height=3)
+        head.prompt = hcgui.close_question(hcgui.tab_of(hcgui.read_snapshot(self.win), "mini/t2"))
+        hcgui.show(shown, head.folder)
+        if ask:
+            hcgui.write_atomic(head.folder / "ask", ask + "\n")
+        head.s.scr.getch.side_effect = [-1, KeyboardInterrupt]
+        with mock.patch.object(hcgui, "setup_curses"), mock.patch.object(hcgui, "own_pane", return_value="%8"), \
+                mock.patch.object(hcgui, "tmux"), mock.patch.object(hcgui, "pane_active", return_value=active), \
+                mock.patch.object(hcgui, "size_pane") as size, mock.patch.object(hcgui, "send_keys_to_view") as keys, \
+                self.assertRaises(KeyboardInterrupt):
+            head.run()
+        return head, size, keys
+
+    def test_the_header_question_goes_once_another_pane_has_the_keyboard(self):
+        """A click in the view or on a tab: the question would stay on screen, with no key to answer it."""
+        head, size, keys = self.asking(False)
+        self.assertIsNone(head.prompt)
+        size.assert_called_with("%8", rows=hcgui.HEAD_ROWS)
+        keys.assert_not_called()  # the keyboard stays where the click put it
+
+    def test_the_header_question_stays_while_the_header_has_the_keyboard(self):
+        for active in (True, None):  # None: tmux cannot tell
+            head, size, keys = self.asking(active)
+            self.assertEqual((head.prompt.kind, head.prompt.address), ("close", "mini/t2"), active)
+            size.assert_not_called()
+
+    def test_the_header_question_goes_when_the_pane_shows_another_shell(self):
+        """Another tab with a right pane was picked: the question named the shell that was there before. A right
+        click in the shell now there asks for that one, in the same round."""
+        head, size, keys = self.asking(True, shown="mini/t3")
+        self.assertIsNone(head.prompt)
+        size.assert_called_with("%8", rows=hcgui.HEAD_ROWS)
+        head, size, keys = self.asking(True, shown="mini/t3", ask=hcgui.HEAD_ASK_LINE)
+        self.assertEqual((head.prompt.kind, head.prompt.address), ("close", "mini/t3"))
         self.assertFalse((head.folder / "ask").exists())
 
     def test_main_runs_the_header(self):
@@ -16770,6 +20920,15 @@ class FilesWindowTests(unittest.TestCase):
         self.assertTrue(self.files.done)
         self.assertEqual(self.notice(), ["info path copied: a.py"])
 
+    def test_a_path_copied_on_a_full_disk_closes_the_window_too(self):
+        """The line for the tab bar could not be written: the window ended with the error after the path was copied,
+        and the tab bar said it could not be opened."""
+        full = OSError(hcgui.errno.ENOSPC, "No space left on device")
+        with mock.patch.object(hcgui, "append_ask", side_effect=full):
+            self.key(hcgui.curses.KEY_DOWN, 10)
+        self.assertEqual(self.tm.inputs, ["/r/a.py"])
+        self.assertEqual((self.files.done, self.files.notice.current()), (True, "path copied"))
+
     def test_folders_open_close_and_copy(self):
         self.key(10)
         self.assertEqual(self.scr.lines()[:4], [hcgui.glyph("▾ src/"), hcgui.glyph("  ▸ deep/"), "    x.py", "  a.py"])
@@ -16937,11 +21096,64 @@ class FilesWindowTests(unittest.TestCase):
         self.key(hcgui.curses.KEY_PPAGE, "g")
         self.assertEqual((self.scr.line(0), self.files.at), ("  f00", "/r/f00"))
 
+    def test_end_and_home_go_to_the_last_and_the_first_row(self):
+        self.FOLDERS = dict(self.FOLDERS, **{"/r": [(f"f{i:02}", False) for i in range(30)]})
+        self.key("r", hcgui.curses.KEY_END)
+        self.assertEqual((self.scr.line(6), self.files.at, self.scr.reversed_rows()), ("  f29", "/r/f29", [6]))
+        self.key(hcgui.curses.KEY_HOME)
+        self.assertEqual((self.scr.line(0), self.files.at, self.scr.reversed_rows()), ("  f00", "/r/f00", [0]))
+
     def test_a_name_that_would_run_when_pasted_is_not_copied(self):
         self.FOLDERS = dict(self.FOLDERS, **{"/r": [("x\nreboot", False)]})
         self.key("r", 10)
         self.assertEqual((self.files.done, self.tm.inputs), (False, []))
         self.assertIn("not copied", self.scr.line(7))
+
+    def test_a_name_that_would_run_a_command_is_copied_escaped(self):
+        """A name with $( ), backticks, ; or zsh's x(e:...:) in it, pasted into a shell as it is, would run what it
+        holds: such a path is copied the way a dropped file is pasted, any other as it is."""
+        runs = ["a$(touch P).md", "b;id.md", "c`id`.md", "x(e:id:)", "d&id", "e|id", "f>g", "h<i", "j!!"]
+        plain = ["a b.md", "[id].tsx", "it's.md", "caf\u00e9 #1.py"]
+        self.FOLDERS = {"/r": [(name, False) for name in runs + plain]}
+        self.key("r")
+        rows = {row.name: row for row in self.files.rows()}
+        for name in runs:
+            self.tm.inputs.clear()
+            self.files.copy(rows[name])
+            self.assertEqual(self.tm.inputs, [hcgui.shell_escape("/r/" + name)], name)
+            self.assertNotEqual(self.tm.inputs, ["/r/" + name], name)
+            self.assertEqual(shlex.split(self.tm.inputs[0]), ["/r/" + name], name)  # it still names the file
+            self.assertEqual(self.notice(), ["info path copied, escaped for a shell: " + name])
+            self.files.draw()
+            self.assertIn("path copied, escaped for a shell", self.scr.line(7))
+        for name in plain:
+            self.tm.inputs.clear()
+            self.files.copy(rows[name])
+            self.assertEqual(self.tm.inputs, ["/r/" + name], name)
+            self.assertEqual(self.notice(), ["info path copied: " + name])
+
+    def test_a_copied_path_pasted_into_a_shell_runs_nothing(self):
+        """Each shell of macOS is given `ls -d` and the copied path, in a folder with such files: it names the file,
+        and the command in the name has not run."""
+        names = ["a$(touch ran).md", "b;touch ran;.md", "c`touch ran`.md", "x(e:touch ran:)", "d&touch ran",
+                 "e|touch ran", "f>ran", "g<(touch ran)"]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(os.path.realpath(tmp))
+            for name in names + ["x"]:  # "x": the file zsh's x(e:...:) looks for
+                (folder / name).write_text("")
+            for shell in ("/bin/sh", "/bin/zsh", "/bin/bash"):
+                if not os.access(shell, os.X_OK):
+                    continue
+                for name in names:
+                    path = str(folder / name)
+                    self.tm.inputs.clear()
+                    self.files.copy(hcgui.FileRow(path, name, 0, False))
+                    # its own settings: zsh reads ~/.zshenv also for -c, and bash the file BASH_ENV names
+                    out = subprocess.run([shell, "-c", "ls -d " + self.tm.inputs[0]], cwd=folder,
+                                         env={"PATH": "/usr/bin:/bin", "HOME": str(folder)},
+                                         capture_output=True, text=True, timeout=20)
+                    self.assertFalse((folder / "ran").exists(), (shell, name))
+                    self.assertEqual(out.stdout, path + "\n", (shell, name, out.stderr))
 
     def test_a_copy_tmux_refuses_keeps_it_open(self):
         with mock.patch.object(hcgui, "tmux", return_value=None):
@@ -17084,6 +21296,27 @@ class OpenFilesTests(unittest.TestCase):
             hcgui.show("rig/t4", self.win)  # shown just now: what is known may be old
             self.assertEqual(self.bar.folder_now(tab), "/home/r/web")
         self.assertEqual(popup.call_count, 2)
+
+    def test_a_terminal_picked_while_split_right_asks_hc_stays_shown(self):
+        """The tab is shown before hc is asked for its folder, not after: a pick made in the sidebar during that
+        second went back to the tab, and what was typed for the picked terminal went to the tab's."""
+        tab = {"address": "mini/t2", "cwd": "/Users/x", "start": "/Users/x"}
+        for before in ("mini/t2", "mini/t1"):  # Split right on the shown tab, and on another
+            for call in ("get", "run"):  # picked while hc is asked for the folder, and while it starts the shell
+                hcgui.show(before, self.win)
+                self.bar.right_focus = ""
+                during = []
+
+                def slow(*args, **kw):
+                    if args[0] == call:
+                        during.append(hcgui.current_target(self.win))
+                        hcgui.show("mini/t3", self.win)  # picked in the sidebar meanwhile
+                    return '{"address": "mini/t8"}' if args[0] == "run" else "{}"
+
+                with mock.patch.object(hcgui, "run_hc", slow):
+                    self.bar.open_right(self.snap, "mini/t2", tab)
+                self.assertEqual((during, hcgui.current_target(self.win), self.bar.right_focus),
+                                 (["mini/t2"], "mini/t3", "mini/t8"), (before, call))
 
     def test_split_right_where_the_folder_was_removed(self):
         hcgui.show("mini/t2", self.win)
@@ -17481,6 +21714,12 @@ class TeamWindowTests(unittest.TestCase):
         self.assertEqual(self.pick(), "mini/t3")
         self.assertGreater(self.team.leave_at, 0)  # a double click's second one still lands here
 
+    def test_end_and_home_go_to_the_last_and_the_first_agent(self):
+        self.key(hcgui.curses.KEY_END)
+        self.assertEqual((self.team.at, self.scr.reversed_rows()), ("mini/t1", [8]))
+        self.key(hcgui.curses.KEY_HOME)
+        self.assertEqual((self.team.at, self.scr.reversed_rows()), ("mini/t2", [3]))
+
     def test_it_opens_on_the_agent_it_was_asked_for(self):
         self.write(self.LEAD, self.DEV, self.OTHER, at="mini/t1")
         self.assertEqual(self.open().at, "mini/t1")
@@ -17663,6 +21902,15 @@ class TeamWindowTests(unittest.TestCase):
         self.key(10)
         self.assertEqual(self.pick(), "mini/t1")
 
+    def test_a_paste_made_while_a_role_is_saved_is_no_key_of_the_list(self):
+        """Longer than the keys read at once: its rest moved the row, and an enter in it showed that agent."""
+        def loop(window):
+            self.scr.typed = waiting_paste()
+            return True
+        with mock.patch.object(hcgui.RoleList, "loop", loop):
+            self.key("G", "r")
+        self.assertEqual((self.scr.typed, self.pick(), self.team.done), ([], "", False))
+
     def test_a_window_closed_in_the_role_list_is_done(self):
         with mock.patch.object(hcgui.RoleList, "loop", return_value=False):
             self.key("G", "r")
@@ -17728,6 +21976,13 @@ class RoleListTests(unittest.TestCase):
         self.assertEqual(self.list.said, ("role set for its next prompt", False))
         self.assertTrue((self.win / "poke.full").exists())  # the sidebar asks for the labels again
 
+    def test_end_and_home_go_to_the_last_and_the_first_role(self):
+        # the only keys that do: in this list g and G jump to a name
+        self.key(hcgui.curses.KEY_END)
+        self.assertEqual((self.scr.reversed_rows(), self.scr.line(6)), ([6], " tester  now"))
+        self.key(hcgui.curses.KEY_HOME)
+        self.assertEqual((self.scr.reversed_rows(), self.scr.line(2)), ([2], hcgui.glyph(" Write your own\u2026")))
+
     def test_a_click_and_no_role(self):
         for bits in (hcgui.curses.BUTTON1_PRESSED, hcgui.curses.BUTTON1_RELEASED):
             with mouse_at(3, 3, bits):
@@ -17792,6 +22047,16 @@ class RoleListTests(unittest.TestCase):
         self.list = self.open()
         self.assertEqual(self.scr.line(2), hcgui.glyph(" Write your own\u2026"))  # still there
         self.assertIn("mini: not connected", self.scr.line(11))
+
+    def test_a_paste_made_while_it_saves_is_dropped_whole(self):
+        """Longer than the keys read at once: after a save that failed its rest went into the words, with no start."""
+        def down(*args, **kw):
+            self.scr.typed = waiting_paste()
+            raise hc_error("not_found", "no terminal")
+        self.key("w", 10, "abc")
+        with mock.patch.object(self.list, "runner", down):
+            self.key(10)
+        self.assertEqual((self.scr.typed, self.list.prompt.text, self.list.done), ([], "abc", False))
 
     def test_a_machine_without_the_hook(self):
         self.hc.roles = "role tester\n"
@@ -18092,18 +22357,7 @@ class FilesPopupTests(TmuxWindowCase):
             '"exec --json") case "$*" in *" files /"*) ;; *) exit 1 ;; esac; shift 4; '
             'o=$("$@" | base64 | tr -d "\\n"); echo "{\\"code\\": 0, \\"stdout\\": \\"$o\\", '
             '\\"stderr\\": \\"\\"}" ;; esac\nexit 0\n')
-        self.seen = bytearray()
         return {"HCGUI_USAGE": "0"}
-
-    def drain(self):
-        while True:
-            try:
-                data = os.read(self.fd, 65536)
-            except OSError:
-                return
-            if not data:
-                return
-            self.seen += data
 
     def test_open_click_copy(self):
         self.assertTrue(wait_for(lambda: len(hcgui.read_panes(self.win)) == 3, 10))
@@ -18200,10 +22454,7 @@ class TeamPopupTests(TmuxWindowCase):
             "'exec --json') case \"$*\" in *' git /tmp/work') ;; *) exit 1 ;; esac; "
             "o=$(printf '## main\\n3\\n' | base64); echo \"{\\\"code\\\": 0, \\\"stdout\\\": \\\"$o\\\", "
             "\\\"stderr\\\": \\\"\\\"}\" ;; esac\nexit 0\n")
-        self.seen = bytearray()
         return {"HCGUI_USAGE": "0"}
-
-    drain = FilesPopupTests.drain
 
     def test_show_team_and_go_to_one(self):
         self.assertTrue(wait_for(lambda: len(hcgui.read_panes(self.win)) == 3, 10))

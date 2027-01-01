@@ -9,7 +9,7 @@ check, what to ask and what never to change on your own. Questions on how to use
 git clone https://github.com/PerIPan/herdr-core-GUI ~/.local/share/hcgui && sh ~/.local/share/hcgui/build.sh
 ```
 
-`build.sh` stops with a message when a requirement is missing (Ghostty 1.3.0+, tmux 3.5+, `python3` with curses,
+`build.sh` stops with a message when a requirement is missing (Ghostty 1.3.0+, tmux 3.5+, `python3` 3.9+ with curses,
 `~/.local/bin/hc`). Report that message; install a missing tool only with the person's OK (`brew install tmux`).
 Never use admin rights (sudo).
 
@@ -23,6 +23,8 @@ Most setups need nothing more (README: Setup). Ask the person, and set only what
 
 - **Several servers in `hc machine ls`:** which one is home (its terminals become spaces)? Then add
   `export HCGUI_FIRST=<name>` to `~/.zshrc`.
+- **One server in `hc machine ls`:** it is home while a terminal runs there. Should this Mac stay home? Then add
+  `export HCGUI_FIRST="this Mac"` to `~/.zshrc`.
 - **5-hour usage lines:** wanted? Which Claude config folders, and one short name per subscription
   (1 to 32 of `A-Z a-z 0-9 . _ -`)? One subscription needs one name; two need two.
 - **Marks after agent names:** only with two or more subscriptions. `export HCGUI_MARKS="name1=¹,name2=²"`, the
@@ -64,6 +66,11 @@ machine OpenWhisperer's own hook is not needed.
 - An agent on the Mac hcGUI runs on that is connected in OpenWhisperer (Settings, Agents) is read aloud by OpenWhisperer, not
   by hcGUI: typed prompts too if set so there. Tell the person; Disconnect there leaves it to
   hcGUI, and the two hooks are then needed on that Mac too.
+- A Pi connected there is read aloud by OpenWhisperer, not by hcGUI, only for a prompt sent unchanged while Pi is
+  idle. A prompt dictated and sent while Pi works is read aloud by hcGUI, when its extension is linked (all
+  cases: README: Voice, Limits).
+  After Disconnect a Pi that runs keeps OpenWhisperer's extension until `/reload` or its next start: tell the
+  person.
 - Check: with voice on, one dictated prompt in a Claude Code terminal. `hc get <terminal>` shows a label `voice` until the
   prompt is sent; its answer ends with a line that starts with 🔊.
 - Pi: only when the person wants Pi to answer aloud, on each machine and account where it runs. `~/.local/share/hcgui`
